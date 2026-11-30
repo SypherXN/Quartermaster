@@ -289,6 +289,7 @@ function emptySlice(record: TokenTelemetryRecord): TokenRollupSlice {
   }
 }
 
+// Budgets count input + output only (report.ts observedTokens adds reasoning and cache); do not unify.
 function knownTokenTotal(record: TokenTelemetryRecord): number | undefined {
   const counts = record.counts
   if (!counts) return undefined
@@ -570,6 +571,26 @@ export class TokenLedger {
     return this.serialize(async () => {
       await this.pruneLocked()
       return this.readRaw(query, limit)
+    })
+  }
+
+  /**
+   * Raw records whose `completedAt` falls in `(from, through]`. Read-only: no
+   * prune, no fold recovery, no writes, so a quota close can measure a window
+   * without mutating the ledger. Keys are host event ids, not timestamps, so a
+   * range read is one store scan; it runs once per closed window, never per
+   * HTTP request.
+   */
+  async recordsBetween(from: number, through: number): Promise<TokenTelemetryRecord[]> {
+    if (!Number.isFinite(from) || !Number.isFinite(through) || through < from) return []
+    return this.serialize(async () => {
+      const entries = await scanAll(this.storage)
+      return entries
+        .map((entry) => ({ entry, record: asRecord(entry.value) }))
+        .filter(({ entry, record }) => record !== undefined && entry.key === keyFor(record.hostEventID))
+        .map(({ record }) => record!)
+        .filter((record) => record.completedAt > from && record.completedAt <= through)
+        .sort((left, right) => left.completedAt - right.completedAt || left.hostEventID.localeCompare(right.hostEventID))
     })
   }
 

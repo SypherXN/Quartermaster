@@ -479,15 +479,27 @@ show them as unavailable.
 
 ### API-equivalent quota value
 
-Quota → Estimates shows one current USD estimate per open quota window: the
-approximate API price of a full allowance, `known USD × 100 / observed
-percentage-point increase`, not accumulated spend, a subscription price, or a
-bill. When that window closes its last valid estimate is saved, and each source
-and window gets one historical chart of those saved windows. Only an estimate's
-`projectedFullUSD` is a displayed amount; observed subtotals and maxed snapshots
-are coverage metadata, never chart values, and are never added together.
-Projection requires at least 15 minutes, a one-point increase, priced work, and
-no known pricing, token-count, cache-price, or attribution gaps. Exact
+Quota → Estimates shows measured API-equivalent spend per quota window: the
+dollars of priced token telemetry actually observed over that window's own span.
+A closed window is summed from the ledger between its first durable observation
+(`instanceAnchorAt`) and its last observation, so it survives restarts and
+re-anchors. An open window adds the current tracking span to dollars carried
+across re-anchors; when a restart loses that carry, the pane reports the amount
+since the current span's first observation and marks it a lower bound. Records
+for providers not mapped to the window's source, and quota-exempt models, are
+excluded; pricing uses the same configured-rates-then-catalog rules as live
+values. Missing prices, unknown cache rates, or partial records also make the
+amount a lower bound, never zero. The full-allowance projection, `known USD × 100 / observed
+percentage-point increase`, is still recorded and shown in the expanded body,
+labelled as a projection; it is not the headline and is never accumulated.
+Observed subtotals and maxed snapshots remain coverage metadata, never chart
+values, and are never added together.
+Projection requires a span and an increase: 15 minutes and one point for short
+windows, five minutes and half a point for `weekly`, `monthly`, `7d` and `30d`
+windows, plus priced work and no known pricing, token-count, cache-price, or
+attribution gaps. A lower percentage counts as a reset only when it drops by two
+points or a known reset deadline passes, so integer rounding and a rolling window
+ageing out keep the current span instead of restarting it. Exact
 configured USD token rates take precedence over catalog prices for quota
 valuation. Quota valuation and Usage's first-write price snapshots share the API
 price catalog at
@@ -527,8 +539,9 @@ token buffer is never backfilled after a restart.
 A window closes when a fresh observation shows a percentage drop or crosses the
 previously reported reset deadline; the exact end falls between the two
 observations and is not invented. Reaching 100% or being rate-limited alone does
-not close it. The saved value is the last valid pre-boundary projection with its
-original observation clock. A window without one is saved as unavailable with its
+not close it. At the close the ledger is summed for the window's measured spend,
+and the last valid pre-boundary projection is saved with its original
+observation clock. A window without a projection is saved as unavailable with its
 reason, never as zero and never with the subtotal or a maxed snapshot. Saving
 freezes the dollars: later records, deletions, price changes and alias upgrades
 do not reprice a closed window, and work in the uncertain boundary gap stays

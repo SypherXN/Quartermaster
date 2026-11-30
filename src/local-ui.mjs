@@ -5,6 +5,7 @@ import { Service } from "@opencode/client/service"
 import { applyDiscoveredQuartermasterOptions, readProjectQuartermasterOptions } from "./project-options.ts"
 import { isIgnoredProjectDirectory } from "./config.ts"
 import { QUOTA_HISTORY_MAX_PAGE } from "./quota-history.ts"
+import { MIN_PROOF_DELTA_PERCENT, MIN_PROOF_SPAN_MS, quotaValueFloors } from "./quota-values.ts"
 import { spawn, spawnSync } from "node:child_process"
 import { createServer } from "node:http"
 import { connect as connectPort, isIP } from "node:net"
@@ -101,6 +102,31 @@ function checkedOrigin(openCodeURL) {
   return upstream
 }
 
+// The receiving host's credentials vanish when it restarts. Confirm a
+// rediscovered endpoint with the same /api/info probe src/index.ts uses at
+// spawn, so a stale registration or an unrelated listener is never adopted.
+async function endpointAccepts(endpoint) {
+  try {
+    const origin = checkedOrigin(endpoint.url)
+    const response = await fetch(new URL("/api/info", origin), {
+      headers: { ...Service.headers(endpoint), accept: "application/json" },
+      signal: AbortSignal.timeout(1_500),
+    })
+    if (!response.ok) return false
+    const info = await response.json()
+    return typeof info?.pid === "number"
+  } catch {
+    return false
+  }
+}
+
+// A rejected credential is the usual restart symptom; a refused connection is
+// the same host gone. A timed-out request is left alone: the host is not absent.
+function hostGone(error) {
+  const code = error?.cause?.code ?? error?.code
+  return error instanceof TypeError || code === "ECONNREFUSED" || code === "ECONNRESET"
+}
+
 const estimateStatuses = new Set(["estimated", "insufficient-history", "no-recent-usage", "stale", "cutoff-reached"])
 const MIN_ESTIMATE_SPAN_MS = 15 * 60_000
 // An advisory forecast crosses the gateway only in its documented shape. A
@@ -124,9 +150,22 @@ function quotaEstimate(value) {
 }
 
 const projectionStatuses = new Set(["estimated", "unavailable"])
+// Measured spend is additive and optional. A contradicting triple is dropped so
+// the observation it rode in on keeps every existing figure.
+function measuredFields(value) {
+  const usd = value.measuredUSD
+  const since = value.measuredSince
+  const complete = value.measuredComplete
+  if (usd === undefined && since === undefined && complete === undefined) return undefined
+  const nonnegative = (item) => Number.isFinite(item) && item >= 0
+  const whole = (item) => Number.isSafeInteger(item) && item >= 0
+  if (!nonnegative(usd) || !whole(since) || !whole(value.observedAt) || since > value.observedAt ||
+    typeof complete !== "boolean") return undefined
+  return { measuredUSD: usd, measuredSince: since, measuredComplete: complete }
+}
 // API-equivalent values cross the gateway only in the frozen UI shape. A
 // malformed value is dropped; the quota window it rode in on is kept.
-function quotaApiValue(value) {
+function quotaApiValue(value, windowName) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   const nonnegative = (item) => Number.isFinite(item) && item >= 0
   const whole = (item) => Number.isSafeInteger(item) && item >= 0
@@ -144,11 +183,13 @@ function quotaApiValue(value) {
   if (value.trackingSince !== null && (value.trackingSince > value.observedAt || value.observedAt - value.trackingSince !== value.spanMs)) return undefined
   if (value.trackingSince === null && value.spanMs !== 0) return undefined
   if (value.quotaDeltaPercent !== null && value.quotaDeltaPercent > 100) return undefined
+  const floors = quotaValueFloors(windowName)
   if (value.projectionStatus === "estimated") {
     if (value.projectedFullUSD === null || value.reason !== null || value.observedUSD === null ||
       value.pricedRecords < 1 || value.unpricedRecords !== 0 || value.partialRecords !== 0 ||
-      value.spanMs < 15 * 60_000 || value.quotaDeltaPercent === null || value.quotaDeltaPercent < 1) return undefined
+      value.spanMs < floors.spanMs || value.quotaDeltaPercent === null || value.quotaDeltaPercent < floors.deltaPercent) return undefined
   } else if (value.projectedFullUSD !== null || value.reason === null) return undefined
+  const measured = measuredFields(value)
   return {
     currency: "USD",
     basis: "api-equivalent-not-billed",
@@ -165,6 +206,7 @@ function quotaApiValue(value) {
     unpricedRecords: value.unpricedRecords,
     partialRecords: value.partialRecords,
     complete: false,
+    ...(measured === undefined ? {} : measured),
   }
 }
 
@@ -215,6 +257,23 @@ function quotaHistoryInput(searchParams) {
 
 const wholeNumber = (value) => Number.isSafeInteger(value) && value >= 0
 const nullableWhole = (value) => value === null || wholeNumber(value)
+// A closed window's measured total is optional; a malformed one is dropped and the
+// row's existing fields still cross the gateway.
+function historyMeasured(value, throughBound) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const nonnegative = (item) => Number.isFinite(item) && item >= 0
+  if (!nonnegative(value.usd) || !wholeNumber(value.pricedRecords) || !wholeNumber(value.unpricedRecords) ||
+    !wholeNumber(value.partialRecords) || typeof value.complete !== "boolean" ||
+    !wholeNumber(value.since) || !wholeNumber(value.through)) return undefined
+  if (value.since > value.through || value.through > throughBound) return undefined
+  if (value.partialRecords > value.pricedRecords + value.unpricedRecords) return undefined
+  if (value.pricedRecords === 0 && value.usd !== 0) return undefined
+  if (value.complete && (value.unpricedRecords !== 0 || value.partialRecords !== 0)) return undefined
+  return {
+    usd: value.usd, pricedRecords: value.pricedRecords, unpricedRecords: value.unpricedRecords,
+    partialRecords: value.partialRecords, complete: value.complete, since: value.since, through: value.through,
+  }
+}
 function historyWindow(value, counter, input) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.version !== 1 ||
     value.sourceID !== input.sourceID || value.windowName !== input.windowName ||
@@ -236,19 +295,19 @@ function historyWindow(value, counter, input) {
     else counter.bad++
   }
   if (value.apiValue !== undefined) {
-    const apiValue = quotaApiValue(value.apiValue)
+    const apiValue = quotaApiValue(value.apiValue, input.windowName)
     if (apiValue && apiValue.observedAt === value.lastObservedAt) row.apiValue = apiValue
     else counter.bad++
   }
   if (value.maxed !== undefined) {
     const maxed = value.maxed
-    const apiValue = quotaApiValue(maxed?.value)
+    const apiValue = quotaApiValue(maxed?.value, input.windowName)
     if (maxed && !Array.isArray(maxed) && wholeNumber(maxed.capturedAt) && maxed.capturedAt <= value.lastObservedAt &&
       apiValue && apiValue.observedAt <= maxed.capturedAt) row.maxed = { capturedAt: maxed.capturedAt, value: apiValue }
     else counter.bad++
   }
   if (value.finalEstimate !== undefined) {
-    const finalEstimate = quotaApiValue(value.finalEstimate)
+    const finalEstimate = quotaApiValue(value.finalEstimate, input.windowName)
     if (finalEstimate?.projectionStatus === "estimated" && finalEstimate.projectedFullUSD !== null &&
       finalEstimate.observedAt <= value.lastObservedAt) row.finalEstimate = finalEstimate
     else counter.bad++
@@ -261,38 +320,74 @@ function historyWindow(value, counter, input) {
     row.finalEstimateReason = plainText(value.finalEstimateReason, 160) && value.finalEstimateReason.trim() === value.finalEstimateReason
       ? value.finalEstimateReason : row.apiValue?.reason ?? "No estimate recorded"
   }
+  const measured = historyMeasured(value.measured, value.lastObservedAt)
+  if (measured) row.measured = measured
   return row
 }
 // A frozen closed-segment value. Anything that fails the shared apiValue check is dropped.
-function historySnapshot(value) {
+function historySnapshot(value, windowName) {
   if (!value || typeof value !== "object" || !["reset", "maxed"].includes(value.event) ||
     !plainText(value.segmentID, 128) || !wholeNumber(value.capturedAt)) return undefined
-  const apiValue = quotaApiValue(value.value)
+  const apiValue = quotaApiValue(value.value, windowName)
   return apiValue ? { event: value.event, segmentID: value.segmentID, capturedAt: value.capturedAt, value: apiValue } : undefined
 }
 
 // Returns the narrowed point, or undefined when the core fields are malformed.
 // `bad` counts apiValue/snapshot payloads that were stripped from a kept point.
-function historyPoint(value, counter) {
+function historyPoint(value, counter, windowName) {
   if (!value || typeof value !== "object" || !wholeNumber(value.observedAt) ||
     !Number.isFinite(value.percent) || value.percent < 0 || value.percent > 100 ||
     !(value.resetsAt === null || wholeNumber(value.resetsAt)) || typeof value.cycleBoundary !== "boolean") return undefined
   const point = { observedAt: value.observedAt, percent: value.percent, resetsAt: value.resetsAt, cycleBoundary: value.cycleBoundary }
   if (wholeNumber(value.instanceAnchorAt) && value.instanceAnchorAt <= value.observedAt) point.instanceAnchorAt = value.instanceAnchorAt
   if (value.apiValue !== undefined) {
-    const apiValue = quotaApiValue(value.apiValue)
+    const apiValue = quotaApiValue(value.apiValue, windowName)
     if (apiValue) point.apiValue = apiValue
     else counter.bad++
   }
   if (value.apiValueSnapshots !== undefined) {
     if (!Array.isArray(value.apiValueSnapshots) || value.apiValueSnapshots.length > 4) counter.bad++
     else {
-      const kept = value.apiValueSnapshots.map(historySnapshot).filter(Boolean)
+      const kept = value.apiValueSnapshots.map((snapshot) => historySnapshot(snapshot, windowName)).filter(Boolean)
       counter.bad += value.apiValueSnapshots.length - kept.length
       if (kept.length) point.apiValueSnapshots = kept
     }
   }
   return point
+}
+
+// A saved fallback for an open window. It is deliberately not a QuotaApiValue:
+// a partial interval may be shorter or slower than a live projection requires,
+// but its counts must still prove pricing, correlation and token coverage.
+function historySavedEstimate(value, windowName) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const nonnegative = (item) => Number.isFinite(item) && item >= 0
+  const whole = (item) => Number.isSafeInteger(item) && item >= 0
+  if (value.basis !== "api-equivalent-not-billed" || !nonnegative(value.projectedFullUSD) ||
+    !nonnegative(value.observedUSD) || !(Number.isFinite(value.quotaDeltaPercent) && value.quotaDeltaPercent > 0) ||
+    !whole(value.spanMs) || !whole(value.trackingSince) || !whole(value.observedAt) ||
+    value.trackingSince > value.observedAt || value.observedAt - value.trackingSince !== value.spanMs ||
+    !whole(value.records) || !whole(value.pricedRecords) || !whole(value.unpricedRecords) || !whole(value.partialRecords) ||
+    value.pricedRecords + value.unpricedRecords !== value.records || value.partialRecords > value.records ||
+    value.pricedRecords < 1 || value.unpricedRecords !== 0 || value.partialRecords !== 0 ||
+    typeof value.partial !== "boolean") return undefined
+  // Same computation as the backend (observedUSD * 100 / delta); a small relative
+  // tolerance covers serialization only. Partial samples must clear the backend's
+  // proof floors; a full projection clears its window's live gates.
+  const expected = value.observedUSD * 100 / value.quotaDeltaPercent
+  if (!(Math.abs(value.projectedFullUSD - expected) <= 1e-9 * Math.max(1, expected))) return undefined
+  const floors = value.partial
+    ? { spanMs: MIN_PROOF_SPAN_MS, deltaPercent: MIN_PROOF_DELTA_PERCENT }
+    : quotaValueFloors(windowName)
+  if (value.spanMs < floors.spanMs || value.quotaDeltaPercent < floors.deltaPercent) return undefined
+  const measured = measuredFields(value)
+  return {
+    basis: value.basis, projectedFullUSD: value.projectedFullUSD, observedUSD: value.observedUSD,
+    quotaDeltaPercent: value.quotaDeltaPercent, spanMs: value.spanMs, trackingSince: value.trackingSince,
+    observedAt: value.observedAt, records: value.records, pricedRecords: value.pricedRecords,
+    unpricedRecords: value.unpricedRecords, partialRecords: value.partialRecords, partial: value.partial,
+    ...(measured === undefined ? {} : measured),
+  }
 }
 
 // Only the totals the chart can use; null when the stored row is not in shape.
@@ -316,30 +411,49 @@ function historyCumulative(value) {
   return out
 }
 
-export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, projectDirectory, port = 4175 }) {
+export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, rediscover, verifyEndpoint = endpointAccepts, projectDirectory, port = 4175 }) {
   const upstream = checkedOrigin(openCodeURL ?? "http://127.0.0.1")
   if ((!resolveEndpoint && !token?.trim()) || !projectDirectory?.trim()) throw new Error("OpenCode token and project directory are required")
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid local UI port")
   const directory = resolve(projectDirectory)
+  const rediscoverEndpoint = rediscover ?? (() => Service.discover())
+  // A pinned endpoint outlives the host it pointed at. Once a replacement is
+  // verified it becomes the primary; the next restart repeats the recovery.
+  let recoveredEndpoint
   const sameDirectory = (value) => {
     const found = resolve(value)
     return found === directory || found.toLowerCase() === directory.toLowerCase()
   }
-  async function upstreamJSON(url, { method = "GET", body, timeoutMs = 30_000 } = {}) {
-    // Discover for each call: a restarted host can change both port and password.
-    // Never retry writes, whose response may have been lost after application.
-    const endpoint = resolveEndpoint ? await resolveEndpoint() : {
-      url: upstream.origin, auth: { type: "basic", username: "opencode", password: token },
-    }
-    if (!endpoint) throw new Error("No healthy OpenCode service is available")
+  async function upstreamRequest(endpoint, url, { method, body, timeoutMs }) {
     const origin = checkedOrigin(endpoint.url)
     const target = new URL(url.pathname + url.search, origin)
     const response = await fetch(target, {
       method, body, redirect: "error", signal: AbortSignal.timeout(timeoutMs),
       headers: { ...Service.headers(endpoint), accept: "application/json", "x-opencode-directory": directory, ...(body ? { "content-type": "application/json" } : {}) },
     })
-    if (!response.ok) throw new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}`)
+    if (!response.ok) throw Object.assign(new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}`), { status: response.status })
     return JSON.parse(await readLimited(response))
+  }
+  async function upstreamJSON(url, { method = "GET", body, timeoutMs = 30_000 } = {}) {
+    // Discover for each call: a restarted host can change both port and password.
+    const endpoint = recoveredEndpoint ?? (resolveEndpoint ? await resolveEndpoint() : {
+      url: upstream.origin, auth: { type: "basic", username: "opencode", password: token },
+    })
+    if (!endpoint) throw new Error("No healthy OpenCode service is available")
+    try {
+      return await upstreamRequest(endpoint, url, { method, body, timeoutMs })
+    } catch (error) {
+      if (error?.status !== 401 && !hostGone(error)) throw error
+      // One attempt per call, and the original error wins when nothing verifies.
+      let candidate
+      try { candidate = await rediscoverEndpoint() } catch { candidate = undefined }
+      if (!candidate || !(await verifyEndpoint(candidate))) throw error
+      recoveredEndpoint = candidate
+      console.warn("[quartermaster] local UI reconnected to the OpenCode host after a rejected credential or lost connection")
+      // Never replay a write: its response may have been lost after application.
+      if (method !== "GET") throw new Error(`OpenCode host connection was refreshed; retry the ${method} request`)
+      return upstreamRequest(candidate, url, { method, body, timeoutMs })
+    }
   }
   async function projectIDForDirectory() {
     const endpoint = new URL("/api/location", upstream)
@@ -517,7 +631,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, proje
         const windows = []
         let dropped = 0
         for (const row of (windowsQuery ? result.windows : result.points).slice(0, QUOTA_HISTORY_MAX_PAGE)) {
-          const item = windowsQuery ? historyWindow(row, counter, parsed.input) : historyPoint(row, counter)
+          const item = windowsQuery ? historyWindow(row, counter, parsed.input) : historyPoint(row, counter, parsed.input.windowName)
           if (item) (windowsQuery ? windows : points).push(item)
           else dropped++
         }
@@ -527,9 +641,11 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, proje
         const nextCursor = timestampCursor(result.nextCursor) &&
           (parsed.input.cursor === undefined || Number(result.nextCursor) > Number(parsed.input.cursor))
           ? result.nextCursor : null
+        const savedEstimate = historySavedEstimate(result.savedEstimate, parsed.input.windowName)
         send(res, 200, {
           status: "ok", points, ...(windowsQuery ? { windows } : {}), dropped: dropped + counter.bad,
           nextCursor,
+          ...(savedEstimate ? { savedEstimate } : {}),
           cumulative: windowsQuery ? null : historyCumulative(result.cumulative),
           ...(metadata && wholeNumber(metadata.rawRetentionMs) && wholeNumber(metadata.rawSince) && wholeNumber(metadata.pageSize)
              ? { metadata: { rawRetentionMs: metadata.rawRetentionMs, rawSince: metadata.rawSince, pageSize: metadata.pageSize,
@@ -577,7 +693,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, proje
             const estimate = quotaEstimate(window.estimate)
             // The backend gates dollars to a fresh source at the exact observation
             // clock; the gateway repeats the check so a stale value cannot cross it.
-            const value = quotaApiValue(window.apiValue)
+            const value = quotaApiValue(window.apiValue, window.name)
             const apiValue = !source.stale && source.authenticated !== false && value?.observedAt === source.checkedAt ? value : undefined
             const instanceAnchorAt = wholeNumber(window.instanceAnchorAt) && wholeNumber(source.checkedAt) &&
               window.instanceAnchorAt <= source.checkedAt ? window.instanceAnchorAt : undefined

@@ -24,10 +24,11 @@ import { adoptProjectQuartermasterOptions, readNativeConfiguration, type Configu
 import { modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
 import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
-import { QuotaHistory, type QuotaHistoryQuery } from "./quota-history.ts"
-import { QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
-import { readQuotaPriceTable } from "./telemetry/prices.ts"
+import { QuotaHistory, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
+import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
+import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
+import { TokenLedger } from "./telemetry/ledger.ts"
 
 const COOLDOWN_STORAGE_KEY = "availability/cooldowns-v1"
 const AVAILABILITY_REFRESH_MS = 60_000
@@ -188,7 +189,26 @@ export async function registerAgentRouting(
   // Forecasts adjust ranking only for window-protection; they never change
   // eligibility or cooldowns.
   const estimates = await QuotaEstimates.load(ctx.storage)
-  const history = new QuotaHistory(ctx.storage)
+  // Read-only view of the same store for close-time measurement. It never ingests,
+  // prunes or folds, so it cannot disturb the collector's ledger; its one store
+  // scan runs per closed window, not per request.
+  const measuredLedger = new TokenLedger(ctx.storage)
+  let quotaPrices: PriceTable | undefined
+  const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through) => {
+    const records = await measuredLedger.recordsBetween(since, through)
+    if (records.length === 0) {
+      // ponytail: an empty range cannot distinguish an idle span from raw rows
+      // removed by retention or a destructive tidy-up, so report a lower bound.
+      // Add a ledger tombstone/removal counter if a $0 window must read complete.
+      return { usd: 0, pricedRecords: 0, unpricedRecords: 0, partialRecords: 0, cacheIncomplete: false, complete: false, since, through }
+    }
+    const prices = quotaPrices ?? await readQuotaPriceTable(
+      () => ctx.model.list(), Date.now,
+      { fetchApiPrices: config.fetchApiPrices, wait: false, ...(priceFetch === undefined ? {} : { fetch: priceFetch }) },
+    )
+    return { ...measureSpend(records, sourceID, config, prices), since, through }
+  }
+  const history = new QuotaHistory(ctx.storage, undefined, measuredBetween)
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
     try {
@@ -203,10 +223,12 @@ export async function registerAgentRouting(
       let plan: QuotaValuePlan | undefined
       if (quotaValues && result) {
         try {
-          plan = await quotaValues.prepare(result, now, await readQuotaPriceTable(
+          const prices = await readQuotaPriceTable(
             () => ctx.model.list(), Date.now,
             { fetchApiPrices: config.fetchApiPrices, wait: false, ...(priceFetch === undefined ? {} : { fetch: priceFetch }) },
-          ))
+          )
+          quotaPrices = prices
+          plan = await quotaValues.prepare(result, now, prices)
         } catch {
           plan = undefined
         }

@@ -152,6 +152,59 @@ test("closed windows are narrowed, preserving inferred boundaries and unknown va
   assert.deepEqual(body.metadata, { rawRetentionMs: 100, rawSince: 5, pageSize: 2, rangeAppliesTo: "windows", closedRetention: "indefinite" })
 })
 
+test("a saved estimate crosses the gateway only in its validated shape", async (t) => {
+  const saved = {
+    basis: "api-equivalent-not-billed", projectedFullUSD: 61.7, observedUSD: 1.234,
+    quotaDeltaPercent: 2, spanMs: 300_000, trackingSince: 1_000_000, observedAt: 1_300_000,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, partial: true, secret: "x",
+  }
+  const { get } = await harness(t, { output: { status: "ok", points: [], windows: [], nextCursor: null, savedEstimate: saved } })
+  const response = await get("kind=windows&sourceID=codex&windowName=weekly")
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  const { secret: _secret, ...narrowed } = saved
+  assert.deepEqual(body.savedEstimate, narrowed)
+  assert.equal("secret" in body.savedEstimate, false)
+})
+
+test("a malformed saved estimate is dropped without failing the page", async (t) => {
+  for (const saved of [
+    { basis: "api-equivalent-not-billed", projectedFullUSD: 1, observedUSD: 1, quotaDeltaPercent: 0,
+      spanMs: 0, trackingSince: 1, observedAt: 1, records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, partial: true },
+    { basis: "api-equivalent-not-billed", projectedFullUSD: 1, observedUSD: 1, quotaDeltaPercent: 2,
+      spanMs: 0, trackingSince: 1, observedAt: 1, records: 2, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, partial: true },
+  ]) {
+    const { get } = await harness(t, { output: { status: "ok", points: [], windows: [], nextCursor: null, savedEstimate: saved } })
+    const response = await get("kind=windows&sourceID=codex&windowName=weekly")
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal("savedEstimate" in body, false)
+  }
+})
+
+test("a live value clears its own window's projection floor", async (t) => {
+  const fast = value({ projectionStatus: "estimated", reason: null, projectedFullUSD: 200, observedUSD: 1,
+    quotaDeltaPercent: 0.5, trackingSince: 1_000, observedAt: 301_000, spanMs: 300_000 })
+  const { get } = await harness(t, { output: { status: "ok", points: [point(301_000, fast)], windows: [], nextCursor: null } })
+  const long = await (await get("sourceID=codex&windowName=weekly")).json()
+  assert.equal(long.points[0].apiValue?.projectedFullUSD, 200)
+  const short = await (await get("sourceID=codex&windowName=daily")).json()
+  assert.equal("apiValue" in short.points[0], false)
+})
+
+test("a saved estimate clears its own window's floor", async (t) => {
+  const saved = {
+    basis: "api-equivalent-not-billed", projectedFullUSD: 200, observedUSD: 1,
+    quotaDeltaPercent: 0.5, spanMs: 300_000, trackingSince: 1_000, observedAt: 301_000,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, partial: false,
+  }
+  const { get } = await harness(t, { output: { status: "ok", points: [], windows: [], nextCursor: null, savedEstimate: saved } })
+  const long = await (await get("kind=windows&sourceID=codex&windowName=weekly")).json()
+  assert.equal(long.savedEstimate?.projectedFullUSD, 200)
+  const short = await (await get("kind=windows&sourceID=codex&windowName=daily")).json()
+  assert.equal("savedEstimate" in short, false)
+})
+
 test("closed windows drop malformed rows and optional values independently", async (t) => {
   const estimated = value({ projectionStatus: "estimated", reason: null, projectedFullUSD: 10, observedAt: 901_000, spanMs: 900_000, quotaDeltaPercent: 10 })
   const { get } = await harness(t, { output: { status: "ok", points: [], windows: [
@@ -219,4 +272,32 @@ test("quota history maps upstream failure to 502", async (t) => {
   const response = await get("sourceID=codex&windowName=weekly")
   assert.equal(response.status, 502)
   assert.deepEqual(await response.json(), { error: "Quota history unavailable" })
+})
+
+
+test("quota history passes measured spend through and drops only a malformed block", async (t) => {
+  const measured = { usd: 2.5, pricedRecords: 2, unpricedRecords: 0, partialRecords: 0, complete: true, since: 1_000, through: 2_000 }
+  const { get } = await harness(t, { output: {
+    status: "ok", nextCursor: null, cumulative: null,
+    points: [
+      point(2_000, value({ measuredUSD: 1.25, measuredSince: 900, measuredComplete: true })),
+      point(2_000, value({ measuredUSD: 1.25, measuredSince: 3_000, measuredComplete: true })),
+    ],
+    windows: [
+      windowRow({ measured }),
+      windowRow({ measured: { ...measured, complete: true, unpricedRecords: 1 } }),
+    ],
+  } })
+  const points = await (await get("sourceID=codex&windowName=weekly")).json()
+  assert.equal(points.points[0].apiValue.measuredUSD, 1.25)
+  assert.equal(points.points[0].apiValue.measuredSince, 900)
+  assert.equal(points.points[0].apiValue.measuredComplete, true)
+  assert.equal(points.points[1].apiValue.measuredUSD, undefined, "a measured clock after the observation is dropped")
+  assert.equal(points.points[1].apiValue.observedUSD, 2.5, "the observation itself survives")
+
+  const windows = await (await get("kind=windows&sourceID=codex&windowName=weekly")).json()
+  assert.deepEqual(windows.windows[0].measured, measured)
+  assert.equal("measured" in windows.windows[1], false, "a contradicting total is dropped, not the row")
+  assert.equal(windows.windows[1].lastObservedAt, 2_000)
+  assert.equal(windows.dropped, 0, "an optional measured block never counts as a dropped row")
 })

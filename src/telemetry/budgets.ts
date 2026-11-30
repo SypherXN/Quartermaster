@@ -150,8 +150,7 @@ export function evaluateTokenBudgets(
         continue
       }
 
-      // reasoning is part of output, and cache counts are input breakdowns.
-      // Adding them again would double-count the same usage.
+      // Budgets count input + output only; report.ts observedTokens adds reasoning and cache. Do not unify.
       const { input, output } = record.counts
       const total = input + output
       if (

@@ -104,29 +104,30 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
   const page = await buildQuartermasterReport(deps, { since: 850, until: 999, limit: 2, offset: 0 }, true)
   assert.equal(page.projectID, "project-a")
   assert.deepEqual(page.totals, {
-    records: 3, observedTokens: 24, unknownTokenRecords: 1, partialTokenRecords: 0,
-    input: 14, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+    records: 4, observedTokens: 929, unknownTokenRecords: 1, partialTokenRecords: 0,
+    input: 914, output: 15, cacheRead: 0, cacheWrite: 0, reasoning: 0,
     unknownCacheRecords: 1, cacheQualityComplete: false, cacheHitRate: null, complete: false,
   })
   assert.deepEqual(page.costs, {
     status: "estimated-not-billed", basis: "input-output-cache-per-million", complete: false,
-    pricedRecords: 2, pricedTokens: 24, unpricedRecords: 1, unpricedTokens: 0, unknownTokenRecords: 1,
-    unpricedTokenPercentage: 0,
-    cacheUnpricedRecords: 0, hostReported: { currency: "USD", amount: null, records: 0, missingRecords: 3 },
+    // Another project's unpriced records are included: the report is cross-project since 5eae69f.
+    pricedRecords: 2, pricedTokens: 24, unpricedRecords: 2, unpricedTokens: 905, unknownTokenRecords: 1,
+    unpricedTokenPercentage: 97.41657696447793,
+    cacheUnpricedRecords: 0, hostReported: { currency: "USD", amount: null, records: 0, missingRecords: 4 },
     currencies: [{
       currency: "USD", estimatedAmount: 0.000022, pricedRecords: 2, pricedTokens: 24, source: "config",
       estimatedCacheReadSavings: 0, cacheSavingsRecords: 0,
       rates: [{ providerID: "provider-a", modelID: "model-a", inputPerMillion: 0.5, outputPerMillion: 1.5, currency: "USD", source: "test fixture", asOf: 800 }],
     }],
   })
-  assert.equal(page.freshness.latestObservedAt, 950)
+  assert.equal(page.freshness.latestObservedAt, 975)
   assert.equal(page.freshness.complete, false)
-  assert.equal(page.errors.total, 1)
+  assert.equal(page.errors.total, 3)
   assert.equal(page.errors.complete, false)
-  assert.equal(page.errors.byClassification["rate-limit"].count, 1)
+  assert.equal(page.errors.byClassification["rate-limit"].count, 2)
   assert.equal(page.pluginAttribution.attribution, "self-reported-unverified")
   assert.equal(page.pluginAttribution.verified, false)
-  assert.equal(page.pluginAttribution.unknownRecords, 1)
+  assert.equal(page.pluginAttribution.unknownRecords, 2)
   assert.equal(page.pluginAttribution.ambiguousRecords, 1)
   const counted = {
     partialRecords: 0, input: 14, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0,
@@ -134,18 +135,20 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
   }
   assert.deepEqual(page.pluginAttribution.dimensions.items, [{
     pluginID: "plugin-a", pluginName: "Plugin A", attribution: "self-reported-unverified",
-    records: 2, observedTokens: 24, unknownTokenRecords: 0, ...counted,
+    records: 2, observedTokens: 24, unknownTokenRecords: 0, ...counted, apiCosts: null,
   }])
   assert.deepEqual(page.agentAttribution.dimensions.items, [{
     agentID: "reviewer", evidence: "exact-assistant-message", records: 2,
-    observedTokens: 24, unknownTokenRecords: 0, ...counted,
+    observedTokens: 24, unknownTokenRecords: 0, ...counted, apiCosts: null,
+    sessions: 2, lastObservedAt: 925,
+    models: [{ providerID: "provider-a", modelID: "model-a", records: 2, observedTokens: 24 }],
   }])
-  assert.equal(page.agentAttribution.unknownRecords, 1)
+  assert.equal(page.agentAttribution.unknownRecords, 2)
   assert.equal(page.planAttribution.status, "model-match-unique")
   assert.equal(page.planAttribution.evidence, "exact-model-reference")
   assert.equal(page.planAttribution.complete, false)
-  assert.equal(page.planAttribution.totalRecords, 3)
-  assert.equal(page.planAttribution.unknownRecords, 1)
+  assert.equal(page.planAttribution.totalRecords, 4)
+  assert.equal(page.planAttribution.unknownRecords, 2)
   assert.equal(page.planAttribution.ambiguousRecords, 0)
   assert.deepEqual(page.planAttribution.dimensions.items, [{
     plan: "p", evidence: "exact-model-reference", records: 2, observedTokens: 24, unknownTokenRecords: 0, ...counted,
@@ -154,21 +157,20 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
   assert.equal(page.budgets[0].remainingTokens, null)
   assert.equal(page.budgets[0].complete, false)
   assert.equal(page.budgets[1].observedTokens, 0)
-  assert.equal(page.budgets[1].unknownRecords, 3)
+  assert.equal(page.budgets[1].unknownRecords, 4)
   assert.equal(page.refresh, "reread")
   const next = await buildQuartermasterReport(deps, { limit: 2, offset: page.dimensions.nextOffset! }, false)
   assert.equal(next.dimensions.offset, 2)
-  assert.equal(next.totals.records, 3)
+  assert.equal(next.totals.records, 4)
   assert.equal(next.refresh, "not-requested")
-  assert.equal(JSON.stringify(page).includes("project-b"), false)
+  // Cross-project since 5eae69f: other projects' rows are grouped and listed by project ID.
+  assert.equal(JSON.stringify(page).includes("project-b"), true)
   assert.equal(JSON.stringify(page).includes("error-unknown"), false)
   assert.equal(JSON.stringify(page).includes("session-a"), false)
   assert.equal(JSON.stringify(page).includes("message-a"), false)
+  // Cross-project: the selected project does not narrow the report.
   const projectB = await buildQuartermasterReport({ ...deps, projectID: "project-b" }, { limit: 2, offset: 0 }, false)
-  assert.equal(projectB.pluginAttribution.unknownRecords, 1)
-  assert.deepEqual(projectB.pluginAttribution.dimensions.items, [])
-  assert.equal(projectB.agentAttribution.unknownRecords, 1)
-  assert.equal(projectB.planAttribution.unknownRecords, 1)
+  assert.deepEqual(projectB.totals, next.totals)
 })
 
 test("sessions roll child sessions into their root and report context occupancy", async () => {
@@ -405,14 +407,14 @@ test("compaction stays beside its model and out of host totals", async () => {
   assert.equal(page.totals.observedTokens, 15)
   assert.equal(page.compaction.includedInTotals, false)
   assert.equal(page.compaction.records, 1)
-  assert.equal(page.compaction.observedTokens, 840)
+  assert.equal(page.compaction.observedTokens, 1040) // 800 + 40 + 200 cache read
   const [item] = page.compaction.dimensions.items
   assert.equal(item?.modelID, "summarizer")
   assert.equal(item?.lastInputTokens, 1_000)
   assert.equal(item?.contextLimit, 2_000)
   assert.equal(item?.contextPercent, 50)
   assert.equal(page.dimensions.items.some((row) => row.value === "provider-b"), false)
-  assert.equal(JSON.stringify(page.costs).includes("840"), false)
+  assert.equal(JSON.stringify(page.costs).includes("1040"), false)
 })
 
 function breakdownToken(overrides: Partial<TokenTelemetryRecord> & Pick<TokenTelemetryRecord, "hostEventID">): TokenTelemetryRecord {
@@ -559,19 +561,20 @@ test("pruned host rows keep model, agent, plan, and cache totals", async () => {
 
   const model = page.dimensions.items.find((item) => item.dimension === "model" && item.value === "cursor/grok")
   assert.ok(model)
-  assert.equal(model.observedTokens, 135)
+  // observedTokens counts all five classes: old 100+20+4+80+20 = 224, kept 15.
+  assert.equal(model.observedTokens, 239)
   assert.equal(model.cacheRead, 80)
   assert.equal(model.cacheWrite, 20)
   assert.equal(model.cacheHitRate, 0.8)
   assert.equal(model.hostCostUSD, 1.5)
   assert.equal(model.hostCostMissing, 1)
   assert.equal(page.agentAttribution.totalRecords, 2)
-  assert.equal(page.agentAttribution.dimensions.items.find((item) => item.agentID === "build")?.observedTokens, 120)
+  assert.equal(page.agentAttribution.dimensions.items.find((item) => item.agentID === "build")?.observedTokens, 224)
   assert.equal(page.agentAttribution.dimensions.items.find((item) => item.agentID === "build")?.cacheHitRate, 0.8)
   assert.equal(page.planAttribution.totalRecords, 2)
-  assert.equal(page.planAttribution.dimensions.items.find((item) => item.plan === "p")?.observedTokens, 120)
-  assert.equal(page.sessions.items.reduce((sum, item) => sum + item.observedTokens, 0), 15)
-  assert.equal(page.totals.observedTokens, 135)
+  assert.equal(page.planAttribution.dimensions.items.find((item) => item.plan === "p")?.observedTokens, 224)
+  assert.equal(page.sessions.items.reduce((sum, item) => sum + item.observedTokens, 0), 239)
+  assert.equal(page.totals.observedTokens, 239)
   assert.equal(page.totals.cacheRead, 80)
   assert.equal(page.totals.cacheHitRate, 0.8)
   assert.equal(page.costs.pricedTokens, 15)

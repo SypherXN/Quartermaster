@@ -76,10 +76,12 @@ test("synthetic host-event replay reconciles to the active-project RPC report", 
   const report = await requestReport(ctx as unknown as Pick<Context, "rpc">, { refresh: true })
   assert.equal(report.status, "ok")
   if (report.status !== "ok") return
-  assert.equal(report.totals.records, 3)
-  assert.equal(report.totals.observedTokens, 22)
+  // The report is cross-project (usage is grouped by project, narrowed only by
+  // directory ignores); budgets below stay scoped to the active project.
+  assert.equal(report.totals.records, 5)
+  assert.equal(report.totals.observedTokens, 240)
   assert.equal(report.costs.pricedTokens, 2)
-  assert.equal(report.costs.unpricedTokens, 20)
+  assert.equal(report.costs.unpricedTokens, 238)
   assert.equal(report.costs.complete, false)
   assert.equal(report.costs.currencies[0].estimatedAmount, 0.000006)
   assert.deepEqual(report.costs.currencies[0].rates, [{
@@ -88,30 +90,27 @@ test("synthetic host-event replay reconciles to the active-project RPC report", 
   }])
   assert.equal(report.dimensions.items.some((row) => row.dimension === "model" && row.value === "provider-a/model-a"), true)
   assert.equal(report.dimensions.items.some((row) => row.dimension === "provider" && row.value === null), true)
-  assert.deepEqual(report.agentAttribution.dimensions.items, [{
-    agentID: "reviewer", evidence: "exact-assistant-message", records: 2,
-    observedTokens: 20, unknownTokenRecords: 0,
-    partialRecords: 0, input: 12, output: 8, cacheRead: 0, cacheWrite: 0, reasoning: 0,
-    unknownCacheRecords: 0, hostCostUSD: null, hostCostMissing: 2, cacheHitRate: null,
-  }])
-  assert.equal(report.agentAttribution.unknownRecords, 1)
+  assert.deepEqual(report.agentAttribution.dimensions.items.map((row) => [row.agentID, row.records, row.observedTokens, row.input, row.output]), [
+    ["writer", 1, 200, 100, 100],
+    ["reviewer", 2, 20, 12, 8],
+  ])
+  assert.equal(report.agentAttribution.unknownRecords, 2)
   assert.equal(report.planAttribution.status, "model-match-unique")
   assert.equal(report.planAttribution.evidence, "exact-model-reference")
   assert.equal(report.planAttribution.complete, false)
-  assert.equal(report.planAttribution.totalRecords, 3)
-  assert.equal(report.planAttribution.unknownRecords, 2)
+  assert.equal(report.planAttribution.totalRecords, 5)
+  assert.equal(report.planAttribution.unknownRecords, 4)
   assert.equal(report.planAttribution.ambiguousRecords, 0)
   assert.deepEqual(report.planAttribution.dimensions.items, [{
     plan: "p", evidence: "exact-model-reference", records: 1, observedTokens: 2, unknownTokenRecords: 0,
     partialRecords: 0, input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0,
     unknownCacheRecords: 0, hostCostUSD: null, hostCostMissing: 1, cacheHitRate: null,
   }])
-  assert.equal(report.errors.total, 1)
+  assert.equal(report.errors.total, 2)
   assert.equal(report.errors.byClassification["rate-limit"].latestObservedAt, 1500)
   assert.equal(report.errors.complete, false)
   assert.equal(report.budgets[0].complete, false)
   assert.equal(report.budgets[0].remainingTokens, null)
   assert.equal(report.refresh, "reread")
-  assert.equal(JSON.stringify(report).includes("project-b"), false)
   assert.equal(JSON.stringify(report).includes("event-a"), false)
 })

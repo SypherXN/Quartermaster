@@ -242,3 +242,19 @@ test("stored and exported rows whitelist telemetry metadata", async () => {
   assert.doesNotMatch(JSON.stringify([...storage.values.values()]), /secret/)
   assert.doesNotMatch(JSON.stringify(await ledger.list()), /secret|prompt|credentials/)
 })
+
+
+test("recordsBetween reads completedAt in (from, through] without pruning or removing rows", async () => {
+  const storage = new MemoryStorage()
+  const ledger = new TokenLedger(storage)
+  const base = Date.now() - 3_600_000
+  await ledger.ingest(record("before", "project-a", base))
+  await ledger.ingest(record("at-from", "project-a", base + 1_000))
+  await ledger.ingest(record("inside", "project-a", base + 2_000))
+  await ledger.ingest(record("at-through", "project-a", base + 3_000))
+  await ledger.ingest(record("after", "project-a", base + 4_000))
+  const rows = await ledger.recordsBetween(base + 1_000, base + 3_000)
+  assert.deepEqual(rows.map((row) => row.hostEventID), ["inside", "at-through"])
+  assert.equal(storage.values.size, 5, "a range read never prunes or deletes")
+  assert.deepEqual(await ledger.recordsBetween(base + 3_000, base + 1_000), [], "a reversed range is empty")
+})

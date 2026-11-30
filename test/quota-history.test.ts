@@ -11,7 +11,7 @@ import {
   type QuotaHistoryResult,
 } from "../src/quota-history.ts"
 import { QUARTERMASTER_RPC, registerQuartermasterRpc } from "../src/rpc.ts"
-import { QuotaValueTracker, VALUE_REASON_RESTARTED, type QuotaApiValue } from "../src/quota-values.ts"
+import { QuotaValueTracker, VALUE_REASON_CACHE, VALUE_REASON_NEED_DELTA, VALUE_REASON_NEED_SPAN, VALUE_REASON_RESTARTED, type QuotaApiValue } from "../src/quota-values.ts"
 import type { UsageReadResult, UsageSnapshot, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
 
 const MIN = 60_000
@@ -1311,6 +1311,19 @@ const unavailableAt = (at: number): QuotaApiValue => ({
   ...apiAt(at, 1), projectedFullUSD: null, projectionStatus: "unavailable", reason: "API prices unavailable",
 })
 const maxedAt = (at: number) => ({ event: "maxed" as const, segmentID: `qseg:${at}`, capturedAt: at, value: apiAt(at, usdAt(at)) })
+// A matched observation the live tracker rejected before its coverage checks:
+// short span (or slow delta), positive quota delta, clean record counts.
+const partialAt = (observedAt: number, observedUSD: number, over: Partial<QuotaApiValue> = {}): QuotaApiValue => ({
+  ...apiAt(observedAt, observedUSD),
+  projectedFullUSD: null,
+  projectionStatus: "unavailable",
+  reason: VALUE_REASON_NEED_SPAN,
+  quotaDeltaPercent: 2,
+  spanMs: 5 * MIN,
+  trackingSince: observedAt - 5 * MIN,
+  coverageProven: true,
+  ...over,
+})
 
 function windowHarness(storage: never, snapshots: Record<number, unknown[]> = {}, apiValues: Record<number, QuotaApiValue> = {}) {
   const estimates = new QuotaEstimates()
@@ -1331,6 +1344,349 @@ function windowHarness(storage: never, snapshots: Record<number, unknown[]> = {}
   }
   return { record, windows, storage }
 }
+
+test("a saved partial estimate is exposed when the live value and closed windows are absent", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 5 * MIN
+  const { record: rec, windows } = windowHarness(storage, {}, {
+    [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+    [at]: partialAt(at, 1.234),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 20)
+  await rec(history, at, 22)
+
+  const page = await windows(history)
+  assert.deepEqual(page.windows, [], "no closed window and so no average")
+  assert.deepEqual(page.savedEstimate, {
+    basis: "api-equivalent-not-billed",
+    projectedFullUSD: 61.7,
+    observedUSD: 1.234,
+    quotaDeltaPercent: 2,
+    spanMs: 5 * MIN,
+    trackingSince: t0,
+    observedAt: at,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0,
+    partial: true,
+  })
+  // The same series read as points carries the same fallback.
+  const points = await history.query({ sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(points.savedEstimate?.projectedFullUSD, 61.7)
+})
+
+test("a saved fallback also projects a slow interval whose delta is below the live threshold", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 20 * MIN
+  const { record: rec, windows } = windowHarness(storage, {}, {
+    [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+    [at]: partialAt(at, 0.5, {
+      reason: VALUE_REASON_NEED_DELTA, quotaDeltaPercent: 0.5, spanMs: 20 * MIN, trackingSince: t0,
+    }),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 20)
+  await rec(history, at, 20.5)
+  assert.equal((await windows(history)).savedEstimate?.projectedFullUSD, 100)
+  assert.equal((await windows(history)).savedEstimate?.partial, true)
+})
+
+test("a saved fallback prefers the current instance's last valid projection across a restart", async () => {
+  const { storage } = fakeStorage()
+  const { record: rec, windows } = windowHarness(storage, {}, {
+    [t0 + 5 * MIN]: apiAt(t0 + 5 * MIN, 3),
+    [t0 + 10 * MIN]: partialAt(t0 + 10 * MIN, 0, {
+      trackingSince: t0 + 10 * MIN, spanMs: 0, quotaDeltaPercent: 0, reason: VALUE_REASON_RESTARTED,
+    }),
+  })
+  const history = new QuotaHistory(storage, () => t0 + 11 * MIN)
+  await rec(history, t0, 20)
+  await rec(history, t0 + 5 * MIN, 30)
+  await rec(history, t0 + 10 * MIN, 30)
+
+  const page = await windows(history)
+  assert.equal(page.savedEstimate?.projectedFullUSD, 30, "the last valid projection, not the restart observation")
+  assert.equal(page.savedEstimate?.partial, false)
+  assert.equal(page.savedEstimate?.observedAt, t0 + 5 * MIN)
+})
+
+test("a real tracker proves only fully covered short samples, and RPC carries the saved estimate", async () => {
+  const config = parseConfig({ usageSources: { openai: "codex" }, tokenRates: [{
+    providerID: "openai", modelID: "m", inputPerMillion: 10, outputPerMillion: 20,
+    currency: "USD", source: "test", asOf: 1,
+  }] })
+  const run = async (cache: number) => {
+    const { storage } = fakeStorage()
+    const tracker = new QuotaValueTracker(config)
+    const estimates = new QuotaEstimates()
+    const history = new QuotaHistory(storage, () => t0 + 10 * MIN)
+    const observe = async (at: number, percent: number) => {
+      // A non-long window keeps the live gate above the proof floor.
+      const usage = usageAt(at, percent, { sourceID: "codex", windows: [
+        { name: "daily", usedPercent: percent, state: "ok", resetsAt: null },
+      ] })
+      estimates.observe(usage, at)
+      await history.record(usage, estimates, at, undefined, await tracker.prepare(usage, at, new Map()))
+    }
+    await observe(t0, 20)
+    tracker.addTokenRecord({
+      hostContractVersion: "2.0.18", hostEventID: "e", sourceEvent: "session.step.ended",
+      hostSessionID: "s", hostMessageID: "e", hostProjectID: "p", parentSessionID: null,
+      hostAgentID: null, providerID: "openai", modelID: "m", variant: null, completedAt: t0 + MIN,
+      counts: { input: 100_000, output: 0, reasoning: 0, cacheRead: cache, cacheWrite: 0 },
+      usageStatus: "reported", partial: false,
+    } as never)
+    await observe(t0 + 5 * MIN, 22)
+    return history.query({ kind: "windows", sourceID: "codex", windowName: "daily" }) as Promise<QuotaHistoryResult>
+  }
+  const clean = await run(0)
+  assert.equal(clean.savedEstimate?.partial, true)
+  assert.equal(clean.savedEstimate?.observedUSD, 1)
+  assert.equal(clean.savedEstimate?.projectedFullUSD, 50)
+  assert.equal((await run(5_000)).savedEstimate, undefined, "cache-priced work is not proven")
+
+  const { storage } = fakeStorage()
+  const history = new QuotaHistory(storage, () => t0)
+  const fixture = rpcFixture({ quotaHistory: (input: never) => history.query(input) })
+  await fixture.register()
+  await history.record(usageAt(t0, 20), new QuotaEstimates(), t0, undefined, {
+    valueFor: () => ({ apiValue: partialAt(t0, 1, { observedAt: t0, trackingSince: t0 - 5 * MIN }), commit() {} }),
+  } as never)
+  const result = await fixture.client().quotaHistory({ kind: "windows", sourceID: "go", windowName: "weekly" })
+  assert.equal(result.savedEstimate?.projectedFullUSD, 50)
+})
+
+// Drives a real tracker through two observations with one priced (or not) record.
+function trackedHarness(over: { rate?: number } = {}) {
+  const config = parseConfig({ usageSources: { openai: "codex" }, tokenRates: [{
+    providerID: "openai", modelID: "m", inputPerMillion: over.rate ?? 10, outputPerMillion: 20,
+    currency: "USD", source: "test", asOf: 1,
+  }] })
+  const { storage, map } = fakeStorage()
+  const tracker = new QuotaValueTracker(config)
+  const estimates = new QuotaEstimates()
+  let clock = t0
+  const history = new QuotaHistory(storage, () => clock)
+  const observe = async (at: number, percent: number) => {
+    clock = at
+    const usage = usageAt(at, percent, { sourceID: "codex" })
+    estimates.observe(usage, at)
+    await history.record(usage, estimates, at, undefined, await tracker.prepare(usage, at, new Map()))
+  }
+  const token = (id: string, at: number, input: number, modelID = "m", cacheRead = 0) => tracker.addTokenRecord({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: "s", hostMessageID: id, hostProjectID: "p", parentSessionID: null,
+    hostAgentID: null, providerID: "openai", modelID, variant: null, completedAt: at,
+    counts: { input, output: 0, reasoning: 0, cacheRead, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  } as never)
+  const saved = async () =>
+    (await history.query({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult).savedEstimate
+  return { config, map, history, observe, token, saved, tracker }
+}
+
+test("a one-point wobble closes no window in history or the tracker", async () => {
+  const run = trackedHarness()
+  await run.observe(t0, 50)
+  run.token("a", t0 + MIN, 100_000)
+  await run.observe(t0 + 5 * MIN, 51)
+  // A multi-step descent of one point per read: rounding or rolling expiry, never
+  // a cycle boundary.
+  for (const [index, percent] of [50, 49, 48, 47].entries()) {
+    await run.observe(t0 + (10 + index * 5) * MIN, percent)
+  }
+  assert.equal(windowKeys(run.map).length, 0, "no inferred reset row")
+  const page = await run.history.query({ sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+  assert.deepEqual(page.points.map((point) => point.cycleBoundary), [false, false, false, false, false, false])
+  assert.equal(page.points.some((point) => (point.apiValueSnapshots?.length ?? 0) > 0), false)
+  assert.equal(run.tracker.latestValue("codex", "weekly")?.trackingSince, t0, "the tracker kept its anchor")
+
+  // A real two-point drop is one boundary in both layers.
+  await run.observe(t0 + 30 * MIN, 45)
+  assert.equal(windowKeys(run.map).length, 1)
+  const closed = await run.history.query({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(closed.windows?.length, 1)
+  assert.equal(closed.windows?.[0].deadlineCrossed, false)
+  assert.equal(run.tracker.latestValue("codex", "weekly")?.trackingSince, t0 + 30 * MIN)
+})
+
+test("history closes a window on a crossed deadline even with a one-point drop", async () => {
+  const { storage, map } = fakeStorage()
+  const { record: rec, windows } = windowHarness(storage)
+  const history = new QuotaHistory(storage, () => t0 + 20 * MIN)
+  await rec(history, t0, 50, { resetsAt: t0 + 10 * MIN })
+  await rec(history, t0 + 11 * MIN, 49, { resetsAt: null })
+  assert.equal(windowKeys(map).length, 1)
+  const rows = (await windows(history)).windows!
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].deadlineCrossed, true)
+  assert.equal(rows[0].nextPercent, 49)
+})
+
+test("a short-window point drops a 5-15 minute estimated value without deleting the point", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0 + 10 * MIN
+  const value = { ...apiAt(at, 2), spanMs: 10 * MIN, trackingSince: at - 10 * MIN }
+  map.set(pointKeyFor("go", "daily", at), { ...storedPoint("go", "daily", at), apiValue: value })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  const page = await history.query({ sourceID: "go", windowName: "daily" }) as QuotaHistoryResult
+  assert.equal(page.points.length, 1)
+  assert.equal(page.points[0].apiValue, undefined, "a short floor rejects the value")
+  assert.equal(map.get(pointKeyFor("go", "daily", at)) !== undefined, true, "the point itself is kept")
+})
+
+test("short-sample proof needs 5 minutes and 0.5 points, and unpriced or late work is not accepted", async () => {
+  // Valid minimum: exactly 5 minutes and 0.5 points.
+  const min = trackedHarness()
+  await min.observe(t0, 20)
+  min.token("a", t0 + MIN, 100_000)
+  await min.observe(t0 + 5 * MIN, 20.5)
+  assert.equal((await min.saved())?.projectedFullUSD, 200)
+  // A late record for the frozen clock never rewrites the persisted point or the fallback.
+  const pointBefore = structuredClone(min.map.get(pointKeyFor("codex", "weekly", t0 + 5 * MIN)))
+  min.token("late", t0 + 2 * MIN, 900_000)
+  await min.observe(t0 + 5 * MIN, 20.5)
+  assert.deepEqual(min.map.get(pointKeyFor("codex", "weekly", t0 + 5 * MIN)), pointBefore)
+  assert.equal((await min.saved())?.projectedFullUSD, 200)
+
+  for (const [label, span, percent, model] of [
+    ["span below floor", 4, 22, "m"],
+    ["delta below floor", 10, 20.4, "m"],
+    ["unpriced work", 10, 22, "unpriced"],
+  ] as const) {
+    const run = trackedHarness()
+    await run.observe(t0, 20)
+    run.token("a", t0 + MIN, 100_000, model)
+    await run.observe(t0 + span * MIN, percent)
+    assert.equal(await run.saved(), undefined, label)
+  }
+})
+
+test("a parsed proof below the absolute floors is dropped", async () => {
+  for (const over of [{ quotaDeltaPercent: 0.4 }, { spanMs: 4 * MIN, trackingSince: t0 + MIN }] as const) {
+    const { storage } = fakeStorage()
+    const at = t0 + 5 * MIN
+    const { record: rec, windows } = windowHarness(storage, {}, {
+      [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+      [at]: partialAt(at, 1, over),
+    })
+    const history = new QuotaHistory(storage, () => at + MIN)
+    await rec(history, t0, 20)
+    await rec(history, at, 22)
+    assert.equal((await windows(history)).savedEstimate, undefined)
+  }
+})
+
+test("a saved estimate is suppressed once the head's reset deadline has passed", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 5 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+    [at]: partialAt(at, 1),
+  })
+  const first = new QuotaHistory(storage, () => at + MIN)
+  await rec(first, t0, 20, { resetsAt: t0 + 10 * MIN })
+  await rec(first, at, 22, { resetsAt: t0 + 10 * MIN })
+  const read = (history: QuotaHistory) =>
+    history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as Promise<QuotaHistoryResult>
+  assert.equal((await read(first)).savedEstimate?.projectedFullUSD, 50)
+  // No new observation has been archived, but the deadline is behind the query clock.
+  assert.equal((await read(new QuotaHistory(storage, () => t0 + 10 * MIN))).savedEstimate, undefined)
+  assert.equal((await read(new QuotaHistory(storage, () => t0 + 30 * MIN))).savedEstimate, undefined)
+  const later = at + MIN
+  const stale = windowHarness(storage, {}, {
+    [later]: partialAt(later, 1, { trackingSince: t0, spanMs: later - t0, quotaDeltaPercent: 2 }),
+  })
+  await stale.record(first, later, 22, { resetsAt: at })
+  assert.equal((await read(new QuotaHistory(storage, () => later + MIN))).savedEstimate?.projectedFullUSD, 50,
+    "a deadline already past when observed does not mark a new reset")
+})
+
+test("a pricing basis change clears the carried projection, even when a gap coincides", async () => {
+  const projectThenSkip = async (changeRate: boolean) => {
+    const run = trackedHarness()
+    await run.observe(t0, 20)
+    run.token("a", t0 + MIN, 100_000)
+    await run.observe(t0 + 10 * MIN, 25)
+    await run.observe(t0 + 20 * MIN, 30)
+    assert.equal((await run.saved())?.projectedFullUSD, 10)
+    if (changeRate) run.config.tokenRates![0].inputPerMillion = 20
+    // 20 minutes later exceeds the 15-minute gap limit: the gap and basis coincide.
+    await run.observe(t0 + 40 * MIN, 31)
+    return run
+  }
+  const basis = await projectThenSkip(true)
+  assert.equal(await basis.saved(), undefined, "an estimate on the old basis is gone")
+  const gap = await projectThenSkip(false)
+  assert.equal((await gap.saved())?.projectedFullUSD, 10, "a gap alone keeps the instance's last valid projection")
+})
+
+test("a saved fallback coexists with a live projection as the same frozen value", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 20 * MIN
+  const { record: rec, windows } = windowHarness(storage, {}, {
+    [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+    [at]: apiAt(at, 2),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 20)
+  await rec(history, at, 30)
+  const saved = (await windows(history)).savedEstimate
+  assert.equal(saved?.projectedFullUSD, 20)
+  assert.equal(saved?.partial, false)
+})
+
+// Isolation holds once the reanchoring observation is archived; until then the head
+// is unchanged, and only an elapsed reset deadline (tested separately) suppresses it.
+test("after a restart or reset is archived, a saved fallback does not borrow the earlier interval", async () => {
+  for (const reset of [false, true]) {
+    const { storage } = fakeStorage()
+    const { record: rec, windows } = windowHarness(storage, {}, {
+      [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+      [t0 + 5 * MIN]: partialAt(t0 + 5 * MIN, 2),
+      [t0 + 10 * MIN]: partialAt(t0 + 10 * MIN, 0, {
+        trackingSince: t0 + 10 * MIN, spanMs: 0, quotaDeltaPercent: 0, reason: VALUE_REASON_RESTARTED,
+      }),
+    })
+    const history = new QuotaHistory(storage, () => t0 + 11 * MIN)
+    await rec(history, t0, 20)
+    await rec(history, t0 + 5 * MIN, 22)
+    // A restart or a percentage drop reanchors; the earlier clean interval is a
+    // different span and must not be reused.
+    await rec(history, t0 + 10 * MIN, reset ? 2 : 22)
+    assert.equal((await windows(history)).savedEstimate, undefined, reset ? "reset" : "restart")
+  }
+})
+
+test("a saved fallback rejects coverage, count and threshold failures", async () => {
+  for (const [label, over] of [
+    ["legacy point without proof", { coverageProven: undefined }],
+    ["coverage reason", { reason: VALUE_REASON_CACHE }],
+    ["unpriced work", { records: 2, pricedRecords: 1, unpricedRecords: 1 }],
+    ["partial counts", { partialRecords: 1 }],
+    ["zero delta", { quotaDeltaPercent: 0 }],
+    ["no priced work", { records: 0, pricedRecords: 0, unpricedRecords: 0, observedUSD: null }],
+  ] as const) {
+    const { storage } = fakeStorage()
+    const at = t0 + 5 * MIN
+    const { record: rec, windows } = windowHarness(storage, {}, {
+      [t0]: partialAt(t0, 0, { trackingSince: t0, spanMs: 0, quotaDeltaPercent: 0 }),
+      [at]: partialAt(at, 1, over),
+    })
+    const history = new QuotaHistory(storage, () => at + MIN)
+    await rec(history, t0, 20)
+    await rec(history, at, 22)
+    assert.equal((await windows(history)).savedEstimate, undefined, label)
+  }
+
+  // Counts that do not add up are malformed, so the stored value is never a candidate.
+  const { storage, map } = fakeStorage()
+  seedSeries(map, "go", "weekly", [t0])
+  const head = map.get(seriesKeyFor("go", "weekly")) as Record<string, unknown>
+  map.set(seriesKeyFor("go", "weekly"), { ...head, currentValue: { ...partialAt(t0, 1), records: 3 } })
+  const history = new QuotaHistory(storage, () => t0 + MIN)
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.savedEstimate, undefined, "unmatched counts")
+})
 
 test("a failed previous-point read aborts closure; absent or malformed values stay absent", async () => {
   for (const mode of ["read-failure", "missing", "malformed"] as const) {
@@ -1808,4 +2164,97 @@ test("the first durable point of a new cycle starts its own estimate, not the cl
   assert.equal(rows.length, 2)
   assert.deepEqual(rows[0].finalEstimate, apiAt(t0, usdAt(t0)))
   assert.equal("finalEstimate" in rows[1], false, "the failed point's estimate is not history, and the old one is not borrowed")
+})
+
+
+test("a closed window persists measured spend from the ledger dependency", async () => {
+  const { storage } = fakeStorage()
+  const calls: Array<[string, number, number]> = []
+  const history = new QuotaHistory(storage, () => t0 + 20 * MIN, async (sourceID, since, through) => {
+    calls.push([sourceID, since, through])
+    return { usd: 12.5, pricedRecords: 3, unpricedRecords: 0, partialRecords: 0, complete: true, since, through }
+  })
+  const estimates = new QuotaEstimates()
+  await record(history, estimates, usageAt(t0, 10), t0)
+  await record(history, estimates, usageAt(t0 + 10 * MIN, 20), t0 + 10 * MIN)
+  assert.equal(await record(history, estimates, usageAt(t0 + 20 * MIN, 10), t0 + 20 * MIN), true)
+
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.status, "ok")
+  assert.equal(page.windows?.length, 1)
+  assert.deepEqual(page.windows?.[0].measured, {
+    usd: 12.5, pricedRecords: 3, unpricedRecords: 0, partialRecords: 0,
+    complete: true, since: t0, through: t0 + 10 * MIN,
+  })
+  assert.deepEqual(calls, [["go", t0, t0 + 10 * MIN]], "measured covers the window interval, once per close")
+})
+
+test("a measured failure or a malformed result omits the field and keeps the closed row", async () => {
+  for (const measuredBetween of [
+    async () => { throw new Error("ledger unavailable") },
+    async (_sourceID: string, since: number, through: number) => ({
+      usd: -1, pricedRecords: 0, unpricedRecords: 0, partialRecords: 0, complete: true, since, through,
+    }),
+  ]) {
+    const { storage } = fakeStorage()
+    const history = new QuotaHistory(storage, () => t0 + 20 * MIN, measuredBetween)
+    const estimates = new QuotaEstimates()
+    await record(history, estimates, usageAt(t0, 10), t0)
+    await record(history, estimates, usageAt(t0 + 10 * MIN, 20), t0 + 10 * MIN)
+    await record(history, estimates, usageAt(t0 + 20 * MIN, 10), t0 + 20 * MIN)
+    const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+    assert.equal(page.windows?.length, 1, "the row is still frozen")
+    assert.equal(page.windows?.[0].measured, undefined, "only the measurement is omitted")
+    assert.equal(page.windows?.[0].lastObservedAt, t0 + 10 * MIN)
+  }
+})
+
+test("the open window saved estimate carries measured spend additively", async () => {
+  const { storage, map } = fakeStorage()
+  map.set(seriesKeyFor("go", "weekly"), {
+    version: 1, sourceID: "go", windowName: "weekly",
+    lastObservedAt: t0 + 10 * MIN, lastPercent: 20, lastResetsAt: null, lastResetEstimated: false,
+    instanceAnchorAt: t0,
+    latestEstimate: {
+      currency: "USD", basis: "api-equivalent-not-billed", complete: false,
+      projectionStatus: "estimated", observedUSD: 1, projectedFullUSD: 60, reason: null,
+      trackingSince: t0, observedAt: t0 + 10 * MIN, spanMs: 10 * MIN, quotaDeltaPercent: 2,
+      records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0,
+      measuredUSD: 1.5, measuredSince: t0, measuredComplete: false,
+    },
+  })
+  const history = new QuotaHistory(storage, () => t0 + 20 * MIN)
+  const page = await history.query({ sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.savedEstimate?.projectedFullUSD, 60)
+  assert.equal(page.savedEstimate?.measuredUSD, 1.5)
+  assert.equal(page.savedEstimate?.measuredSince, t0)
+  assert.equal(page.savedEstimate?.measuredComplete, false)
+})
+
+
+test("a closed row inherits an incomplete live measurement", async () => {
+  const { storage, map } = fakeStorage()
+  const headAt = t0 + 10 * MIN
+  map.set(seriesKeyFor("go", "weekly"), {
+    version: 1, sourceID: "go", windowName: "weekly",
+    lastObservedAt: headAt, lastPercent: 90, lastResetsAt: null, lastResetEstimated: false,
+    instanceAnchorAt: t0,
+    currentValue: {
+      currency: "USD", basis: "api-equivalent-not-billed", complete: false,
+      projectionStatus: "unavailable", observedUSD: 1, projectedFullUSD: null,
+      reason: "Need 15 minutes of fresh observations", trackingSince: t0, observedAt: headAt,
+      spanMs: 10 * MIN, quotaDeltaPercent: 5, records: 1, pricedRecords: 1,
+      unpricedRecords: 0, partialRecords: 0,
+      measuredUSD: 1, measuredSince: t0, measuredComplete: false,
+    },
+  })
+  const history = new QuotaHistory(storage, () => t0 + 20 * MIN, async (sourceID, since, through) => ({
+    usd: 9, pricedRecords: 2, unpricedRecords: 0, partialRecords: 0, complete: true, since, through,
+  }))
+  const estimates = new QuotaEstimates()
+  assert.equal(await record(history, estimates, usageAt(t0 + 20 * MIN, 40), t0 + 20 * MIN), true)
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.windows?.length, 1)
+  assert.equal(page.windows?.[0].measured?.usd, 9)
+  assert.equal(page.windows?.[0].measured?.complete, false, "the ledger total is still a lower bound")
 })

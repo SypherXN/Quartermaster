@@ -55,7 +55,7 @@ test("UI exposes upstream HTTP status without response bodies or credentials", a
   const url = await listen(host)
   t.after(() => new Promise((done) => host.close(done)))
   const ui = createLocalUiServer({ projectDirectory: process.cwd(), port: 0,
-    resolveEndpoint: async () => ({ url }) })
+    resolveEndpoint: async () => ({ url }), rediscover: async () => undefined })
   const origin = await listen(ui)
   t.after(() => new Promise((done) => ui.close(done)))
   const response = await fetch(`${origin}/api/options`, { headers: { origin, "sec-fetch-site": "same-origin" } })

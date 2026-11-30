@@ -260,8 +260,8 @@ export interface QuartermasterReport {
     records: number
     observedTokens: number
     unknownTokenRecords: number
-    // Breakdown of the same records. reasoning is part of output and cache is
-    // part of input, so these are reported alongside observedTokens, never added.
+    // Breakdown of the same records. observedTokens is the sum of all five
+    // classes (input, output, reasoning, cacheRead, cacheWrite).
     partialTokenRecords: number
     input: number
     output: number
@@ -414,14 +414,39 @@ export interface QuartermasterReport {
   refresh: "reread" | "not-requested"
 }
 
-function tokenValue(record: TokenTelemetryRecord): number | undefined {
+// The report's token total (observedTokens): input + output + reasoning +
+// cache read + cache write, matching OpenChamber's headline. Token budgets
+// (ledger.ts knownTokenTotal, budgets.ts) deliberately count input + output
+// only, so a configured budget does not drain faster than it was set against.
+function tokenValue(record: { counts: TokenTelemetryRecord["counts"] }): number | undefined {
   const counts = record.counts
   if (!counts) return undefined
-  const total = counts.input + counts.output
-  return Number.isSafeInteger(counts.input) && counts.input >= 0 &&
-    Number.isSafeInteger(counts.output) && counts.output >= 0 && Number.isSafeInteger(total)
-    ? total
-    : undefined
+  const parts = [counts.input, counts.output, counts.reasoning, counts.cacheRead, counts.cacheWrite]
+  let total = 0
+  for (const part of parts) {
+    if (!Number.isSafeInteger(part) || part < 0) return undefined
+    total += part
+    if (!Number.isSafeInteger(total)) return undefined
+  }
+  return total
+}
+
+// Archived slices store observedTokens as input + output; add the other classes.
+function extraClasses(slice: Pick<TokenRollupSlice, "reasoning" | "cacheRead" | "cacheWrite">): number {
+  const extra = slice.reasoning + slice.cacheRead + slice.cacheWrite
+  return Number.isSafeInteger(extra) && extra >= 0 ? extra : 0
+}
+
+function reportSlice<T extends TokenRollupSlice>(slice: T): T {
+  const total = slice.observedTokens + extraClasses(slice)
+  return Number.isSafeInteger(total) ? { ...slice, observedTokens: total } : slice
+}
+
+function reportRollup(rollup: TokenRollup): TokenRollup {
+  const slices = (rollup.slices ?? []).map(reportSlice)
+  const extra = slices.reduce((sum, slice, index) => sum + (slice.observedTokens - rollup.slices[index]!.observedTokens), 0)
+  const total = rollup.observedTokens + extra
+  return { ...rollup, observedTokens: Number.isSafeInteger(total) ? total : rollup.observedTokens, slices }
 }
 
 type ApiCostAggregate = { cost: ApiComponentCost | null; legacy: number }
@@ -1393,8 +1418,8 @@ function summarizeCompaction(
   let reasoning = 0
   for (const record of records) {
     const counts = record.counts
-    const total = counts ? counts.input + counts.output : undefined
-    const known = total !== undefined && Number.isSafeInteger(total) && total >= 0 && Number.isSafeInteger(observedTokens + total)
+    const total = tokenValue(record)
+    const known = total !== undefined && Number.isSafeInteger(observedTokens + total)
     if (!known) unknownTokenRecords += 1
     else observedTokens += total
     if (record.partial) partialRecords += 1
@@ -1710,8 +1735,10 @@ export async function buildQuartermasterReport(
     deps.windowLedger ? deps.windowLedger.list(deps.projectID) : Promise.resolve([]),
   ])
   const allTokens = ledgerRows.records
-  const legacyRollups = ledgerRows.rollups
-  const lifetime = allTime ? ledgerRows.lifetime.filter((row) => !excluded(row.projectID)) : []
+  // The ledger stores input+output (its budget definition). Re-base archived
+  // rows onto the report definition from their stored category counts.
+  const legacyRollups = ledgerRows.rollups.map(reportRollup)
+  const lifetime = allTime ? ledgerRows.lifetime.filter((row) => !excluded(row.projectID)).map(reportSlice) : []
   const archivedUsage = lifetime.filter((row) => row.records > 0)
   const prices = catalog?.prices
   // A lifetime row is one combination. Presenting it as a day rollup with a

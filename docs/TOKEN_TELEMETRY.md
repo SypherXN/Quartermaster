@@ -311,9 +311,13 @@ formulas and direct-usage exclusion are unchanged.
 
 ### Token total semantics
 
-`observedTokens` remains `input + output`. Reasoning is part of output and cache
-counts are part of input, so totals also report `input`, `output`, `cacheRead`,
-`cacheWrite` and `reasoning` beside it instead of adding them again.
+`observedTokens` is `input + output + reasoning + cacheRead + cacheWrite`, the
+same all-classes total OpenChamber shows. Totals also report each class beside
+it. Token budgets are the exception: they count `input + output` only, so a
+configured budget does not drain faster than it was set against (see
+`TOKEN_BUDGETS.md`). Archived (pruned) days and lifetime rows store input +
+output; the report adds their stored reasoning and cache counts, so rows written
+before those fields were tracked undercount.
 `partialTokenRecords` counts records whose reasoning or cache fields were absent
 and were defaulted to zero. `range` echoes the applied `since`/`until` and states
 that budgets are evaluated over all history, not the report range.

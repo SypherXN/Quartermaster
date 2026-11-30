@@ -2,12 +2,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { parseConfig } from "../src/config.ts"
 import {
+  asQuotaApiValue,
+  measureSpend,
   MIN_VALUE_SPAN_MS,
   QuotaValueTracker,
+  quotaValueFloors,
   VALUE_REASON_BASIS,
   VALUE_REASON_CACHE,
   VALUE_REASON_GAP,
   VALUE_REASON_LIMIT,
+  VALUE_REASON_NEED_SPAN,
+  VALUE_REASON_NEED_SPAN_LONG,
   VALUE_REASON_NO_PRICES,
   VALUE_REASON_NON_USD,
   VALUE_REASON_RESTARTED,
@@ -537,7 +542,7 @@ test("recovery resyncs an in-process anchor and does not replay a reset snapshot
     state: "ok",
     apiValue: {
       currency: "USD", basis: "api-equivalent-not-billed", observedUSD: 10,
-      projectedFullUSD: null, projectionStatus: "unavailable", reason: "Need 15 minutes of fresh observations",
+      projectedFullUSD: null, projectionStatus: "unavailable", reason: "Need 5 minutes of fresh observations",
       trackingSince: t0 + 30 * MIN, observedAt: t0 + 30 * MIN, spanMs: 0, quotaDeltaPercent: 0,
       records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
     },
@@ -942,18 +947,165 @@ test("a real zero rate is a priced zero, an all-zero catalog row stays unpriced,
 })
 
 test("steady five-minute observations carry the anchor past the projection gate", async () => {
-  const { tracker, prices } = await anchored()
+  // A non-long window keeps the 15-minute gate; a weekly one now projects from 5.
+  const tracker = new QuotaValueTracker(rateConfig())
+  const prices: PriceTable = new Map()
+  const daily = (percent: number): UsageWindow => ({ name: "daily", usedPercent: percent, state: "ok", resetsAt: null })
+  const observe = async (at: number, percent: number) => {
+    const plan = await tracker.prepare(usage(at, percent, { windows: [daily(percent)] }), at, prices)
+    const prepared = plan?.valueFor("codex", "daily", at)
+    prepared?.commit()
+    return prepared?.apiValue
+  }
+  await observe(t0, 20)
   tracker.addTokenRecord(tokenRecord("s1", t0 + 2 * MIN, 1_000_000, 0))
   let last: QuotaApiValue | undefined
   const seen: string[] = []
   for (let minute = 5; minute <= 20; minute += 5) {
-    last = await advance(tracker, prices, t0 + minute * MIN, 20 + minute / 5)
+    last = await observe(t0 + minute * MIN, 20 + minute / 5)
     seen.push(`${minute}:${last?.projectionStatus}`)
     assert.equal(last?.trackingSince, t0, "a steady cadence never reanchors")
   }
   assert.deepEqual(seen, ["5:unavailable", "10:unavailable", "15:estimated", "20:estimated"])
   assert.equal(last?.spanMs, 20 * MIN)
   assert.equal(last?.projectedFullUSD, 10 * 100 / 4)
+})
+
+test("a one-point drop keeps the anchor and a two-point drop resets", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("e1", t0 + 5 * MIN, 1_000_000, 0))
+  await advance(tracker, prices, t0 + 10 * MIN, 25)
+
+  // Rounding or a rolling window ageing out: the span survives the wobble.
+  const wobble = await tracker.prepare(usage(t0 + 20 * MIN, 24), t0 + 20 * MIN, prices)
+  const wobbleValue = wobble?.valueFor("codex", "weekly", t0 + 20 * MIN)
+  wobbleValue?.commit()
+  assert.equal(wobbleValue?.apiValue.trackingSince, t0)
+  assert.equal(wobbleValue?.apiValueSnapshots.length, 0)
+
+  // A real drop freezes the prior segment and reanchors.
+  const reset = await tracker.prepare(usage(t0 + 30 * MIN, 22), t0 + 30 * MIN, prices)
+  const resetValue = reset?.valueFor("codex", "weekly", t0 + 30 * MIN)
+  resetValue?.commit()
+  assert.equal(resetValue?.apiValue.trackingSince, t0 + 30 * MIN)
+  assert.deepEqual(resetValue?.apiValueSnapshots.map((snapshot) => snapshot.event), ["reset"])
+})
+
+test("a crossed reset deadline resets even when the drop is one point", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("e1", t0 + 5 * MIN, 1_000_000, 0))
+  const prior = await tracker.prepare(usage(t0 + 10 * MIN, 25, { resetsAt: t0 + 20 * MIN }), t0 + 10 * MIN, prices)
+  prior?.valueFor("codex", "weekly", t0 + 10 * MIN)?.commit()
+
+  const at = t0 + 24 * MIN
+  // One point down and inside the gap limit, but the known deadline fell inside.
+  const plan = await tracker.prepare(usage(at, 24, { resetsAt: null }), at, prices)
+  const value = plan?.valueFor("codex", "weekly", at)
+  value?.commit()
+  assert.equal(value?.apiValue.trackingSince, at)
+  assert.deepEqual(value?.apiValueSnapshots.map((snapshot) => snapshot.event), ["reset"])
+})
+
+test("a long-named window projects from a five-minute span that a short window rejects", async () => {
+  const prices: PriceTable = new Map()
+  const run = async (name: string) => {
+    const tracker = new QuotaValueTracker(rateConfig())
+    const windows = (percent: number): UsageWindow[] => [{ name, usedPercent: percent, state: "ok", resetsAt: null }]
+    await tracker.prepare(usage(t0, 20, { windows: windows(20) }), t0, prices)
+      .then((plan) => plan?.valueFor("codex", name, t0)?.commit())
+    tracker.addTokenRecord(tokenRecord("e1", t0 + 2 * MIN, 1_000_000, 0))
+    const plan = await tracker.prepare(usage(t0 + 5 * MIN, 21, { windows: windows(21) }), t0 + 5 * MIN, prices)
+    const value = plan?.valueFor("codex", name, t0 + 5 * MIN)
+    value?.commit()
+    return value?.apiValue
+  }
+
+  const long = await run("weekly")
+  assert.equal(long?.projectionStatus, "estimated")
+  assert.equal(long?.spanMs, 5 * MIN)
+  assert.equal(long?.quotaDeltaPercent, 1)
+  assert.equal(long?.projectedFullUSD, 10 * 100 / 1)
+
+  const short = await run("daily")
+  assert.equal(short?.projectionStatus, "unavailable")
+  assert.equal(short?.reason, VALUE_REASON_NEED_SPAN)
+})
+
+test("a long window names its own five-minute span floor", async () => {
+  const tracker = new QuotaValueTracker(rateConfig())
+  const prices: PriceTable = new Map()
+  const weekly = (percent: number): UsageWindow[] => [{ name: "weekly", usedPercent: percent, state: "ok", resetsAt: null }]
+  await tracker.prepare(usage(t0, 20, { windows: weekly(20) }), t0, prices)
+    .then((plan) => plan?.valueFor("codex", "weekly", t0)?.commit())
+  const plan = await tracker.prepare(usage(t0 + 2 * MIN, 20, { windows: weekly(20) }), t0 + 2 * MIN, prices)
+  const value = plan?.valueFor("codex", "weekly", t0 + 2 * MIN)
+  value?.commit()
+  assert.equal(value?.apiValue.reason, VALUE_REASON_NEED_SPAN_LONG)
+  assert.equal(VALUE_REASON_NEED_SPAN_LONG, "Need 5 minutes of fresh observations")
+})
+
+test("a one-point-per-read descent cannot hide consumed quota from the projection", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("e1", t0 + 2 * MIN, 1_000_000, 0))
+  // A rolling window ageing out one point per read: every step stays under the
+  // hysteresis threshold, so the anchor must not slide down with lastPercent.
+  for (let step = 1; step <= 10; step++) {
+    await valueAt(tracker, t0 + step * 5 * MIN, 20 - step, prices)
+  }
+  const at = t0 + 55 * MIN
+  const plan = await tracker.prepare(usage(at, 21), at, prices)
+  const prepared = plan?.valueFor("codex", "weekly", at)
+  prepared?.commit()
+  const value = prepared?.apiValue
+  // ~11 points were consumed from the lowest reading (10) back up to 21.
+  assert.equal(value?.quotaDeltaPercent, 11)
+  assert.equal(value?.trackingSince, t0)
+  assert.equal(prepared?.apiValueSnapshots.length, 0)
+  assert.ok(Math.abs((value?.projectedFullUSD ?? 0) - 10 * 100 / 11) < 1e-9)
+})
+
+test("known ceiling: a sub-two-point reset with no resetsAt keeps the anchor", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("e1", t0 + 2 * MIN, 1_000_000, 0))
+  await valueAt(tracker, t0 + 10 * MIN, 20, prices)
+  // One point down with no deadline is indistinguishable from rounding, so it is
+  // not detected until the percent climbs past the old anchor. That is the ceiling.
+  const at = t0 + 20 * MIN
+  const plan = await tracker.prepare(usage(at, 19), at, prices)
+  const prepared = plan?.valueFor("codex", "weekly", at)
+  prepared?.commit()
+  assert.equal(prepared?.apiValue.trackingSince, t0)
+  assert.equal(prepared?.apiValueSnapshots.length, 0)
+  assert.equal(prepared?.apiValue.quotaDeltaPercent, 0)
+})
+
+test("only exact long window names get the short floor and its reason", async () => {
+  for (const name of ["7 days", "Monthly limit", "week"]) {
+    assert.equal(quotaValueFloors(name).spanMs, MIN_VALUE_SPAN_MS, name)
+    const tracker = new QuotaValueTracker(rateConfig())
+    const prices: PriceTable = new Map()
+    const windows = (percent: number): UsageWindow[] => [{ name, usedPercent: percent, state: "ok", resetsAt: null }]
+    await tracker.prepare(usage(t0, 20, { windows: windows(20) }), t0, prices)
+      .then((plan) => plan?.valueFor("codex", name, t0)?.commit())
+    tracker.addTokenRecord(tokenRecord("e1", t0 + 2 * MIN, 1_000_000, 0))
+    const plan = await tracker.prepare(usage(t0 + 5 * MIN, 21, { windows: windows(21) }), t0 + 5 * MIN, prices)
+    const value = plan?.valueFor("codex", name, t0 + 5 * MIN)
+    value?.commit()
+    assert.equal(value?.apiValue.projectionStatus, "unavailable", name)
+    assert.equal(value?.apiValue.reason, VALUE_REASON_NEED_SPAN, name)
+  }
+})
+
+test("maxed snapshots count transitions per segment, so a 100-99-100 wobble fires twice", async () => {
+  const { tracker, prices } = await anchored()
+  const events: string[] = []
+  for (const [at, percent] of [[t0 + 5 * MIN, 100], [t0 + 10 * MIN, 99], [t0 + 15 * MIN, 100]] as const) {
+    const plan = await tracker.prepare(usage(at, percent), at, prices)
+    const value = plan?.valueFor("codex", "weekly", at)
+    value?.commit()
+    for (const snapshot of value?.apiValueSnapshots ?? []) events.push(`${snapshot.event}:${snapshot.segmentID}`)
+  }
+  assert.deepEqual(events, [`maxed:qseg:${t0}`, `maxed:qseg:${t0}`], "a transition count, not distinct segments")
 })
 
 test("re-reading the same observation clock replays the committed value without drift", async () => {
@@ -1124,4 +1276,144 @@ test("a recorded boundary is ignored for a series with no state", async () => {
     ?.valueFor("codex", "weekly", t0, { boundary: true })
   assert.equal(first?.apiValueSnapshots.length, 0, "no state means nothing to close")
   assert.equal(first?.apiValue.trackingSince, t0)
+})
+
+
+test("measured spend carries across a re-anchor and resets at a cycle boundary", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("m1", t0 + 5 * MIN, 1_000_000, 500_000))
+  const first = await advance(tracker, prices, t0 + 10 * MIN, 25)
+  assert.equal(first?.measuredUSD, 20)
+  assert.equal(first?.measuredSince, t0)
+  assert.equal(first?.measuredComplete, false, "the window was already in use when tracking began")
+
+  // A gap longer than the observation interval re-anchors but keeps the dollars.
+  const carried = await advance(tracker, prices, t0 + 30 * MIN, 30)
+  assert.equal(carried?.measuredUSD, 20)
+  assert.equal(carried?.measuredSince, t0)
+  assert.equal(carried?.measuredComplete, false, "the re-anchor did not see the gap")
+
+  tracker.addTokenRecord(tokenRecord("m2", t0 + 35 * MIN, 1_000_000, 0))
+  const resumed = await advance(tracker, prices, t0 + 40 * MIN, 35)
+  assert.equal(resumed?.measuredUSD, 30)
+  assert.equal(resumed?.measuredSince, t0)
+
+  const reset = await advance(tracker, prices, t0 + 50 * MIN, 0, { resetsAt: t0 + 50 * MIN })
+  assert.equal(reset?.measuredUSD, 0, "a reset starts a new window")
+  assert.equal(reset?.measuredSince, t0 + 50 * MIN)
+  assert.equal(reset?.measuredComplete, true)
+
+  tracker.addTokenRecord(tokenRecord("m3", t0 + 55 * MIN, 1_000_000, 0))
+  const next = await advance(tracker, prices, t0 + 60 * MIN, 5)
+  assert.equal(next?.measuredUSD, 10)
+  assert.equal(next?.measuredComplete, true)
+})
+
+test("measured spend reports a lost carry after a restart instead of pretending it covers the window", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("r1", t0 + 5 * MIN, 1_000_000, 0))
+  await advance(tracker, prices, t0 + 10 * MIN, 25)
+
+  const restartedAt = t0 + 20 * MIN
+  const restarted = new QuotaValueTracker(rateConfig(), restartedAt)
+  const value = await valueAt(restarted, restartedAt, 25, prices)
+  assert.equal(value?.measuredUSD, 0, "carry from before the restart is gone")
+  assert.equal(value?.measuredSince, restartedAt)
+  assert.equal(value?.measuredComplete, false)
+})
+
+test("measured fields parse additively and a contradicting triple is dropped", () => {
+  const base = {
+    currency: "USD", basis: "api-equivalent-not-billed", complete: false,
+    projectionStatus: "estimated", observedUSD: 1, projectedFullUSD: 10, reason: null,
+    trackingSince: 0, observedAt: 3_600_000, spanMs: 3_600_000, quotaDeltaPercent: 10,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0,
+  }
+  const parsed = asQuotaApiValue({ ...base, measuredUSD: 1.5, measuredSince: 0, measuredComplete: true }, "5h")
+  assert.equal(parsed?.measuredUSD, 1.5)
+  assert.equal(parsed?.measuredSince, 0)
+  assert.equal(parsed?.measuredComplete, true)
+
+  const dropped = asQuotaApiValue({ ...base, measuredUSD: 1.5, measuredSince: 4_000_000, measuredComplete: true }, "5h")
+  assert.equal(dropped?.measuredUSD, undefined, "a measured clock after the observation is dropped")
+  assert.equal(dropped?.observedUSD, 1, "the observation itself survives")
+  assert.equal(dropped?.projectedFullUSD, 10)
+})
+
+
+test("measured spend is incomplete when a config rate leaves cache tokens unpriced", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("cache1", t0 + 5 * MIN, 1_000_000, 0, { cacheRead: 10_000 }))
+  const value = await advance(tracker, prices, t0 + 10 * MIN, 25)
+  assert.equal(value?.observedUSD, 10)
+  assert.equal(value?.measuredComplete, false, "cache spend is missing under a config rate")
+
+  const spend = measureSpend(
+    [tokenRecord("cache2", t0 + 5 * MIN, 1_000_000, 0, { cacheRead: 10_000 })],
+    "codex", rateConfig(), new Map(),
+  )
+  assert.equal(spend.cacheIncomplete, true)
+  assert.equal(spend.complete, false)
+})
+
+test("a reset first observed above zero percent is not a complete measurement", async () => {
+  const { tracker, prices } = await anchored()
+  await advance(tracker, prices, t0 + 10 * MIN, 90)
+  const reset = await advance(tracker, prices, t0 + 20 * MIN, 40)
+  assert.equal(reset?.measuredUSD, 0)
+  assert.equal(reset?.measuredSince, t0 + 20 * MIN)
+  assert.equal(reset?.measuredComplete, false, "the window already burned quota before it was observed")
+})
+
+test("recovery keeps the frozen measured dollars as carry", async () => {
+  const { tracker, prices } = await anchored()
+  const recovered: QuotaApiValue = {
+    currency: "USD", basis: "api-equivalent-not-billed", observedUSD: 1, projectedFullUSD: null,
+    projectionStatus: "unavailable", reason: VALUE_REASON_NEED_SPAN,
+    trackingSince: t0, observedAt: t0 + 10 * MIN, spanMs: 10 * MIN, quotaDeltaPercent: 5,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+    measuredUSD: 2.5, measuredSince: t0, measuredComplete: true,
+  }
+  const plan = await tracker.prepare(usage(t0 + 10 * MIN, 25), t0 + 10 * MIN, prices)
+  plan?.recover("codex", "weekly", {
+    percent: 25, observedAt: t0 + 10 * MIN, resetsAt: null, state: "ok", apiValue: recovered,
+  })
+  tracker.addTokenRecord(tokenRecord("r1", t0 + 15 * MIN, 100_000, 0))
+  const value = await valueAt(tracker, t0 + 20 * MIN, 30, prices)
+  assert.equal(value?.measuredUSD, 3.5, "the recovered 2.5 is kept and the new 1 is added")
+  assert.equal(value?.measuredSince, t0)
+  assert.equal(value?.measuredComplete, false, "the recovered span is never claimed complete")
+})
+
+test("a non-reset re-anchor counts records completed in the unobserved gap", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("g1", t0 + 5 * MIN, 1_000_000, 0))
+  const first = await advance(tracker, prices, t0 + 10 * MIN, 25)
+  assert.equal(first?.measuredUSD, 10)
+  tracker.addTokenRecord(tokenRecord("g2", t0 + 20 * MIN, 1_000_000, 0))
+  const gap = await advance(tracker, prices, t0 + 30 * MIN, 30)
+  assert.equal(gap?.measuredUSD, 20, "the record in the unobserved gap is kept")
+  assert.equal(gap?.measuredComplete, false)
+})
+
+
+
+test("recovery does not double-count dollars the live buffer still holds", async () => {
+  const { tracker, prices } = await anchored()
+  tracker.addTokenRecord(tokenRecord("d1", t0 + 5 * MIN, 1_000_000, 0))
+  const first = await advance(tracker, prices, t0 + 10 * MIN, 25)
+  assert.equal(first?.measuredUSD, 10)
+  const recovered: QuotaApiValue = {
+    currency: "USD", basis: "api-equivalent-not-billed", observedUSD: 10, projectedFullUSD: null,
+    projectionStatus: "unavailable", reason: VALUE_REASON_NEED_SPAN,
+    trackingSince: t0, observedAt: t0 + 10 * MIN, spanMs: 10 * MIN, quotaDeltaPercent: 5,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+    measuredUSD: 10, measuredSince: t0, measuredComplete: true,
+  }
+  const plan = await tracker.prepare(usage(t0 + 10 * MIN, 25), t0 + 10 * MIN, prices)
+  plan?.recover("codex", "weekly", {
+    percent: 25, observedAt: t0 + 10 * MIN, resetsAt: null, state: "ok", apiValue: recovered,
+  })
+  const value = await valueAt(tracker, t0 + 20 * MIN, 30, prices)
+  assert.equal(value?.measuredUSD, 10, "the buffer record is counted once, not twice")
 })

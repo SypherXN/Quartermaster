@@ -42,9 +42,9 @@ overlap.
 
 The evaluator uses the rolling interval `[now - windowMs, now]` or the current
 timezone-aware calendar period, including its start boundary. Its
-`observedTokens` is a lower bound calculated as `input + output`; reasoning is
-already part of output, while cache read/write counts are breakdowns and are
-not added a second time. A known row counts only when its dimension matches
+`observedTokens` is a lower bound calculated as `input + output`; reasoning and
+cache read/write counts are deliberately not added. This differs from the usage
+report's `observedTokens`, which sums all five token classes. A known row counts only when its dimension matches
 exactly. Rows that could belong to the budget but lack required attribution,
 or have missing counts, increment `unknownRecords` instead of being guessed
 into or out of the total.

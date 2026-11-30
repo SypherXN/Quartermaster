@@ -2,6 +2,7 @@ import { setImmediate as yieldToHost } from "node:timers/promises"
 import { freshObservationAt, type QuotaEstimate, type QuotaEstimateStatus, type QuotaEstimates } from "./quota-estimates.ts"
 import {
   asQuotaApiValue, asQuotaApiValueSnapshot,
+  MIN_PROOF_DELTA_PERCENT, MIN_PROOF_SPAN_MS, quotaValueFloors, RESET_DROP_PERCENT, VALUE_REASON_BASIS,
   type QuotaApiValue, type QuotaApiValueSnapshot, type QuotaValueRecovery,
 } from "./quota-values.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow, UsageWindowState } from "./usage.ts"
@@ -102,6 +103,24 @@ export interface QuotaHistoryWindow {
   finalEstimate?: QuotaApiValue
   instanceAnchorAt?: number
   finalEstimateReason?: string
+  measured?: QuotaHistoryMeasured
+}
+
+/**
+ * Dollars of priced telemetry observed over a closed window's own span, summed
+ * from the ledger with the live tracker's pricing rules. `usd` is a lower bound
+ * when `complete` is false; `since`/`through` are quota observation clocks, so a
+ * reader can say what span the amount covers. Optional: rows written before this
+ * field existed have no measurement and must keep parsing unchanged.
+ */
+export interface QuotaHistoryMeasured {
+  usd: number
+  pricedRecords: number
+  unpricedRecords: number
+  partialRecords: number
+  complete: boolean
+  since: number
+  through: number
 }
 
 export interface QuotaCurrentCheckpoint {
@@ -197,7 +216,47 @@ export interface QuotaHistoryResult {
   nextCatalogCursor: string | null
   cumulative: QuotaHistoryCumulative | null
   metadata: QuotaHistoryMetadata
+  /**
+   * A read-only, separately labelled fallback for the open window when its live
+   * projection is unavailable. It is the current instance's last valid projection
+   * when one exists, otherwise a projection of the latest durable matched
+   * observation whose only failed threshold was span or delta and whose counts
+   * prove pricing, correlation and token coverage. `partial` marks the latter.
+   * It is never the mean of closed windows or a closed row's final estimate.
+   */
+  savedEstimate?: QuotaHistorySavedEstimate
 }
+
+export interface QuotaHistorySavedEstimate {
+  basis: "api-equivalent-not-billed"
+  projectedFullUSD: number
+  observedUSD: number
+  quotaDeltaPercent: number
+  spanMs: number
+  trackingSince: number
+  observedAt: number
+  records: number
+  pricedRecords: number
+  unpricedRecords: number
+  partialRecords: number
+  /** True when the interval is shorter or slower than a full live projection. */
+  partial: boolean
+  /** The open window's measured spend, when the saved value carried it. */
+  measuredUSD?: number
+  measuredSince?: number
+  measuredComplete?: boolean
+}
+
+/**
+ * Sum priced records for one source between two observation clocks. Supplied by
+ * the caller because only it holds the ledger and the pricing inputs. Returning
+ * undefined (or throwing) just omits the measured field from the closed row.
+ */
+export type QuotaMeasuredBetween = (
+  sourceID: string,
+  since: number,
+  through: number,
+) => Promise<QuotaHistoryMeasured | undefined>
 
 export type QuotaHistoryQueryResult = QuotaHistoryResult | { status: "unavailable"; reason: "storage-unavailable" }
 
@@ -334,12 +393,13 @@ function asPoint(value: unknown): QuotaHistoryPoint | undefined {
   if (typeof value.resetEstimated !== "boolean" || typeof value.cycleBoundary !== "boolean") return undefined
   const estimate = asEstimate(value.estimate)
   if (!estimate) return undefined
+  const windowName = value.windowName
   // New optional fields never make an otherwise valid quota observation vanish.
-  let apiValue = value.apiValue === undefined ? undefined : asQuotaApiValue(value.apiValue)
+  let apiValue = value.apiValue === undefined ? undefined : asQuotaApiValue(value.apiValue, windowName)
   if (apiValue && apiValue.observedAt !== value.observedAt) apiValue = undefined
   let apiValueSnapshots: QuotaApiValueSnapshot[] | undefined
   if (Array.isArray(value.apiValueSnapshots) && value.apiValueSnapshots.length <= MAX_API_VALUE_SNAPSHOTS) {
-    const snapshots = value.apiValueSnapshots.map((snapshot) => asQuotaApiValueSnapshot(snapshot))
+    const snapshots = value.apiValueSnapshots.map((snapshot) => asQuotaApiValueSnapshot(snapshot, windowName))
     if (snapshots.every((snapshot) => snapshot !== undefined)) apiValueSnapshots = snapshots as QuotaApiValueSnapshot[]
   }
   return {
@@ -367,10 +427,10 @@ function asHead(value: unknown): Head | undefined {
   if (!(value.lastResetsAt === null || whole(value.lastResetsAt))) return undefined
   if (typeof value.lastResetEstimated !== "boolean") return undefined
   // A damaged estimate only loses the estimate, never the head or the series.
-  const latestEstimate = asProjection(value.latestEstimate, value.lastObservedAt)
+  const latestEstimate = asProjection(value.latestEstimate, value.lastObservedAt, value.windowName)
   const instanceAnchorAt = whole(value.instanceAnchorAt) && value.instanceAnchorAt <= value.lastObservedAt
     ? value.instanceAnchorAt : value.lastObservedAt
-  const currentValue = asQuotaApiValue(value.currentValue)
+  const currentValue = asQuotaApiValue(value.currentValue, value.windowName)
   return {
     sourceID: value.sourceID,
     windowName: value.windowName,
@@ -384,10 +444,77 @@ function asHead(value: unknown): Head | undefined {
   }
 }
 
-function asProjection(value: unknown, through: number): QuotaApiValue | undefined {
-  const projection = asQuotaApiValue(value)
+function asProjection(value: unknown, through: number, windowName: string): QuotaApiValue | undefined {
+  const projection = asQuotaApiValue(value, windowName)
   return projection?.projectionStatus === "estimated" && projection.projectedFullUSD !== null &&
     projection.observedAt <= through ? projection : undefined
+}
+
+/**
+ * Turn a matched quota/usage observation into a full-window projection. Only a
+ * point the tracker rejected before its coverage checks qualifies; the counts
+ * must still prove pricing, correlation and token coverage, and the delta must
+ * be positive. `projectedFullUSD` is reused when the value already carries one.
+ *
+ * The partial path is gated by `coverageProven`, which the tracker sets only when
+ * every pricing/correlation/token/cache check passed. Legacy points lack it.
+ */
+function savedEstimateFrom(value: QuotaApiValue, partial: boolean, windowName: string): QuotaHistorySavedEstimate | undefined {
+  if (value.observedUSD === null || value.quotaDeltaPercent === null || value.quotaDeltaPercent <= 0) return undefined
+  // A partial interval may be shorter or slower than a live projection requires but
+  // must clear the fixed proof floor. A full projection clears the live floor for
+  // its own window (a long window's live floor is the same 5 min / 0.5).
+  const floor = partial
+    ? { spanMs: MIN_PROOF_SPAN_MS, deltaPercent: MIN_PROOF_DELTA_PERCENT }
+    : quotaValueFloors(windowName)
+  if (value.quotaDeltaPercent < floor.deltaPercent || value.spanMs < floor.spanMs) return undefined
+  if (value.pricedRecords < 1 || value.unpricedRecords !== 0 || value.partialRecords !== 0) return undefined
+  if (value.pricedRecords + value.unpricedRecords !== value.records) return undefined
+  const projectedFullUSD = value.projectedFullUSD ?? value.observedUSD * 100 / value.quotaDeltaPercent
+  if (!Number.isFinite(projectedFullUSD) || projectedFullUSD < 0) return undefined
+  return {
+    basis: "api-equivalent-not-billed",
+    projectedFullUSD,
+    observedUSD: value.observedUSD,
+    quotaDeltaPercent: value.quotaDeltaPercent,
+    spanMs: value.spanMs,
+    trackingSince: value.trackingSince ?? value.observedAt,
+    observedAt: value.observedAt,
+    records: value.records,
+    pricedRecords: value.pricedRecords,
+    unpricedRecords: value.unpricedRecords,
+    partialRecords: value.partialRecords,
+    partial,
+    ...(value.measuredUSD === undefined || value.measuredSince === undefined || value.measuredComplete === undefined
+      ? {}
+      : {
+        measuredUSD: value.measuredUSD,
+        measuredSince: value.measuredSince,
+        measuredComplete: value.measuredComplete,
+      }),
+  }
+}
+
+// A measured total is optional and additive: a malformed one is dropped, and the
+// closed row it rode in on keeps every existing figure.
+function asMeasured(value: unknown, throughBound: number): QuotaHistoryMeasured | undefined {
+  if (!isRecord(value)) return undefined
+  if (!nonnegative(value.usd) || !whole(value.pricedRecords) || !whole(value.unpricedRecords) ||
+    !whole(value.partialRecords) || typeof value.complete !== "boolean" ||
+    !whole(value.since) || !whole(value.through)) return undefined
+  if (value.since > value.through || value.through > throughBound) return undefined
+  if (value.partialRecords > value.pricedRecords + value.unpricedRecords) return undefined
+  if (value.pricedRecords === 0 && value.usd !== 0) return undefined
+  if (value.complete && (value.unpricedRecords !== 0 || value.partialRecords !== 0)) return undefined
+  return {
+    usd: value.usd,
+    pricedRecords: value.pricedRecords,
+    unpricedRecords: value.unpricedRecords,
+    partialRecords: value.partialRecords,
+    complete: value.complete,
+    since: value.since,
+    through: value.through,
+  }
 }
 
 // A row that contradicts its own evidence is malformed, not a window to trust.
@@ -403,12 +530,13 @@ function asWindow(value: unknown): QuotaHistoryWindow | undefined {
   if (value.deadlineCrossed) {
     if (value.resetsAt === null || value.resetsAt <= value.lastObservedAt || value.resetsAt > value.nextObservedAt) return undefined
   } else if (value.nextPercent >= value.lastPercent) return undefined
-  let apiValue = value.apiValue === undefined ? undefined : asQuotaApiValue(value.apiValue)
+  let apiValue = value.apiValue === undefined ? undefined : asQuotaApiValue(value.apiValue, value.windowName)
   if (apiValue && apiValue.observedAt !== value.lastObservedAt) apiValue = undefined
-  const finalEstimate = asProjection(value.finalEstimate, value.lastObservedAt)
+  const finalEstimate = asProjection(value.finalEstimate, value.lastObservedAt, value.windowName)
   const finalEstimateReason = finalEstimate ? undefined
     : text(value.finalEstimateReason, 160) && !/[\u0000-\u001f\u007f]/.test(value.finalEstimateReason)
       ? value.finalEstimateReason : apiValue?.reason ?? "No estimate recorded"
+  const measured = asMeasured(value.measured, value.lastObservedAt)
   return {
     version: 1,
     sourceID: value.sourceID,
@@ -426,6 +554,7 @@ function asWindow(value: unknown): QuotaHistoryWindow | undefined {
     ...(whole(value.instanceAnchorAt) && value.instanceAnchorAt <= value.lastObservedAt
       ? { instanceAnchorAt: value.instanceAnchorAt } : {}),
     ...(finalEstimateReason === undefined ? {} : { finalEstimateReason }),
+    ...(measured === undefined ? {} : { measured }),
   }
 }
 
@@ -553,6 +682,7 @@ function addToCumulative(row: StoredCumulative, point: QuotaHistoryPoint): void 
 export class QuotaHistory {
   private readonly storage: Storage
   private readonly clock: () => number
+  private readonly measuredBetween?: QuotaMeasuredBetween
   private heads = new Map<string, Head>()
   private missing = new Set<string>()
   // Last observation clock already valued per series, so a cached clock is seeded once.
@@ -560,9 +690,10 @@ export class QuotaHistory {
   private pending = Promise.resolve()
   private lastCompactedAt: number | undefined
 
-  constructor(storage: Storage, now: () => number = Date.now) {
+  constructor(storage: Storage, now: () => number = Date.now, measuredBetween?: QuotaMeasuredBetween) {
     this.storage = storage
     this.clock = now
+    this.measuredBetween = measuredBetween
   }
 
   /**
@@ -622,6 +753,35 @@ export class QuotaHistory {
     })
   }
 
+  /**
+   * The open window's saved fallback. The current instance's last valid
+   * projection wins; otherwise the latest durable observation is projected only
+   * when the live tracker rejected it before its coverage checks and its counts
+   * are clean. Read-only and bounded: one head read, no scan.
+   */
+  private async savedEstimateFor(sourceID: string, windowName: string, now: number): Promise<QuotaHistorySavedEstimate | undefined> {
+    try {
+      const head = asHead(await this.storage.get(seriesKey(sourceID, windowName)))
+      if (!head || head.sourceID !== sourceID || head.windowName !== windowName) return undefined
+      // A known reset deadline that has passed means this head may describe a
+      // closed window that no new observation has replaced yet. Suppress until
+      // a read archives the new cycle, whether or not the source is fresh.
+      if (head.lastResetsAt !== null && head.lastObservedAt < head.lastResetsAt && head.lastResetsAt <= now) return undefined
+      const current = head.currentValue
+      // Legacy heads may have carried a projection across a basis change.
+      if (current?.reason === VALUE_REASON_BASIS) return undefined
+      // Independent of live freshness: a stale or unavailable live value does not
+      // hide a matched saved one. The UI decides which figure to show.
+      if (head.latestEstimate) return savedEstimateFrom(head.latestEstimate, false, windowName)
+      // Counts alone are not proof: only a value written with positive coverage
+      // proof (all checks passed except span/delta) qualifies. Legacy points never do.
+      if (!current || current.coverageProven !== true) return undefined
+      return savedEstimateFrom(current, true, windowName)
+    } catch {
+      return undefined
+    }
+  }
+
   /** Paginated raw points for one series, plus the folded lifetime summary. */
   query(input: QuotaHistoryQuery = {}): Promise<QuotaHistoryQueryResult> {
     if (!this.readable()) return Promise.resolve({ status: "unavailable", reason: "storage-unavailable" })
@@ -641,10 +801,12 @@ export class QuotaHistory {
             (row) => row.lastObservedAt, input, limit,
           )
           const page = rows.length > limit ? rows.slice(0, limit) : rows
+          const savedEstimate = await this.savedEstimateFor(input.sourceID, input.windowName, now)
           return {
             status: "ok", catalog: [], points: [], windows: page,
             nextCursor: rows.length > limit && page.length > 0 ? String(page[page.length - 1].lastObservedAt) : null,
             nextCatalogCursor: null, cumulative: null,
+            ...(savedEstimate === undefined ? {} : { savedEstimate }),
             metadata: {
               rawRetentionMs: QUOTA_HISTORY_RETENTION_MS,
               rawSince: now - QUOTA_HISTORY_RETENTION_MS,
@@ -697,9 +859,11 @@ export class QuotaHistory {
       const nextCursor = points.length > limit && page.length > 0
         ? String(page[page.length - 1].observedAt)
         : null
+      const savedEstimate = await this.savedEstimateFor(input.sourceID, input.windowName, now)
       return {
         status: "ok", catalog: [], points: page, nextCursor,
         nextCatalogCursor: null, cumulative, metadata,
+        ...(savedEstimate === undefined ? {} : { savedEstimate }),
       }
     })
   }
@@ -863,12 +1027,14 @@ export class QuotaHistory {
     }
 
     const percent = window.usedPercent as number
-    // The stable series is source + window. A cycle boundary needs a percentage
-    // drop or the single observation that crosses the previous reset deadline;
-    // later reads with that same past deadline are the same cycle.
+    // The stable series is source + window. A cycle boundary needs a real
+    // percentage drop, the single observation that crosses the previous reset
+    // deadline, or a durable closure the caller already recorded. A one-point
+    // drop is rounding or a rolling window ageing out, never a boundary: the same
+    // hysteresis the tracker applies, so the two cannot disagree and zero spans.
     const crossedReset = head !== undefined && head.lastResetsAt !== null &&
       head.lastObservedAt < head.lastResetsAt && head.lastResetsAt <= at
-    const natural = head !== undefined && (percent < head.lastPercent || crossedReset)
+    const natural = head !== undefined && (head.lastPercent - percent >= RESET_DROP_PERCENT || crossedReset)
     const estimate = estimates.estimate(sourceID, window, now)
     if (!estimate) return false
 
@@ -967,7 +1133,7 @@ export class QuotaHistory {
         current ??= prepared.apiValue
         if (head.currentValue === undefined) {
           const next = { ...head, currentValue: current,
-            ...(asProjection(current, at) ? { latestEstimate: current } : {}) }
+            ...(asProjection(current, at, windowName) ? { latestEstimate: current } : {}) }
           await this.storage.set(key, { version: 1, ...next })
           this.heads.set(key, next)
         }
@@ -986,8 +1152,12 @@ export class QuotaHistory {
    * latest projection carries forward inside one cycle, never across a boundary.
    */
   private headFromPoint(point: QuotaHistoryPoint, prior?: Head): Head {
-    const latestEstimate = asProjection(point.apiValue, point.observedAt) ??
-      (point.cycleBoundary ? undefined : prior?.latestEstimate)
+    // A pricing/mapping change reanchors the span on a different basis, so the
+    // earlier projection is not carried into the new one. This is reason-based: a
+    // point with no value at all cannot show a basis change, and keeps the carry.
+    const basisChanged = point.apiValue?.reason === VALUE_REASON_BASIS
+    const latestEstimate = asProjection(point.apiValue, point.observedAt, point.windowName) ??
+      (point.cycleBoundary || basisChanged ? undefined : prior?.latestEstimate)
     return {
       sourceID: point.sourceID,
       windowName: point.windowName,
@@ -1032,7 +1202,7 @@ export class QuotaHistory {
 
   /** The head's latest valid projection, or the newer one its durable point carries. */
   private withProjection(head: Head, previous: QuotaHistoryPoint | undefined): Head {
-    const projected = asProjection(previous?.apiValue, head.lastObservedAt)
+    const projected = asProjection(previous?.apiValue, head.lastObservedAt, head.windowName)
     return projected === undefined ? head : { ...head, latestEstimate: projected }
   }
 
@@ -1055,6 +1225,26 @@ export class QuotaHistory {
     const key = windowKey(head.sourceID, head.windowName, head.lastObservedAt)
     const apiValue = previous?.apiValue
     const finalEstimate = head.latestEstimate
+    // The ledger is authoritative for the window's own span: sum what was
+    // actually observed. Any failure just omits the field; the row is still frozen.
+    let measured: QuotaHistoryMeasured | undefined
+    if (this.measuredBetween !== undefined) {
+      try {
+        measured = asMeasured(
+          await this.measuredBetween(head.sourceID, head.instanceAnchorAt, head.lastObservedAt),
+          head.lastObservedAt,
+        )
+      } catch {
+        measured = undefined
+      }
+    }
+    // A live value that never measured the whole window (late reset, restart, gap)
+    // also makes the ledger total a lower bound: the start it could not see is
+    // absent from the ledger range too.
+    if (measured !== undefined && measured.complete &&
+      (head.currentValue?.measuredComplete === false || previous?.apiValue?.measuredComplete === false)) {
+      measured = { ...measured, complete: false }
+    }
     const row: QuotaHistoryWindow = {
       version: 1,
       sourceID: head.sourceID,
@@ -1071,6 +1261,7 @@ export class QuotaHistory {
       ...(apiValue === undefined ? {} : { apiValue }),
       ...(finalEstimate === undefined ? {} : { finalEstimate }),
       ...(finalEstimate === undefined ? { finalEstimateReason: apiValue?.reason ?? head.currentValue?.reason ?? "No estimate recorded" } : {}),
+      ...(measured === undefined ? {} : { measured }),
     }
     await this.storage.set(key, row)
   }

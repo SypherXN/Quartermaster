@@ -93,11 +93,30 @@ p+p{margin-top:8px}
 .bar-fill{height:100%;background:var(--green);min-width:0}
 .bar-row:nth-child(2n) .bar-fill{background:var(--accent)}
 .chart-foot{border-top:1px solid var(--line);padding-top:16px;margin-top:24px;font-size:11px;color:var(--muted)}
-.window-card .panel-head p{overflow-wrap:anywhere}
-.wh-current{padding:16px 0 4px;margin-top:16px;border-top:1px solid var(--line)}
+.window-tile .panel-head p{overflow-wrap:anywhere}
+.wh-rows{margin-top:2px}
+.wh-row{border-top:1px solid var(--line);min-width:0}
+.wh-row:first-child{border-top:0}
+.wh-row>summary{display:grid;grid-template-columns:minmax(0,1fr) 92px 108px 16px;grid-template-areas:"name current average caret" "note note note note";gap:2px 14px;align-items:baseline;padding:12px 2px;cursor:pointer;list-style:none}
+.wh-row>summary::-webkit-details-marker{display:none}
+.wh-row>summary::marker{content:''}
+.wh-row-summary:hover{background:rgba(0,0,0,.025)}
+.wh-row-window{grid-area:name;min-width:0}
+.wh-row-window .mono{display:block;font-size:11px;color:var(--muted);overflow-wrap:break-word}
+.wh-row-figure{min-width:0}
+.wh-row-current{grid-area:current}
+.wh-row-average{grid-area:average}
+.wh-row-figure .eyebrow{font-size:10px}
+.wh-row-value{display:block;font:17px/1.25 Georgia,serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.wh-row-value.wh-none{font:12px/1.5 'Segoe UI',sans-serif;color:var(--muted);padding-top:2px}
+.wh-row-age{display:block;font:10px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.wh-row-note{grid-area:note;font-size:11px;color:var(--muted);min-width:0}
+.wh-row .caret{grid-area:caret;justify-self:end;color:var(--muted);transition:transform .16s}
+.wh-row[open]>.wh-row-summary .caret{transform:rotate(90deg)}
+.wh-row-body{padding:2px 2px 18px;min-width:0}
+.wh-current{padding:2px 0 4px}
 .wh-current .hint{margin:4px 0 0}
-.wh-amount{font:34px/1.15 Georgia,serif;color:var(--ink);margin:6px 0 2px;overflow-wrap:anywhere}
-.wh-amount.wh-none{font-size:22px;color:var(--muted)}
+@media(max-width:700px){.wh-row>summary{grid-template-columns:auto auto minmax(0,1fr) 16px;grid-template-areas:"name name name caret" "current average . ." "note note note note";gap:2px 14px}.wh-row-value{font-size:15px}}
 .wh-history{padding-top:16px;margin-top:16px;border-top:1px solid var(--line);min-width:0}
 .wh-history h3{font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:0 0 10px}
 .wh-region{min-width:0}
@@ -550,7 +569,7 @@ details.plan[open]>summary{margin-bottom:18px}
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">06</span>Provider quota</div><h1 id="quota-heading">Quota.</h1><p>Provider windows from the latest snapshot. A missing percent or reset stays unknown.</p></div><button id="refresh-quota" type="button" class="head-action">↻ &nbsp; Refresh quota</button></div>
   <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button></div>
   <div class="tab-panel" id="quota-panel-usage" role="tabpanel" aria-labelledby="quota-tab-usage" tabindex="0"><div id="quota-providers" class="usage-grid"></div><p id="quota-status" class="status-line" role="status" aria-live="polite">Quota loads with this page.</p></div>
-  <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div class="note"><strong id="quota-estimates-heading">One estimate per quota window.</strong> Each card shows the current estimate for its open window and a chart of the estimates saved when earlier windows closed. An estimate is the approximate API-priced value of a full window, projected from the recent cost per percentage point of quota used. It is not a bill or a provider budget, and it is informational only: nothing here reroutes traffic or saves settings. Windows overlap, so never add their estimates together.</div><div class="note"><strong>About saved estimates.</strong> When a window closes, its last valid estimate is saved with the time it was taken. Saved windows are kept and are not limited to 90 days. The close is found from quota observations, so the exact end time is not known, and a window with no estimate is shown as a gap, never as zero. Dollar figures are API-price equivalents of usage seen in telemetry. Collection starts with tracking and may miss other clients, compaction and gaps, with no historical backfill, so an estimate is only as complete as the usage seen. Missing or partial model pricing leaves a window without an estimate.</div><div id="quota-estimates" class="usage-grid"></div></div>
+  <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div class="note"><strong id="quota-estimates-heading">One tile per provider, one row per window.</strong> Each row shows the measured API-equivalent spend for its open window, with the time that measurement starts when the figure comes from an earlier saved reading, and the average measured spend of earlier closed windows. Expand a row for the chart of saved windows and the demoted full-window projection. The projection is the approximate API-priced value of a full window, projected from the recent cost per percentage point of quota used; it is not the headline, it is never accumulated, and it is not a bill or a provider budget. It is informational only: nothing here reroutes traffic or saves settings. Windows overlap, so never add their measured spend together.</div><div class="note"><strong>About saved estimates.</strong> When a window closes, its last valid estimate is saved with the time it was taken. Saved windows are kept and are not limited to 90 days. The close is found from quota observations, so the exact end time is not known, and a window with no estimate is shown as a gap, never as zero. Dollar figures are API-price equivalents of usage seen in telemetry. Collection starts with tracking and may miss other clients, compaction and gaps, with no historical backfill, so an estimate is only as complete as the usage seen. Missing or partial model pricing leaves a window without an estimate.</div><div id="quota-estimates" class="usage-grid"></div></div>
 </section>
 <footer class="footer"><span>QUARTERMASTER <span aria-hidden="true">/</span> MODEL SUPPLY OFFICE</span><span>Local data. Explicit actions. No background inference.</span></footer>
 </main></div></div>
@@ -611,12 +630,16 @@ function known(value){return typeof value==='number'&&Number.isFinite(value)}
 // A positive amount below one cent must not round to a literal "0": zero means exactly zero.
 function money(value){return typeof value==='number'&&Number.isFinite(value)&&value>0&&value<0.01?'<0.01':number(value)}
 function stat(label,value,detail,accent=false){return h('div',{class:`stat${accent?' accent':''}`},h('div',{class:'eyebrow',text:label}),h('div',{class:'number',text:value}),h('p',{text:detail}))}
+// The page's one relative-age wording, shared so no figure invents its own format.
+function ageText(timestamp,now=Date.now()){
+  const delta=timestamp-now, minutes=Math.ceil(Math.abs(delta)/60000)
+  const relative=minutes<1?'now':minutes<60?`${minutes}m`:minutes<1440?`${Math.ceil(minutes/60)}h`:`${Math.ceil(minutes/1440)}d`
+  return delta===0?'now':delta>0?`in ${relative}`:`${relative} ago`
+}
 function timeText(timestamp,now=Date.now()){
   if(!known(timestamp)||timestamp<=0)return 'Time unknown'
   const date=new Date(timestamp);if(Number.isNaN(date.getTime()))return 'Time unknown'
-  const delta=timestamp-now, minutes=Math.ceil(Math.abs(delta)/60000)
-  const relative=minutes<1?'now':minutes<60?`${minutes}m`:minutes<1440?`${Math.ceil(minutes/60)}h`:`${Math.ceil(minutes/1440)}d`
-  return `${date.toLocaleString()} · ${delta===0?'now':delta>0?`in ${relative}`:`${relative} ago`}`
+  return `${date.toLocaleString()} · ${ageText(timestamp,now)}`
 }
 function costText(costs){const values=costs?.currencies;return Array.isArray(values)&&values.length?values.map(item=>`${number(item.estimatedAmount)} ${item.currency}`).join(' + '):'Not priced'}
 function hostCostText(costs){const host=costs?.hostReported;if(!host||!known(host.amount))return null;const missing=known(host.missingRecords)&&host.missingRecords>0?` · ${number(host.missingRecords)} step${host.missingRecords===1?'':'s'} unpriced` : '';return `${number(host.amount)} ${host.currency||'USD'}${missing}`}
@@ -626,10 +649,10 @@ function paintOverview(){
  const report=currentReport, snapshot=dashboardData||report, totals=report?.totals, plans=snapshot?.plans??report?.plans
  const providers=catalogData?.providers
  const hostCost=report?hostCostText(report.costs):null
- mount('#overview-stats',stat('Observed tokens',number(totals?.observedTokens),telemetryIssue()?'Telemetry unavailable':'Input + output · partial telemetry',true),stat('Routing plans',plans?number(Object.keys(plans).length):'—','From the running host'),stat('Catalog providers',Array.isArray(providers)?number(providers.length):'—','Metadata · not a connectivity check'),stat('Estimated cost',report?(hostCost??costText(report.costs)):'—',hostCost?'Host-reported per step · not an invoice':'Partial estimate · not a bill'))
+ mount('#overview-stats',stat('Observed tokens',number(totals?.observedTokens),telemetryIssue()?'Telemetry unavailable':'Input, output, reasoning and cache · partial telemetry',true),stat('Routing plans',plans?number(Object.keys(plans).length):'—','From the running host'),stat('Catalog providers',Array.isArray(providers)?number(providers.length):'—','Metadata · not a connectivity check'),stat('Estimated cost',report?(hostCost??costText(report.costs)):'—',hostCost?'Host-reported per step · not an invoice':'Partial estimate · not a bill'))
  const rows=[...providerDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0)), max=Math.max(0,...rows.map(item=>item.observedTokens||0))
   const providerLabel=item=>{const name=item.value||'Unattributed';if(item.unknownCacheRecords>0||item.cacheHitRate===null||!known(item.cacheHitRate))return name;return `${name} · ${Math.round(item.cacheHitRate*100)}% cache hit`}
-  mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace or import a report to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input + output, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
+  mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace or import a report to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
  const projectID=snapshot?.projectID??report?.projectID
  const project=document.querySelector('#project-label');if(project)project.textContent=projectID?`PROJECT / ${projectID}`:'NOT CONNECTED'
  const attention=document.querySelector('#overview-attention')
@@ -660,7 +683,7 @@ function paintOverview(){
     const share=item=>total>0&&item.observedTokens?Math.round(item.observedTokens/total*100):null
     mount('#models-stats',
       stat('Models in use',usageRows.length?number(usageRows.length):'—','Distinct provider/model combinations',true),
-      stat('Observed tokens',report?number(total):'—',`Input + output · ${RANGES[activeRange].label}`),
+      stat('Observed tokens',report?number(total):'—',`All token classes · ${RANGES[activeRange].label}`),
       stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'))
     if(!rows.length){mount('#models-table',empty('No model data yet.','Refresh the workspace to read the ledger.'));return}
     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Median effective tok/s','num'],['Rate samples','num'],['Median first output','num'],['P95 first output','num'],['First output samples','num']]
@@ -807,7 +830,7 @@ function paintOverview(){
     mount('#plugins-stats',
       stat('Plugins',rows.length?number(rows.length):'—','Plugins that reported their own calls',true),
       stat('Reported calls',known(usage?.records)?number(usage.records):'—','Submitted outside a host step'),
-      stat('Reported tokens',known(usage?.observedTokens)?number(usage.observedTokens):'—',`Input + output · ${RANGES[activeRange].label}`),
+      stat('Reported tokens',known(usage?.observedTokens)?number(usage.observedTokens):'—',`All token classes · ${RANGES[activeRange].label}`),
       stat('Top plugin',top?top.name:'—',top&&total>0?`${Math.round(top.observedTokens/total*100)}% of reported tokens`:'Share unknown'),
       stat('API equivalent',apiComponentTotal(usage),'Self-reported plugin calls · recorded API prices · not part of the host total'))
   }
@@ -847,7 +870,7 @@ function paintOverview(){
   const errorTotal=errors.reduce((sum,item)=>sum+(known(item.total)?item.total:0),0)
   mount('#providers-stats',
     stat('Providers in use',rows.length?number(rows.length):'—','Distinct providers in the ledger',true),
-    stat('Observed tokens',number(total),`Input + output · ${RANGES[activeRange].label}`),
+    stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
     stat('Top provider',top?providerName(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'),
     stat('Reported errors',errorTotal?number(errorTotal):'—',`${number(errors.length)} provider${errors.length===1?'':'s'} · retries the host logged`),
     stat('API equivalent',apiEquivalentTotal(apiEquivalentOf(currentReport)),'Whole ledger · recorded API prices incl. unattributed · not a bill'))
@@ -992,7 +1015,7 @@ function paintProjects(){
  const projApi=apiCostOf(projects)
  mount('#projects-stats',
   stat('Projects',number(all.length),'Distinct host projects in the ledger',true),
-  stat('Observed tokens',number(total),`Input + output · ${RANGES[activeRange].label}`),
+  stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
   stat('Top project',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of observed tokens`),
   stat('API equivalent',apiComponentTotal(projects),projApi?`Host usage only · ${number(projApi.priced)} of ${number(projApi.priced+projApi.unpriced)} steps priced at recorded API prices · not a bill`:'Host usage only · recorded API prices not reported for this range · not a bill'))
  const cols=[['Project',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]
@@ -1040,7 +1063,7 @@ function paintAgents(){
  const top=rows[0], topShare=top&&total>0?Math.round((top.observedTokens||0)/total*100):null
  mount('#agents-stats',
   stat('Agents',number(all.length),'Distinct agents in the ledger',true),
-  stat('Observed tokens',number(total),`Input + output · ${RANGES[activeRange].label}`),
+  stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
   stat('Top agent',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of observed tokens`),
   stat('API equivalent',apiComponentTotal(usage),'All agents incl. unattributed · recorded API prices · not a bill'))
  const cols=[['Agent',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]
@@ -1550,9 +1573,8 @@ function estimateSpan(ms){
   const hours=Math.floor(minutes/60),rest=minutes-hours*60
   return rest?`${number(hours)} h ${number(rest)} min`:`${number(hours)} h`
 }
-function estimateFresh(source){
+function estimateFresh(source,now=Date.now()){
   const observedAt=source?epoch(source.observedAt)??epoch(source.checkedAt):undefined
-  const now=Date.now()
   return source?.stale!==true&&source?.authenticated!==false&&observedAt!==undefined&&observedAt<=now&&now-observedAt<=5*60000
 }
 function paintUsage(){
@@ -1613,16 +1635,41 @@ function apiValueStale(window,source){
  const sourceAt=source?epoch(source.observedAt)??epoch(source.checkedAt):undefined
  return valueAt===undefined||sourceAt===undefined||valueAt!==sourceAt
 }
-// The single current figure for an open window: the full-allowance projection, or the reason there is none.
-function currentEstimate(window,source){
+// The single current figure for an open window: measured spend when the value
+// carries it, otherwise the reason there is no measurement. The projection is
+// never a headline; it is shown only in the expanded body.
+function currentEstimate(window,source,now=Date.now()){
  const value=window.apiValue
- if(!estimateFresh(source))return {state:'unavailable',reason:'Stale quota reading, so no current estimate is shown. Saved windows below are unaffected.'}
+ if(!estimateFresh(source,now))return {state:'unavailable',reason:'Stale quota reading, so no current estimate is shown. Saved windows below are unaffected.'}
  if(!value)return {state:'unavailable',reason:'Not tracked yet.'}
  if(apiValueStale(window,source))return {state:'unavailable',reason:'The estimate does not match the latest quota reading.'}
- if(value.projectionStatus==='estimated'&&known(value.projectedFullUSD))return {state:'estimate',amount:value.projectedFullUSD,value}
- return {state:'unavailable',reason:value.reason||'No estimate recorded yet.',value}
+ if(known(value.measuredUSD))return {state:'measured',amount:value.measuredUSD,since:value.measuredSince,complete:value.measuredComplete,value}
+ if(value.projectionStatus==='estimated'&&known(value.projectedFullUSD))
+  return {state:'unavailable',reason:'Measured spend unavailable. The full-window projection is in the details.',value}
+ return {state:'unavailable',reason:value.reason||'No estimate recorded yet.'}
 }
 function windowRowClock(value){return Number.isSafeInteger(value)&&value>=0&&value<=8640000000000000}
+// The optional measured-spend triple on a live/saved value. A contradicting block
+// is dropped; the value it rode in on keeps every existing field.
+function windowApiMeasured(raw){
+ const usd=finite(raw.measuredUSD),since=finite(raw.measuredSince),complete=raw.measuredComplete
+ if(raw.measuredUSD===undefined)return undefined
+ if(usd===undefined||usd<0||!windowRowClock(since)||since>raw.observedAt||typeof complete!=='boolean')return undefined
+ return {measuredUSD:usd,measuredSince:since,measuredComplete:complete}
+}
+// A closed window's measured spend. Optional and additive: a malformed block is
+// dropped and the row keeps its projection fields.
+function windowMeasured(raw,lastObservedAt){
+ const whole=value=>Number.isSafeInteger(value)&&value>=0
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return undefined
+ if(!known(raw.usd)||raw.usd<0||!whole(raw.pricedRecords)||!whole(raw.unpricedRecords)||
+  !whole(raw.partialRecords)||typeof raw.complete!=='boolean'||!whole(raw.since)||!whole(raw.through))return undefined
+ if(raw.since>raw.through||raw.through>lastObservedAt)return undefined
+ if(raw.partialRecords>raw.pricedRecords+raw.unpricedRecords)return undefined
+ if(raw.pricedRecords===0&&raw.usd!==0)return undefined
+ if(raw.complete&&(raw.unpricedRecords!==0||raw.partialRecords!==0))return undefined
+ return {usd:raw.usd,pricedRecords:raw.pricedRecords,unpricedRecords:raw.unpricedRecords,partialRecords:raw.partialRecords,complete:raw.complete,since:raw.since,through:raw.through}
+}
 function windowHistoryRow(raw,sourceID,windowName){
  const percent=value=>known(value)&&value>=0&&value<=100
  const clock=windowRowClock
@@ -1638,14 +1685,34 @@ function windowHistoryRow(raw,sourceID,windowName){
  const rawReason=raw.finalEstimate&&typeof raw.finalEstimate==='object'?raw.finalEstimate.reason:undefined
  const reason=!finalEstimate&&typeof rawReason==='string'&&rawReason.trim()&&rawReason.length<=160&&!/[\u0000-\u001f\u007f]/.test(rawReason)?rawReason:undefined
  const anchor=windowRowClock(raw.instanceAnchorAt)&&raw.instanceAnchorAt<=raw.lastObservedAt?raw.instanceAnchorAt:undefined
- return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{})}
+  const measured=windowMeasured(raw.measured,raw.lastObservedAt)
+ return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{}),...(measured?{measured}:{})}
+}
+// The open window's saved fallback, mirrored from the gateway contract. It is not a
+// QuotaApiValue: a short or slow interval may fail the live thresholds, while its counts must
+// still prove pricing and coverage. Any mismatch drops the field, never the page.
+function windowHistorySavedEstimate(raw){
+ const whole=value=>Number.isSafeInteger(value)&&value>=0
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return undefined
+ if(raw.basis!=='api-equivalent-not-billed'||!known(raw.projectedFullUSD)||raw.projectedFullUSD<0||
+  !known(raw.observedUSD)||raw.observedUSD<0||!(known(raw.quotaDeltaPercent)&&raw.quotaDeltaPercent>0)||
+  !whole(raw.spanMs)||!whole(raw.trackingSince)||!whole(raw.observedAt)||
+  raw.trackingSince>raw.observedAt||raw.observedAt-raw.trackingSince!==raw.spanMs||
+  !whole(raw.records)||!whole(raw.pricedRecords)||!whole(raw.unpricedRecords)||!whole(raw.partialRecords)||
+  raw.pricedRecords+raw.unpricedRecords!==raw.records||raw.partialRecords>raw.records||
+  raw.pricedRecords<1||raw.unpricedRecords!==0||raw.partialRecords!==0||typeof raw.partial!=='boolean')return undefined
+ const measured=windowApiMeasured(raw)
+ return {basis:raw.basis,projectedFullUSD:raw.projectedFullUSD,observedUSD:raw.observedUSD,quotaDeltaPercent:raw.quotaDeltaPercent,spanMs:raw.spanMs,trackingSince:raw.trackingSince,observedAt:raw.observedAt,records:raw.records,pricedRecords:raw.pricedRecords,unpricedRecords:raw.unpricedRecords,partialRecords:raw.partialRecords,partial:raw.partial,...(measured===undefined?{}:measured)}
 }
 function windowHistoryFill(entry){
  entry.boxes=entry.boxes.filter(box=>box.isConnected)
+ const now=Date.now()
  for(const box of entry.boxes){
   const active=document.activeElement
   const focusKey=active&&box.contains?.(active)?active.getAttribute?.('data-wh-focus'):null
-  box.replaceChildren(...windowHistoryBody(entry))
+  const open=entry.openKeys.has(box.rowKey)
+  box.replaceChildren(windowRowSummary(box.card,entry,now),windowRowBody(box.card,entry,now))
+  box.open=open
   // A repaint must not drop the user's place: put focus back on the same control.
   if(focusKey)box.querySelector?.(`[data-wh-focus="${focusKey}"]`)?.focus?.()
  }
@@ -1655,7 +1722,10 @@ function windowHistoryFill(entry){
 function windowHistoryRequest(entry,more=false,force=false){
  if(entry.inflight)return entry.inflight
  if(more){if(!entry.nextCursor)return}
- else if(!force&&(entry.state==='ok'&&entry.nextCursor||Date.now()-entry.at<HISTORY_TTL_MS))return
+ // A normal TTL refresh re-reads the loaded tail page. It must not be blocked by newer,
+ // not-yet-loaded windows: the open window's fallback comes from the current head on every
+ // page, so skipping it would let a stale fallback outlive its window.
+ else if(!force&&Date.now()-entry.at<HISTORY_TTL_MS)return
  const cursor=more?entry.nextCursor:entry.tailCursor
  entry.busy=true
  windowHistoryFill(entry)
@@ -1676,7 +1746,11 @@ function windowHistoryRequest(entry,more=false,force=false){
   // Rejected rows are counted once per page read, so a refresh of the same page cannot inflate the count.
   const skippedBy=entry.skippedBy||{}
   skippedBy[cursor??'']=body.windows.length-rows.length+(known(body.dropped)?body.dropped:0)
-  Object.assign(entry,{state:'ok',failure:null,rows:[...merged.values()].sort((a,b)=>a.lastObservedAt-b.lastObservedAt),nextCursor:body.nextCursor,tailCursor:cursor,skipped:Object.values(skippedBy).reduce((sum,count)=>sum+count,0),skippedBy})
+  // The fallback belongs to the current head, not to a page: every successful response reports
+  // it (or reports that none is eligible), so a missing or malformed field clears the cached
+  // one. A malformed field still never breaks the page.
+  const saved=windowHistorySavedEstimate(body.savedEstimate)
+  Object.assign(entry,{state:'ok',failure:null,rows:[...merged.values()].sort((a,b)=>a.lastObservedAt-b.lastObservedAt),nextCursor:body.nextCursor,tailCursor:cursor,skipped:Object.values(skippedBy).reduce((sum,count)=>sum+count,0),skippedBy,saved})
  })().catch(()=>{if(entry.rows.length)entry.failure=more?'append':'refresh';else entry.state='error'}).finally(()=>{entry.inflight=null;entry.busy=false;entry.at=Date.now();windowHistoryFill(entry)})
  return entry.inflight
 }
@@ -1685,7 +1759,8 @@ function windowRowDetail(row){
  const boundary=row.deadlineCrossed?(row.resetEstimated?'estimated reset':'reported reset'):'inferred reset'
  const value=row.finalEstimate?.projectedFullUSD
  const parts=[`Window closed between the quota observations at ${date(row.lastObservedAt)} and ${date(row.nextObservedAt)} (${boundary}; the exact end is not known).`]
- parts.push(known(value)?`Saved estimate ≈ USD ${money(value)}, taken from the observation at ${date(row.finalEstimate.observedAt)}. API-equivalent, not billed.`:`No estimate saved${row.reason?`: ${row.reason}`:' (no estimate was recorded for this window)'}.`)
+ if(row.measured)parts.push(`Measured spend ≈ USD ${money(row.measured.usd)} from priced telemetry between ${date(row.measured.since)} and ${date(row.measured.through)}${row.measured.complete?'':' (lower bound: some records could not be priced)'}. API-equivalent, not billed.`)
+ parts.push(known(value)?`Saved projection ≈ USD ${money(value)}, taken from the observation at ${date(row.finalEstimate.observedAt)}. API-equivalent, not billed.`:`No estimate saved${row.reason?`: ${row.reason}`:' (no estimate was recorded for this window)'}.`)
  if(row.instanceAnchorAt!==undefined)parts.push(`Tracked from ${date(row.instanceAnchorAt)}, the first observation of this window, not the provider's start time.`)
  return parts.join(' ')
 }
@@ -1693,7 +1768,8 @@ function windowRowDetail(row){
 // A window without an estimate is a dashed gap marker: never zero, never interpolated across.
 function windowChart(entry){
  const rows=entry.rows
- const values=rows.map(row=>row.finalEstimate?.projectedFullUSD)
+ const measuredMode=rows.some(row=>known(row.measured?.usd))
+ const values=rows.map(row=>measuredMode?row.measured?.usd:row.finalEstimate?.projectedFullUSD)
  const pricedValues=values.filter(known)
  const W=640,H=176,R=16,T=12,B=34
  const hi=Math.max(...pricedValues,0.01)
@@ -1702,7 +1778,9 @@ function windowChart(entry){
  const x0=L+12,x1=W-R-12
  const x=index=>rows.length>1?x0+index/(rows.length-1)*(x1-x0):(x0+x1)/2
  const y=value=>T+(1-value/hi)*(H-T-B)
- const label=`Saved estimates for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have an estimate${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Y axis: USD per full window. X axis: closed windows, oldest first.`
+ const label=measuredMode
+  ?`Measured spend for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have a measurement${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Y axis: measured USD per window. X axis: closed windows, oldest first.`
+  :`Saved estimates for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have an estimate${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Y axis: USD per full window. X axis: closed windows, oldest first.`
  const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':label,class:'wh-svg'})
  const muted={'font-size':10,fill:'var(--muted)'}
  svg.append(svgNode('line',{x1:L,y1:H-B,x2:W-R,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:T,x2:L,y2:H-B,stroke:'var(--line)'}))
@@ -1725,11 +1803,11 @@ function windowChart(entry){
  }
  rows.forEach((row,index)=>{
   const cx=x(index).toFixed(1)
-  const mark=svgNode('g',{class:'wh-mark','data-index':index,'data-estimate':known(values[index])?'saved':'none'})
+  const mark=svgNode('g',{class:'wh-mark','data-index':index,'data-estimate':known(values[index])?(measuredMode?'measured':'saved'):'none'})
   if(known(values[index]))mark.append(svgNode('circle',{cx,cy:y(values[index]).toFixed(1),r:rows.length===1?5:3.5,fill:'var(--accent)',stroke:'var(--ink)','stroke-width':0}))
   else mark.append(svgNode('line',{x1:cx,y1:T,x2:cx,y2:H-B,stroke:'var(--muted)','stroke-width':1.5,'stroke-dasharray':'3 4'}))
   mark.append(svgNode('rect',{x:Number(cx)-12,y:T,width:24,height:H-T-B,fill:'transparent'}))
-  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${known(values[index])?`≈ USD ${money(values[index])}`:'no estimate saved'}`))
+  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${known(values[index])?(measuredMode?`measured USD ${money(values[index])}`:`≈ USD ${money(values[index])}`):measuredMode?'no measurement':'no estimate saved'}`))
   mark.addEventListener('click',()=>select(index))
   marks.push(mark);svg.append(mark)
  })
@@ -1742,6 +1820,7 @@ function windowChart(entry){
  return [wrap,readout]
 }
 function windowHistoryBody(entry){
+ if(!entry)return [h('p',{class:'hint',text:'Saved estimates are unavailable: this source or window has no stable name.'})]
  const rows=entry.rows
  const action=(text,more)=>h('button',{type:'button','data-wh-focus':'more','aria-disabled':entry.busy?'true':'false',text:entry.busy?'Loading…':text,onClick:()=>{if(!entry.busy)windowHistoryRequest(entry,more,true)}})
  if(!rows.length){
@@ -1751,7 +1830,7 @@ function windowHistoryBody(entry){
   return [h('p',{class:'hint',role:'status',text:'Loading saved windows…'})]
  }
  const nodes=[]
- if(rows.some(row=>known(row.finalEstimate?.projectedFullUSD)))nodes.push(...windowChart(entry))
+ if(rows.some(row=>known(row.measured?.usd)||known(row.finalEstimate?.projectedFullUSD)))nodes.push(...windowChart(entry))
  else nodes.push(h('p',{class:'hint',text:'None of the loaded closed windows has a saved estimate, so there is nothing to chart. Details are listed below.'}))
  const date=at=>new Date(at).toLocaleDateString()
  const status=[`Showing ${number(rows.length)} closed window${rows.length===1?'':'s'}, oldest first (${date(rows[0].lastObservedAt)} to ${date(rows[rows.length-1].lastObservedAt)}).`]
@@ -1765,25 +1844,131 @@ function windowHistoryBody(entry){
  else if(entry.nextCursor)nodes.push(action('Load newer windows',true))
  const body=rows.map(row=>{
   const value=row.finalEstimate?.projectedFullUSD
-  return h('tr',{},h('td',{text:`${new Date(row.lastObservedAt).toLocaleString()} – ${new Date(row.nextObservedAt).toLocaleString()}`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'No estimate'}),h('td',{text:known(value)?new Date(row.finalEstimate.observedAt).toLocaleString():row.reason||'—'}))
+  return h('tr',{},h('td',{text:`${new Date(row.lastObservedAt).toLocaleString()} – ${new Date(row.nextObservedAt).toLocaleString()}`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'No estimate'}),h('td',{text:known(value)?new Date(row.finalEstimate.observedAt).toLocaleString():row.reason||'—'}),h('td',{class:'num',text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}))
  })
- const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Saved estimate'}),h('th',{scope:'col',text:'Estimated at / reason'}))),h('tbody',{},...body))
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Saved projection'}),h('th',{scope:'col',text:'Estimated at / reason'}),h('th',{scope:'col',class:'num',text:'Measured spend'}))),h('tbody',{},...body))
  const details=h('details',{class:'wh-details'},h('summary',{'data-wh-focus':'details',text:`Window details (${number(rows.length)})`}),h('div',{class:'ledger-wrap'},table))
  if(entry.detailsOpen)details.open=true
  details.addEventListener('toggle',()=>{entry.detailsOpen=details.open})
  nodes.push(details)
  return nodes
 }
-function windowHistoryRegion(card){
+// The collapsed line stands on its own: the current estimate and the mean of the saved
+// closed-window estimates, with how much of the saved history is loaded. A missing estimate
+// is named as missing; it is never folded in as zero.
+function averageSummary(entry,windowName){
+ if(!entry)return {state:'unavailable',text:'Unavailable',note:'This window has no stable name to look up saved estimates.'}
+ if(entry.state==='error')return {state:'error',text:'Unavailable',note:'Saved windows could not be loaded.'}
+ if(entry.state==='unavailable')return {state:'unavailable',text:'Unavailable',note:'This source has no saved windows.'}
+ if(!entry.rows.length)return entry.busy||entry.state==='idle'?{state:'loading',text:'Loading…',note:'Reading saved closed windows.'}:{state:'empty',text:'None saved',note:`No closed ${windowName} window yet.`}
+ // Measured spend wins when any closed row carries it; older rows without a
+ // measurement fall back to their saved projection only when none do.
+ const measuredRows=entry.rows.filter(row=>known(row.measured?.usd))
+ const useMeasured=measuredRows.length>0
+ const priced=useMeasured?measuredRows.map(row=>row.measured.usd):entry.rows.map(row=>row.finalEstimate?.projectedFullUSD).filter(known)
+ if(!priced.length)return {state:'none',text:'No estimate',note:`No estimate in ${number(entry.rows.length)} loaded window${entry.rows.length===1?'':'s'}.`}
+ const count=useMeasured
+  ?(measuredRows.length===entry.rows.length?`${number(measuredRows.length)} measured window${measuredRows.length===1?'':'s'}`:`${number(measuredRows.length)} of ${number(entry.rows.length)} loaded windows measured`)
+  :(priced.length===entry.rows.length?`${number(priced.length)} saved window${priced.length===1?'':'s'}`:`${number(priced.length)} of ${number(entry.rows.length)} loaded windows priced`)
+ return {state:'average',text:`USD ${money(priced.reduce((sum,value)=>sum+value,0)/priced.length)}`,note:`${count}${entry.nextCursor?' · newer not loaded':''}`}
+}
+// The live projection wins whenever it is valid; the saved fallback only fills the slot it
+// left. A fallback observed before the window's known reset deadline cannot describe the
+// current instance, so a cached head is not shown past that boundary.
+function savedFallback(entry,current,window,now){
+ if(current.state==='estimate'||current.state==='measured')return undefined
+ const saved=entry?.saved
+ if(!saved)return undefined
+ const resetsAt=window?.resetsAt
+ if(known(resetsAt)&&now>=resetsAt&&saved.observedAt<resetsAt)return undefined
+ return saved
+}
+function windowRowSummary(card,entry,now=Date.now()){
+ const current=currentEstimate(card.window,card.source,now)
+ const saved=savedFallback(entry,current,card.window,now)
+ const average=averageSummary(entry,card.windowName||'quota')
+ const source=card.sourceID?`Source ${card.sourceID}`:'Source not identified'
+ const savedMeasured=saved&&known(saved.measuredUSD)
+ const text=savedMeasured?`USD ${money(saved.measuredUSD)}`:saved?`USD ${money(saved.projectedFullUSD)}`:current.state==='measured'?`USD ${money(current.amount)}`:current.state==='unavailable'&&current.value?.projectionStatus==='estimated'?'No measurement':'No estimate'
+ const measuredSince=savedMeasured?saved.measuredSince:current.state==='measured'?current.since:undefined
+ const measuredComplete=savedMeasured?saved.measuredComplete:current.state==='measured'?current.complete:undefined
+ const age=measuredSince!==undefined?`since ${ageText(measuredSince,now)}`:saved?`measured ${ageText(saved.observedAt,now)}`:undefined
+ const state=saved?'saved':current.state
+ const complete=measuredSince!==undefined?String(measuredComplete!==false):undefined
+ return h('summary',{class:'wh-row-summary','data-wh-focus':'row'},
+  h('span',{class:'wh-row-window'},h('strong',{text:card.window.label||'Quota window'}),h('span',{class:'mono',text:`${source} · ${known(card.window.percent)?`${number(card.window.percent)}%\u00a0used`:'usage\u00a0unknown'}`})),
+  h('span',{class:'wh-row-figure wh-row-current','data-current-state':state,...(saved?{'data-saved-partial':String(saved.partial)}:{}),...(complete===undefined?{}:{'data-measured-complete':complete})},h('span',{class:'eyebrow',text:'Current'}),h('span',{class:`wh-row-value${saved||current.state==='measured'?'':' wh-none'}`,'data-role':'current-amount',text}),...(age?[h('span',{class:'wh-row-age','data-role':savedMeasured?'saved-age':current.state==='measured'?'measured-age':'saved-age',text:age})]:[])),
+  h('span',{class:'wh-row-figure wh-row-average','data-average-state':average.state},h('span',{class:'eyebrow',text:'Average'}),h('span',{class:`wh-row-value${average.state==='average'?'':' wh-none'}`,'data-role':'average-amount',text:average.text})),
+  h('span',{class:'wh-row-note','data-role':'average-note',text:average.note}),
+  h('span',{class:'caret','aria-hidden':'true',text:'▸'}))
+}
+function windowRowBody(card,entry,now=Date.now()){
+ const {source,window}=card
+ const current=currentEstimate(window,source,now)
+ const saved=savedFallback(entry,current,window,now)
+ const savedMeasured=saved&&known(saved.measuredUSD)
+ const block=h('div',{class:'wh-current','data-current-state':saved?'saved':current.state},h('div',{class:'eyebrow',text:current.state==='measured'||savedMeasured?'Measured spend · this window':'Current estimate · this window'}))
+ const projection=(value)=>{
+  if(!value||value.projectionStatus!=='estimated'||!known(value.projectedFullUSD))return undefined
+  return h('p',{class:'hint','data-role':'projection',text:`Projection (full window, not measured): USD ${money(value.projectedFullUSD)}. Extrapolated from tracked spend; approximate and not billed.`})
+ }
+ if(current.state==='measured'){
+  block.append(h('p',{class:'hint','data-role':'measured-context',text:`Measured API-equivalent spend since ${timeText(current.since,now)}. ${current.complete===false?'Some records in this window were not priced, so this is a lower bound.':'Every observed record in this span was priced.'} Not billed.`}))
+  const value=current.value,facts=[]
+  if(known(value.pricedRecords)&&known(value.records))facts.push(`${number(value.pricedRecords)} of ${number(value.records)} records priced`)
+  if(known(value.spanMs)&&value.spanMs>0)facts.push(`${estimateSpan(value.spanMs)} tracked`)
+  if(facts.length)block.append(h('p',{class:'hint',text:facts.join(' · ')}))
+  const line=projection(current.value)
+  if(line)block.append(line)
+ }else if(saved){
+  block.append(h('p',{class:'hint','data-role':'current-reason',text:current.reason}))
+  if(savedMeasured){
+   block.append(h('p',{class:'hint','data-role':'measured-context',text:`Saved measured API-equivalent spend since ${timeText(saved.measuredSince,now)}. ${saved.measuredComplete===false?'Some records in this window were not priced, so this is a lower bound.':'Every observed record in this span was priced.'} Not billed.`}))
+  }
+  block.append(h('p',{class:'hint','data-role':'saved-context',text:`Saved from the matched usage and quota observation at ${timeText(saved.observedAt,now)}. API-equivalent, not billed.`}))
+  block.append(h('p',{class:'hint','data-role':'saved-qualification',text:saved.partial
+   ?`Short sample: ${estimateSpan(saved.spanMs)} tracked and ${number(saved.quotaDeltaPercent)}% of quota used, below the live projection minimum. Treat this figure as a rough guide.`
+   :'This is the window’s last valid live projection, kept because the latest reading has no current estimate.'}))
+  const line=projection(saved)
+  if(line)block.append(line)
+  block.append(h('p',{class:'hint',text:`${number(saved.pricedRecords)} of ${number(saved.records)} records priced.`}))
+ }else{
+  block.append(h('p',{class:'hint','data-role':'current-reason',text:current.reason}))
+  const line=projection(current.value)
+  if(line)block.append(line)
+  const value=current.value
+  if(value){
+   const facts=[]
+   if(known(value.pricedRecords)&&known(value.records))facts.push(`${number(value.pricedRecords)} of ${number(value.records)} records priced`)
+   if(known(value.spanMs)&&value.spanMs>0)facts.push(`${estimateSpan(value.spanMs)} tracked`)
+   if(facts.length)block.append(h('p',{class:'hint',text:facts.join(' · ')}))
+  }
+ }
+ block.append(h('p',{class:'hint',text:`${number(window.percent)}% used · ${known(window.resetsAt)?`provider reset ${timeText(window.resetsAt)}${window.resetEstimated?' (estimated by the source)':''}`:'provider reset time unknown'}`}))
+ if(source.observedAt)block.append(h('p',{class:'hint',text:`Quota observed ${timeText(source.observedAt)}${source.authenticated===false?' · not authenticated':''}`}))
+ return h('div',{class:'wh-row-body'},block,h('div',{class:'wh-history'},h('h3',{text:'Saved window estimates'}),...(entry?[h('p',{class:'hint','data-role':'average-detail',text:`The average is the mean of the measured spend in the closed windows below, per window. Windows without a measurement are excluded from the mean once any window has one; a page with no measurements at all falls back to saved projections. API-equivalent, not billed.${saved?' It never includes the saved fallback.':''}`})]:[]),...windowHistoryBody(entry)))
+}
+function windowRowNode(card){
  const {sourceID,windowName}=card
- const box=h('div',{class:'wh-region','data-source':sourceID,'data-window':windowName})
- if(!windowName||!sourceID){box.append(h('p',{class:'hint',text:'Saved estimates are unavailable: this source or window has no stable name.'}));return box}
+ const box=h('details',{class:'wh-region wh-row','data-source':sourceID,'data-window':windowName})
+ box.card=card
+ const now=Date.now()
+ if(!windowName||!sourceID){
+  box.append(windowRowSummary(card,null,now),windowRowBody(card,null,now))
+  return box
+ }
  const key=historyKey(sourceID,windowName)
  let entry=windowHistoryCache.get(key)
- if(!entry){entry={sourceID,windowName,state:'idle',rows:[],nextCursor:null,tailCursor:null,failure:null,skipped:0,skippedBy:{},busy:false,at:-Infinity,detailsOpen:false,selected:null,boxes:[],inflight:null};windowHistoryCache.set(key,entry)}
+ if(!entry){entry={sourceID,windowName,state:'idle',rows:[],nextCursor:null,tailCursor:null,failure:null,skipped:0,skippedBy:{},busy:false,at:-Infinity,openKeys:new Set(),detailsOpen:false,selected:null,boxes:[],inflight:null};windowHistoryCache.set(key,entry)}
  entry.boxes.push(box)
- box.replaceChildren(...windowHistoryBody(entry))
- // Request when the card is actually showing; a hidden tab asks nothing until it is opened.
+ // Expansion is per row, not per saved history: two providers reading one source open independently.
+ const rowKey=`${card.providerID}\u0000${key}`
+ box.rowKey=rowKey
+ box.append(windowRowSummary(card,entry,now),windowRowBody(card,entry,now))
+ box.open=entry.openKeys.has(rowKey)
+ box.addEventListener('toggle',()=>{if(box.open)entry.openKeys.add(rowKey);else entry.openKeys.delete(rowKey)})
+ // The collapsed line carries the average, so the first page is read while the tab is showing.
+ // A hidden tab asks nothing, and newer pages stay behind their explicit control.
  if(estimatesVisible())Promise.resolve().then(()=>windowHistoryRequest(entry))
  return box
 }
@@ -1801,60 +1986,48 @@ function betterSnapshot(candidate,current){
  const at=item=>epoch(item.source?.observedAt)??epoch(item.source?.checkedAt)??0
  return at(candidate)>at(current)
 }
-function windowCards(){
- // One card per (sourceID, windowName). Provider aliases that read the same source share it.
- const cards=new Map()
+// One tile per provider, one row per window. A row is keyed by the source it reads, so two
+// providers that read one source stay separate tiles but share that row's history read.
+function providerTiles(){
+ const tiles=new Map()
  for(const source of usageData||[]){
   if(typeof source?.providerID!=='string'||!source.providerID)continue
   const provider=catalogData?.providers.find(item=>item.id===source.providerID)
-  const providerName=provider?.name||source.providerID
+  let tile=tiles.get(source.providerID)
+  if(!tile){tile={providerID:source.providerID,providerName:provider?.name||source.providerID,windows:new Map()};tiles.set(source.providerID,tile)}
   const sourceID=typeof source.sourceID==='string'?source.sourceID:''
   for(const window of source.windows||[]){
    if(!known(window.percent))continue
    const windowName=window.label&&window.label!=='Quota window'?window.label:''
    const key=sourceID&&windowName?historyKey(sourceID,windowName):JSON.stringify(['provider',source.providerID,window.label])
-   const existing=cards.get(key)
-   if(existing){
-    if(!existing.providers.includes(providerName))existing.providers.push(providerName)
-    if(betterSnapshot({source,window},existing))Object.assign(existing,{source,window})
-    continue
-   }
-   cards.set(key,{sourceID,windowName,source,window,providers:[providerName]})
+   const existing=tile.windows.get(key)
+   if(existing){if(betterSnapshot({source,window},existing))Object.assign(existing,{source,window});continue}
+   tile.windows.set(key,{providerID:source.providerID,sourceID,windowName,source,window})
   }
  }
- return [...cards.values()]
+ return [...tiles.values()].filter(tile=>tile.windows.size)
 }
-function windowCardNode(card){
- const {source,window,sourceID,windowName}=card
- const current=currentEstimate(window,source)
- const fresh=estimateFresh(source)
- const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:window.label||'Quota window'}),h('p',{class:'mono',text:sourceID?`Source ${sourceID}`:'Source not identified'}),h('p',{class:'hint',text:`Provider${card.providers.length===1?'':'s'}: ${card.providers.join(', ')}`})),h('span',{class:`badge ${fresh?'neutral':'amber'}`,text:fresh?'Fresh quota':'Stale quota'}))
- const now=h('div',{class:'wh-current','data-current-state':current.state},h('div',{class:'eyebrow',text:'Current estimate · this window'}))
- if(current.state==='estimate'){
-  now.append(h('div',{class:'wh-amount','data-role':'current-amount',text:`USD ${money(current.amount)}`}),h('p',{class:'hint',text:'Projected full-window API value. Approximate, not billed.'}))
-  const value=current.value,facts=[]
-  if(known(value.pricedRecords)&&known(value.records))facts.push(`${number(value.pricedRecords)} of ${number(value.records)} records priced`)
-  if(known(value.spanMs)&&value.spanMs>0)facts.push(`${estimateSpan(value.spanMs)} tracked`)
-  if(facts.length)now.append(h('p',{class:'hint',text:facts.join(' · ')}))
- }else now.append(h('div',{class:'wh-amount wh-none','data-role':'current-amount',text:'No estimate'}),h('p',{class:'hint','data-role':'current-reason',text:current.reason}))
- now.append(h('p',{class:'hint',text:`${number(window.percent)}% used · ${known(window.resetsAt)?`provider reset ${timeText(window.resetsAt)}${window.resetEstimated?' (estimated by the source)':''}`:'provider reset time unknown'}`}))
- if(source.observedAt)now.append(h('p',{class:'hint',text:`Quota observed ${timeText(source.observedAt)}${source.authenticated===false?' · not authenticated':''}`}))
- const history=h('div',{class:'wh-history'},h('h3',{text:'Saved window estimates'}),windowHistoryRegion(card))
- return h('section',{class:'panel window-card','data-source':sourceID,'data-window':windowName},head,now,history)
+function windowTileNode(tile){
+ const cards=[...tile.windows.values()]
+ const fresh=cards.map(card=>estimateFresh(card.source))
+ const badge=fresh.every(Boolean)?{tone:'neutral',text:'Fresh quota'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
+ const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID}),h('p',{class:'hint',text:'Current and average figures are measured API-equivalent spend; a full-window projection is kept in the expanded body. Not billed. Expand a window for its saved history.'})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
+ return h('section',{class:'panel window-tile','data-provider':tile.providerID},head,h('div',{class:'wh-rows'},...cards.map(windowRowNode)))
 }
 function paintUsageEstimates(){
- const cards=windowCards().map(windowCardNode)
- // A repaint rebuilds the pane; keep the keyboard user on the same control of the same card.
+ const tiles=providerTiles().map(windowTileNode)
+ // A repaint rebuilds the pane; keep the keyboard user on the same control of the same window row.
  const active=document.activeElement
  const focusKey=active?.getAttribute?.('data-wh-focus')
- const focusHost=focusKey?active.closest?.('.window-card'):null
- const hostSource=focusHost?.getAttribute('data-source'),hostWindow=focusHost?.getAttribute('data-window')
- mount('#quota-estimates',...(cards.length?cards:[empty('No quota estimates yet.','Estimates appear once a provider reports numeric quota windows. Unconfigured, free and local providers without a numeric percent never get one.')]))
- // Sibling repaints can leave old regions behind; none are connected until the completed tree is mounted.
+ const focusRow=focusKey?active.closest?.('.wh-region'):null
+ const focusTile=focusRow?.closest?.('.window-tile')
+ const rowSource=focusRow?.getAttribute('data-source'),rowWindow=focusRow?.getAttribute('data-window'),tileID=focusTile?.getAttribute('data-provider')
+ mount('#quota-estimates',...(tiles.length?tiles:[empty('No quota estimates yet.','Estimates appear once a provider reports numeric quota windows. Unconfigured, free and local providers without a numeric percent never get one.')]))
+ // Sibling repaints can leave old rows behind; none are connected until the completed tree is mounted.
  for(const entry of windowHistoryCache.values())entry.boxes=entry.boxes.filter(box=>box.isConnected)
- if(focusKey){
-  const host=Array.from(document.querySelectorAll?.('#quota-estimates .window-card')||[]).find(node=>node.getAttribute('data-source')===hostSource&&node.getAttribute('data-window')===hostWindow)
-  host?.querySelector?.(`[data-wh-focus="${focusKey}"]`)?.focus?.()
+ if(focusKey&&rowSource!==undefined){
+  const row=Array.from(document.querySelectorAll?.('#quota-estimates .wh-region')||[]).find(node=>node.getAttribute('data-source')===rowSource&&node.getAttribute('data-window')===rowWindow&&(!tileID||node.closest?.('.window-tile')?.getAttribute('data-provider')===tileID))
+  row?.querySelector?.(`[data-wh-focus="${focusKey}"]`)?.focus?.()
  }
 }
 // Routing reads what the next request would do: categories ordered by their pick
@@ -2204,7 +2377,13 @@ function usageApiValue(item){
     if(!trimmed||trimmed.length>160||/[\u0000-\u001f\u007f]/.test(raw.reason))return undefined
     reason=raw.reason
   }
-  return {currency:'USD',basis:'api-equivalent-not-billed',complete:false,projectionStatus:status,trackingSince,observedAt,spanMs,observedUSD:raw.observedUSD===null?null:raw.observedUSD,projectedFullUSD,quotaDeltaPercent:delta,reason,records,pricedRecords:priced,unpricedRecords:unpriced,partialRecords:partial}
+  let measured
+  if(raw.measuredUSD!==undefined){
+    const usd=finite(raw.measuredUSD),since=int(raw.measuredSince),complete=raw.measuredComplete
+    if(usd!==undefined&&usd>=0&&since!==undefined&&since<=observedAt&&typeof complete==='boolean')
+      measured={measuredUSD:usd,measuredSince:since,measuredComplete:complete}
+  }
+  return {currency:'USD',basis:'api-equivalent-not-billed',complete:false,projectionStatus:status,trackingSince,observedAt,spanMs,observedUSD:raw.observedUSD===null?null:raw.observedUSD,projectedFullUSD,quotaDeltaPercent:delta,reason,records,pricedRecords:priced,unpricedRecords:unpriced,partialRecords:partial,...(measured===undefined?{}:measured)}
 }
 function usageWindows(windows){
   if(!Array.isArray(windows))return []
@@ -3648,7 +3827,7 @@ function selectQuotaView(name){
     if(panel){panel.hidden=view!==name;panel.tabIndex=view===name?0:-1}
     if(tab){tab.setAttribute('aria-selected',String(view===name));tab.tabIndex=view===name?0:-1}
   }
-  // The saved-window charts only ask the gateway once their cards are showing.
+  // The saved-window rows only ask the gateway once their tiles are showing.
   if(name==='estimates')paintUsageEstimates()
 }
 for(const [index,view] of quotaViews.entries()){
