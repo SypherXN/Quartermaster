@@ -569,7 +569,7 @@ details.plan[open]>summary{margin-bottom:18px}
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">06</span>Provider quota</div><h1 id="quota-heading">Quota.</h1><p>Provider windows from the latest snapshot. A missing percent or reset stays unknown.</p></div><button id="refresh-quota" type="button" class="head-action">↻ &nbsp; Refresh quota</button></div>
   <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button></div>
   <div class="tab-panel" id="quota-panel-usage" role="tabpanel" aria-labelledby="quota-tab-usage" tabindex="0"><div id="quota-providers" class="usage-grid"></div><p id="quota-status" class="status-line" role="status" aria-live="polite">Quota loads with this page.</p></div>
-  <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div class="note"><strong id="quota-estimates-heading">One tile per provider, one row per window.</strong> Each row shows the measured API-equivalent spend for its open window, with the time that measurement starts when the figure comes from an earlier saved reading, and the full-window projection for the same cycle — live when available, otherwise the open window's saved projection with its age. The measured average of earlier closed windows is kept in the expanded body, labelled as history across closed windows. Expand a row for the chart of saved windows and the closed-window average. The projection is the approximate API-priced value of a full window, projected from the recent cost per percentage point of quota used; it is not measured spend, it is never accumulated, and it is not a bill or a provider budget. It is informational only: nothing here reroutes traffic or saves settings. Windows overlap, so never add their measured spend together.</div><div class="note"><strong>About saved estimates.</strong> When a window closes, its last valid estimate is saved with the time it was taken. Saved windows are kept and are not limited to 90 days. The close is found from quota observations, so the exact end time is not known, and a window with no estimate is shown as a gap, never as zero. Dollar figures are API-price equivalents of usage seen in telemetry. Collection starts with tracking and may miss other clients, compaction and gaps, with no historical backfill, so an estimate is only as complete as the usage seen. Missing or partial model pricing leaves a window without an estimate.</div><div id="quota-estimates" class="usage-grid"></div></div>
+  <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div class="note"><strong id="quota-estimates-heading">One tile per provider, one row per window.</strong> Each row shows the measured API-equivalent spend for its open window, with the time that measurement starts when the figure comes from an earlier saved reading, and the full-window projection for the same cycle — the measured spend scaled to a full window by the quota used, otherwise a live projection when nothing was measured, otherwise the open window's saved projection with its age. The measured average of earlier closed windows is kept in the expanded body, labelled as history across closed windows. Expand a row for the chart of saved windows and the closed-window average. The projection scales this window's measured spend to a full window from the percentage of quota it has used, or falls back to a live or saved projection when there is no measurement; it is an approximate API-priced value, never accumulated, and it is not a bill or a provider budget. It is informational only: nothing here reroutes traffic or saves settings. Windows overlap, so never add their measured spend together.</div><div class="note"><strong>About saved estimates.</strong> When a window closes, its last valid estimate is saved with the time it was taken. Saved windows are kept and are not limited to 90 days. The close is found from quota observations, so the exact end time is not known, and a window with no estimate is shown as a gap, never as zero. Dollar figures are API-price equivalents of usage seen in telemetry. Collection starts with tracking and may miss other clients, compaction and gaps, with no historical backfill, so an estimate is only as complete as the usage seen. Missing or partial model pricing leaves a window without an estimate.</div><div id="quota-estimates" class="usage-grid"></div></div>
 </section>
 <footer class="footer"><span>QUARTERMASTER <span aria-hidden="true">/</span> MODEL SUPPLY OFFICE</span><span>Local data. Explicit actions. No background inference.</span></footer>
 </main></div></div>
@@ -1680,7 +1680,7 @@ function windowHistoryRow(raw,sourceID,windowName){
  const reason=!finalEstimate&&typeof rawReason==='string'&&rawReason.trim()&&rawReason.length<=160&&!/[\u0000-\u001f\u007f]/.test(rawReason)?rawReason:undefined
  const anchor=windowRowClock(raw.instanceAnchorAt)&&raw.instanceAnchorAt<=raw.lastObservedAt?raw.instanceAnchorAt:undefined
   const measured=windowMeasured(raw.measured,raw.lastObservedAt)
- return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{}),...(measured?{measured}:{})}
+ return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,lastPercent:raw.lastPercent,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{}),...(measured?{measured}:{})}
 }
 // The open window's saved projection, mirrored from the gateway contract. It is not a
 // QuotaApiValue: a short or slow interval may fail the live thresholds, while its counts must
@@ -1769,12 +1769,22 @@ function windowRowDetail(row){
  if(row.instanceAnchorAt!==undefined)parts.push(`Tracked from ${date(row.instanceAnchorAt)}, the first observation of this window, not the provider's start time.`)
  return parts.join(' ')
 }
-// Plots only saved closed-window estimates, one mark per loaded row, evenly spaced oldest to newest.
-// A window without an estimate is a dashed gap marker: never zero, never interpolated across.
+// Plots one full-window estimate per loaded closed row, evenly spaced oldest to newest, on the
+// same basis as the row's Projected figure: measured spend scaled by the quota that window used,
+// and only a window without a usable measurement falls back to its saved projection.
+// A window with neither is a dashed gap marker: never zero, never interpolated across.
 function windowChart(entry){
  const rows=entry.rows
- const measuredMode=rows.some(row=>known(row.measured?.usd))
- const values=rows.map(row=>measuredMode?row.measured?.usd:row.finalEstimate?.projectedFullUSD)
+ const chartPoint=row=>{
+  const percent=row.lastPercent
+  if(known(row.measured?.usd)&&known(percent)&&percent>0){
+   const scaled=row.measured.usd*100/percent
+   if(known(scaled))return {value:scaled,basis:'measured'}
+  }
+  return known(row.finalEstimate?.projectedFullUSD)?{value:row.finalEstimate.projectedFullUSD,basis:'saved'}:{basis:'none'}
+ }
+ const points=rows.map(chartPoint)
+ const values=points.map(point=>point.value)
  const pricedValues=values.filter(known)
  const W=640,H=176,R=16,T=12,B=34
  const hi=Math.max(...pricedValues,0.01)
@@ -1783,15 +1793,13 @@ function windowChart(entry){
  const x0=L+12,x1=W-R-12
  const x=index=>rows.length>1?x0+index/(rows.length-1)*(x1-x0):(x0+x1)/2
  const y=value=>T+(1-value/hi)*(H-T-B)
- const label=measuredMode
-  ?`Measured spend for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have a measurement${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Y axis: measured USD per window. X axis: closed windows, oldest first.`
-  :`Saved estimates for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have an estimate${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Y axis: USD per full window. X axis: closed windows, oldest first.`
+ const label=`Full-window estimates for ${entry.windowName} on ${entry.sourceID}: ${number(pricedValues.length)} of ${number(rows.length)} loaded closed windows have an estimate${pricedValues.length?`, from USD ${money(Math.min(...pricedValues))} to USD ${money(Math.max(...pricedValues))}`:''}. Each is measured spend scaled by the quota its window used, or the saved projection when no measurement exists. Y axis: USD per full window. X axis: closed windows, oldest first.`
  const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':label,class:'wh-svg'})
  const muted={'font-size':10,fill:'var(--muted)'}
  svg.append(svgNode('line',{x1:L,y1:H-B,x2:W-R,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:T,x2:L,y2:H-B,stroke:'var(--line)'}))
  svg.append(svgNode('text',{...muted,x:L-5,y:T+4,'text-anchor':'end'},axisLabels[0]),svgNode('text',{...muted,x:L-5,y:H-B+3,'text-anchor':'end'},axisLabels[1]))
  svg.append(svgNode('text',{...muted,x:L,y:H-16},new Date(rows[0].lastObservedAt).toLocaleDateString()),svgNode('text',{...muted,x:W-R,y:H-16,'text-anchor':'end'},new Date(rows[rows.length-1].lastObservedAt).toLocaleDateString()))
- svg.append(svgNode('text',{...muted,x:(L+W-R)/2,y:H-3,'text-anchor':'middle'},`Closed windows, oldest first (${number(rows.length)})`))
+ svg.append(svgNode('text',{...muted,x:(L+W-R)/2,y:H-3,'text-anchor':'middle'},`Full-window estimates, oldest first (${number(rows.length)})`))
  let run=[]
  const flush=()=>{if(run.length>1)svg.append(svgNode('polyline',{points:run.join(' '),fill:'none',stroke:'var(--accent)','stroke-width':2}));run=[]}
  rows.forEach((row,index)=>{if(known(values[index]))run.push(`${x(index).toFixed(1)},${y(values[index]).toFixed(1)}`);else flush()})
@@ -1808,17 +1816,21 @@ function windowChart(entry){
  }
  rows.forEach((row,index)=>{
   const cx=x(index).toFixed(1)
-  const mark=svgNode('g',{class:'wh-mark','data-index':index,'data-estimate':known(values[index])?(measuredMode?'measured':'saved'):'none'})
-  if(known(values[index]))mark.append(svgNode('circle',{cx,cy:y(values[index]).toFixed(1),r:rows.length===1?5:3.5,fill:'var(--accent)',stroke:'var(--ink)','stroke-width':0}))
+  const point=points[index]
+  const mark=svgNode('g',{class:'wh-mark','data-index':index,'data-estimate':point.basis})
+  if(known(point.value))mark.append(svgNode('circle',{cx,cy:y(point.value).toFixed(1),r:rows.length===1?5:3.5,fill:'var(--accent)',stroke:'var(--ink)','stroke-width':0}))
   else mark.append(svgNode('line',{x1:cx,y1:T,x2:cx,y2:H-B,stroke:'var(--muted)','stroke-width':1.5,'stroke-dasharray':'3 4'}))
   mark.append(svgNode('rect',{x:Number(cx)-12,y:T,width:24,height:H-T-B,fill:'transparent'}))
-  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${known(values[index])?(measuredMode?`measured USD ${money(values[index])}`:`≈ USD ${money(values[index])}`):measuredMode?'no measurement':'no estimate saved'}`))
+  const title=point.basis==='measured'
+   ?`≈ USD ${money(point.value)} · measured USD ${money(row.measured.usd)} at ${number(row.lastPercent)}% used`
+   :point.basis==='saved'?`≈ USD ${money(point.value)} · saved projection`:'no estimate saved'
+  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${title}`))
   mark.addEventListener('click',()=>select(index))
   marks.push(mark);svg.append(mark)
  })
  select(selected)
  const keys={ArrowLeft:()=>selected-1,ArrowRight:()=>selected+1,Home:()=>0,End:()=>rows.length-1}
- const wrap=h('div',{class:'wh-plot',role:'group',tabindex:'0','data-wh-focus':'plot','aria-label':`Saved estimates chart for ${entry.windowName}. Use the left and right arrow keys, Home and End to read each closed window.`,onKeydown:event=>{
+ const wrap=h('div',{class:'wh-plot',role:'group',tabindex:'0','data-wh-focus':'plot','aria-label':`Full-window estimate chart for ${entry.windowName}. Use the left and right arrow keys, Home and End to read each closed window.`,onKeydown:event=>{
   if(!keys[event.key])return
   event.preventDefault();select(keys[event.key]())
  }},svg)
@@ -1914,11 +1926,18 @@ function savedMeasurementFallback(entry,current,window,now){
  return saved
 }
 // The collapsed row's second figure: the full-window projection for the window's current
-// cycle. A live projection wins, the open window's saved projection is a labelled fallback,
-// and with neither the figure names why instead of showing a zero. It is never measured spend.
-function projectionSummary(current,saved,now=Date.now()){
- const live=current.value
- if(live&&live.projectionStatus==='estimated'&&known(live.projectedFullUSD)&&live.projectedFullUSD>0)
+// cycle. The row's own measured spend, scaled by the quota it used, wins; a live projection
+// fills in only when nothing was measured, the open window's saved projection is a labelled
+// fallback, and with none the figure names why instead of showing a zero.
+function projectionSummary(current,measured,usedPercent,saved,now=Date.now()){
+ const live=current.value,amount=measured?measured.amount:undefined
+ const usable=known(usedPercent)&&usedPercent>0&&usedPercent<=100
+ if(known(amount)&&amount>0&&usable)
+  return {state:'measured',text:`USD ${money(amount*100/usedPercent)}`,note:`Projected from measured spend at ${number(usedPercent)}% used.${measured.complete===false?' · lower bound':''}`}
+ // A measured zero projects to zero, which says nothing: name the gap instead.
+ if(amount===0||(!measured&&incompleteZero(current.value)))
+  return {state:'none',text:'No projection',note:current.reason||'No priced spend measured in this window yet.'}
+ if(!measured&&live&&live.projectionStatus==='estimated'&&known(live.projectedFullUSD)&&live.projectedFullUSD>0)
   return {state:'live',text:`USD ${money(live.projectedFullUSD)}`,note:'Live projection for this window · not measured.'}
  if(saved&&known(saved.projectedFullUSD)&&saved.projectedFullUSD>0)
   return {state:'saved',text:`USD ${money(saved.projectedFullUSD)}`,note:`Saved projection observed ${ageText(saved.observedAt,now)}${saved.partial?' · short sample':''} · not measured.`}
@@ -1930,13 +1949,14 @@ function windowRowSummary(card,entry,now=Date.now()){
  const sample=savedMeasurementFallback(entry,current,card.window,now)
  const savedMeasurement=incompleteZero(sample)?undefined:sample
  const saved=freshSavedProjection(entry,card.window,now)
- const projected=projectionSummary(current,saved,now)
  const source=card.sourceID?`Source ${card.sourceID}`:'Source not identified'
  // Current is measured spend; the second figure is the projection for this cycle, in the
  // open window's own row. The measured average of closed windows lives in the expanded body.
  const amount=savedMeasurement?savedMeasurement.measuredUSD:current.state==='measured'?current.amount:undefined
  const measuredSince=savedMeasurement?savedMeasurement.measuredSince:current.state==='measured'?current.since:undefined
  const measuredComplete=savedMeasurement?savedMeasurement.measuredComplete:current.state==='measured'?current.complete:undefined
+ // Projected follows the measured Current, scaled by the quota this window has used.
+ const projected=projectionSummary(current,amount===undefined?undefined:{amount,complete:measuredComplete},card.window.percent,saved,now)
  const hasProjection=(known(current.value?.projectedFullUSD)&&current.value?.projectionStatus==='estimated')||(saved&&known(saved.projectedFullUSD))
  const text=amount!==undefined?`USD ${money(amount)}`:(hasProjection||incompleteZero(current.value)||incompleteZero(sample))?'No measurement':'No estimate'
  const age=measuredSince!==undefined?`since ${ageText(measuredSince,now)}`:undefined
@@ -2067,7 +2087,7 @@ function windowTileNode(tile){
  const cards=[...tile.windows.values()]
  const fresh=cards.map(card=>estimateFresh(card.source))
  const badge=fresh.every(Boolean)?{tone:'neutral',text:'Fresh quota'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
- const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID}),h('p',{class:'hint',text:'Current is measured API-equivalent spend; Projected is the full-window projection for this cycle, live or from a saved reading, and is never measured. The measured average of closed windows is in the expanded body. Not billed. Expand a window for its saved history.'})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
+ const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID}),h('p',{class:'hint',text:'Current is measured API-equivalent spend; Projected scales that measured spend to a full window by the quota used, falling back to a live or saved projection when there is no measurement. The measured average of closed windows is in the expanded body. Not billed. Expand a window for its saved history.'})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
  return h('section',{class:'panel window-tile','data-provider':tile.providerID},head,h('div',{class:'wh-rows'},...cards.map(windowRowNode)))
 }
 function paintUsageEstimates(){

@@ -468,18 +468,19 @@ test("a saved projection never fills the current slot and is labelled in the bod
   assert.match(textOf(roleNodes(row, "average-amount")[0]), /No measurement/, "the projection is never an average")
 })
 
-test("the collapsed Projected figure prefers live, falls back to the saved reading, and names a missing projection", async () => {
-  const live = await renderHarness({ estimates: true })
-  live.renderSources({ "fixture/prov": sourceFixture(live.clock, { windows: [
-    quotaWindow(live.clock, "Daily", { apiValue: valueAt(live.clock.now, {
-      measuredUSD: 1.5, measuredSince: live.clock.now - 10 * MIN, measuredComplete: true, projectedFullUSD: 45.6,
+test("the collapsed Projected figure scales measured spend, falls back to the saved reading, and names a missing projection", async () => {
+  const measured = await renderHarness({ estimates: true })
+  measured.renderSources({ "fixture/prov": sourceFixture(measured.clock, { windows: [
+    quotaWindow(measured.clock, "Daily", { apiValue: valueAt(measured.clock.now, {
+      measuredUSD: 1.5, measuredSince: measured.clock.now - 10 * MIN, measuredComplete: true, projectedFullUSD: 45.6,
     }) }),
   ] }) })
-  const liveRow = rowFor(live, "src-a", "Daily")
-  assert.match(textOf(roleNodes(liveRow, "current-amount")[0]), /USD 1[.,]5/, "Current stays measured spend")
-  assert.equal(figureState(summaryOf(liveRow), "data-projection-state").attributes["data-projection-state"], "live")
-  assert.match(textOf(roleNodes(summaryOf(liveRow), "projected-amount")[0]), /USD 45[.,]6/, "the live projection fills Projected")
-  assert.match(textOf(roleNodes(summaryOf(liveRow), "projected-note")[0]), /Live projection for this window · not measured\./, "a live projection is never called measured")
+  const measuredRow = rowFor(measured, "src-a", "Daily")
+  assert.match(textOf(roleNodes(measuredRow, "current-amount")[0]), /USD 1[.,]5/, "Current stays measured spend")
+  assert.equal(figureState(summaryOf(measuredRow), "data-projection-state").attributes["data-projection-state"], "measured", "measured spend outranks the segment projection")
+  assert.match(textOf(roleNodes(summaryOf(measuredRow), "projected-amount")[0]), /USD 3[.,]57/, "Projected scales the measured spend by the quota used")
+  assert.match(textOf(roleNodes(summaryOf(measuredRow), "projected-note")[0]), /^Projected from measured spend at 42% used\.$/)
+  assert.doesNotMatch(textOf(summaryOf(measuredRow)), /45[.,]6/, "the segment projection never fills the collapsed figure")
 
   const saved = await renderHarness({ estimates: true, historyFetch: async () => okPage([], null, {
     savedEstimate: savedEstimateAt(T0 + 2 * HOUR - 10 * MIN, { projectedFullUSD: 61.7, partial: false }),
@@ -500,6 +501,68 @@ test("the collapsed Projected figure prefers live, falls back to the saved readi
   assert.equal(textOf(roleNodes(summaryOf(absentRow), "projected-amount")[0]), "No projection", "a missing projection is named, never a bare zero")
   assert.match(textOf(roleNodes(summaryOf(absentRow), "projected-note")[0]), /Needs more tracked span\./, "the reason travels with the missing figure")
   assert.doesNotMatch(textOf(summaryOf(absentRow)), /USD 0\b/)
+})
+
+test("the collapsed Projected figure is the measured Current scaled to a full window", async () => {
+  // 100% used projects exactly to what was already spent, so it can never sit below Current.
+  const full = await renderHarness({ estimates: true })
+  full.renderSources({ "fixture/prov": sourceFixture(full.clock, { windows: [
+    quotaWindow(full.clock, "5h", { percent: 100, apiValue: valueAt(full.clock.now, {
+      measuredUSD: 9.67, measuredSince: full.clock.now - 3 * HOUR, measuredComplete: true, projectedFullUSD: 7.45,
+    }) }),
+  ] }) })
+  const fullRow = rowFor(full, "src-a", "5h")
+  const fullSummary = summaryOf(fullRow)
+  const fullCurrent = textOf(roleNodes(fullRow, "current-amount")[0])
+  assert.match(fullCurrent, /USD 9[.,]67/)
+  assert.equal(figureState(fullSummary, "data-projection-state").attributes["data-projection-state"], "measured")
+  assert.equal(textOf(roleNodes(fullSummary, "projected-amount")[0]), fullCurrent, "at 100% used Projected equals Current exactly")
+  assert.match(textOf(roleNodes(fullSummary, "projected-note")[0]), /^Projected from measured spend at 100% used\.$/)
+  assert.doesNotMatch(textOf(fullSummary), /7[.,]45/, "the segment projection never undercuts measured spend")
+
+  // A partly used window scales the same spend up to a full one.
+  const early = await renderHarness({ estimates: true })
+  early.renderSources({ "fixture/prov": sourceFixture(early.clock, { windows: [
+    quotaWindow(early.clock, "5h", { percent: 16, apiValue: valueAt(early.clock.now, {
+      measuredUSD: 9.67, measuredSince: early.clock.now - 30 * MIN, measuredComplete: true, projectedFullUSD: 7.45,
+    }) }),
+  ] }) })
+  const earlySummary = summaryOf(rowFor(early, "src-a", "5h"))
+  assert.match(textOf(roleNodes(earlySummary, "projected-amount")[0]), /USD 60[.,]44/, "9.67 USD at 16% used scales to 60.44")
+  assert.match(textOf(roleNodes(earlySummary, "projected-note")[0]), /^Projected from measured spend at 16% used\.$/)
+
+  // An incomplete measurement scales too, but must say it is a lower bound.
+  const partial = await renderHarness({ estimates: true })
+  partial.renderSources({ "fixture/prov": sourceFixture(partial.clock, { windows: [
+    quotaWindow(partial.clock, "5h", { percent: 16, apiValue: valueAt(partial.clock.now, {
+      measuredUSD: 9.67, measuredSince: partial.clock.now - 30 * MIN, measuredComplete: false,
+    }) }),
+  ] }) })
+  const partialNote = textOf(roleNodes(summaryOf(rowFor(partial, "src-a", "5h")), "projected-note")[0])
+  assert.match(partialNote, /^Projected from measured spend at 16% used\. · lower bound$/)
+  assert.doesNotMatch(partialNote, /not measured/, "a scaled measurement is measured, not a segment guess")
+
+  // A measured zero is a gap, never "USD 0".
+  const zero = await renderHarness({ estimates: true })
+  zero.renderSources({ "fixture/prov": sourceFixture(zero.clock, { windows: [
+    quotaWindow(zero.clock, "Daily", { apiValue: valueAt(zero.clock.now, { measuredUSD: 0, measuredSince: zero.clock.now - 10 * MIN, measuredComplete: true }) }),
+  ] }) })
+  const zeroSummary = summaryOf(rowFor(zero, "src-a", "Daily"))
+  assert.equal(figureState(zeroSummary, "data-projection-state").attributes["data-projection-state"], "none")
+  assert.equal(textOf(roleNodes(zeroSummary, "projected-amount")[0]), "No projection")
+  assert.match(textOf(roleNodes(zeroSummary, "projected-note")[0]), /No priced spend measured in this window yet\./)
+  assert.doesNotMatch(textOf(roleNodes(zeroSummary, "projected-amount")[0]), /USD 0\b/)
+
+  // Without a measured Current the saved reading still fills the figure.
+  const saved = await renderHarness({ estimates: true, historyFetch: async () => okPage([], null, {
+    savedEstimate: savedEstimateAt(T0 + 2 * HOUR - 10 * MIN, { projectedFullUSD: 61.7, partial: false }),
+  }) })
+  saved.renderSources({ "fixture/prov": sourceFixture(saved.clock, { windows: [quotaWindow(saved.clock, "Daily")] }) })
+  await settle()
+  const savedSummary = summaryOf(rowFor(saved, "src-a", "Daily"))
+  assert.equal(figureState(savedSummary, "data-projection-state").attributes["data-projection-state"], "saved")
+  assert.match(textOf(roleNodes(savedSummary, "projected-amount")[0]), /USD 61[.,]7/)
+  assert.match(textOf(roleNodes(savedSummary, "projected-note")[0]), /^Saved projection observed 10m ago · not measured\.$/)
 })
 
 test("a saved projection becomes the collapsed Projected figure, never Current", async () => {
@@ -696,7 +759,7 @@ test("the chart plots only saved final estimates, never raw points, observed sub
   const svg = svgOf(row)
   assert.ok(svg, "a saved estimate gives the row a chart")
   const label = svg.attributes["aria-label"]
-  assert.match(label, /^Saved estimates for Daily on src-a: 1 of 4 loaded closed windows have an estimate/)
+  assert.match(label, /^Full-window estimates for Daily on src-a: 1 of 4 loaded closed windows have an estimate/)
   assert.match(label, /USD 76[.,]54/)
   assert.match(label, /Y axis: USD per full window/)
   assert.match(label, /X axis: closed windows, oldest first/)
@@ -711,11 +774,58 @@ test("the chart plots only saved final estimates, never raw points, observed sub
   assert.match(textOf(roleNodes(row, "average-detail")[0]), /No measured spend in 4 loaded windows/)
   const rowText = textOf(row)
   assert.equal((rowText.match(/≈ USD/g) || []).length, 1, "exactly one saved amount")
-  assert.match(rowText, /Closed windows, oldest first \(4\)/)
+  assert.match(rowText, /Full-window estimates, oldest first \(4\)/)
   assert.doesNotMatch(rowText, /87[.,]65|99[.,]99|98[.,]76|12[.,]34|USD 55|999|PRIVATE_BOUNDARY/, "no observed subtotal, maxed snapshot, raw point or private field reaches the pane")
   const ledgerRows = descendants(tableOf(row)).filter(node => node.tag === "tr").filter(node => node.parent?.tag === "tbody")
   assert.equal(ledgerRows.length, 4)
   assert.match(textOf(ledgerRows[1].children[3]), /Too little history/, "an unavailable window keeps its truthful reason in details")
+})
+
+test("the chart plots each closed window on the Projected basis: measured spend scaled by quota used, else the saved projection", async () => {
+  const measured = {
+    ...closedRow(0), lastPercent: 40,
+    measured: { usd: 2, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: true, since: T0 - MIN, through: T0 },
+  }
+  const savedOnly = { ...closedRow(1), finalEstimate: finalAt(closedRow(1), { projectedFullUSD: 30 }) }
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([measured, savedOnly]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock)] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Daily")
+  const marks = marksOf(row)
+  assert.deepEqual(marksState(row), ["measured", "saved"], "a measurement scales; a window without one keeps its saved projection")
+  assert.match(textOf(marks[0]), /≈ USD 5\b/, "measured USD 2 at 40% is a USD 5 full window")
+  assert.match(textOf(marks[0]), /measured USD 2 at 40% used/)
+  assert.match(textOf(marks[1]), /≈ USD 30\b/, "the fallback is the saved projection, not a raw measurement")
+  assert.match(svgOf(row).attributes["aria-label"], /Each is measured spend scaled by the quota its window used, or the saved projection when no measurement exists\./)
+})
+
+test("a zero lastPercent falls back to the saved projection and never divides by zero", async () => {
+  const zero = {
+    ...closedRow(0), lastPercent: 0,
+    measured: { usd: 2, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: true, since: T0 - MIN, through: T0 },
+    finalEstimate: finalAt(closedRow(0), { projectedFullUSD: 76.54 }),
+  }
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([zero]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock)] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Daily")
+  assert.deepEqual(marksState(row), ["saved"], "a zero quota share never scales the measurement")
+  assert.match(textOf(marksOf(row)[0]), /≈ USD 76[.,]54/)
+  assert.doesNotMatch(textOf(row), /Infinity|NaN/)
+})
+
+test("a closed window with neither a measurement nor a projection stays a gap", async () => {
+  const saved = { ...closedRow(0), finalEstimate: finalAt(closedRow(0), { projectedFullUSD: 12 }) }
+  const gap = { ...closedRow(1), finalEstimate: finalAt(closedRow(1), { projectionStatus: "unavailable", projectedFullUSD: null, reason: "No pricing" }) }
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([saved, gap]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock)] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Daily")
+  const marks = marksOf(row)
+  assert.deepEqual(marksState(row), ["saved", "none"])
+  assert.match(textOf(marks[1]), /no estimate saved/)
+  assert.equal(descendants(marks[1]).some(node => node.tag === "circle"), false, "a gap draws no bar")
+  assert.ok(descendants(marks[1]).some(node => node.attributes?.["stroke-dasharray"]), "the gap keeps its dashed marker")
 })
 
 test("all-unavailable, empty and unavailable-channel states stay honest", async () => {
@@ -1003,7 +1113,7 @@ test("row expansion, chart keyboard readout and accessible labels survive a repa
   assert.equal(plot.attributes.role, "group")
   assert.equal(plot.attributes.tabindex, "0")
   assert.equal(plot.attributes["data-wh-focus"], "plot")
-  assert.match(plot.attributes["aria-label"], /Saved estimates chart for Daily\. Use the left and right arrow keys/)
+  assert.match(plot.attributes["aria-label"], /Full-window estimate chart for Daily\. Use the left and right arrow keys/)
   const readout = readoutOf(row)
   assert.equal(readout.attributes["aria-live"], "polite")
   assert.match(textOf(readout), /Window 2 of 2 loaded/)
@@ -1129,9 +1239,9 @@ test("measured spend is the headline, the projection fills Projected, and the av
   assert.equal(figure.attributes["data-current-state"], "measured")
   assert.equal(figure.attributes["data-measured-complete"], "true")
   assert.match(textOf(roleNodes(row, "current-amount")[0]), /USD 0[.,]37/, "the headline is measured spend, not the projection")
-  assert.match(textOf(roleNodes(row, "projected-amount")[0]), /USD 9[.,]29/, "the live projection is the collapsed projected figure")
-  assert.equal(figureState(summaryOf(row), "data-projection-state").attributes["data-projection-state"], "live")
-  assert.match(textOf(roleNodes(row, "projected-note")[0]), /Live projection for this window · not measured/)
+  assert.match(textOf(roleNodes(row, "projected-amount")[0]), /USD 0[.,]88/, "Projected scales the measured spend, not the segment")
+  assert.equal(figureState(summaryOf(row), "data-projection-state").attributes["data-projection-state"], "measured")
+  assert.match(textOf(roleNodes(row, "projected-note")[0]), /^Projected from measured spend at 42% used\.$/)
   assert.match(textOf(roleNodes(row, "measured-age")[0]), /^since 2h ago$/)
   assert.match(textOf(row), /Projection \(full window, not measured\): USD 9[.,]29/, "the projection is labelled in the body")
 
@@ -1144,7 +1254,8 @@ test("measured spend is the headline, the projection fills Projected, and the av
   await settle()
   assert.match(textOf(roleNodes(row, "average-amount")[0]), /USD 15\b/, "the average is the mean measured spend")
   assert.match(textOf(roleNodes(row, "average-detail")[0]), /2 measured windows/)
-  assert.equal(svgOf(row).attributes["aria-label"].startsWith("Measured spend for 5h on src-a: 2 of 2"), true)
+  assert.match(svgOf(row).attributes["aria-label"], /^Full-window estimates for 5h on src-a: 2 of 2/)
+  assert.match(svgOf(row).attributes["aria-label"], /from USD 10 to USD 20/, "closed measurements are scaled to the full window")
   assert.deepEqual(marksState(row), ["measured", "measured"])
   assert.doesNotMatch(textOf(roleNodes(row, "average-amount")[0]), /999/, "a saved projection is never the measured amount")
 })
@@ -1207,7 +1318,8 @@ test("the independent saved measurement needs no projection and respects its cyc
   const movedRow = rowFor(movedAnchor, "src-a", "Weekly")
   assert.equal(figureState(summaryOf(movedRow), "data-current-state").attributes["data-current-state"], "saved", "an older saved anchor is still current")
   assert.match(textOf(roleNodes(movedRow, "current-amount")[0]), /USD 7[.,]5/)
-  assert.match(textOf(roleNodes(movedRow, "projected-amount")[0]), /USD 61[.,]7/, "a moved anchor keeps the saved projection")
+  assert.match(textOf(roleNodes(movedRow, "projected-amount")[0]), /USD 17[.,]86/, "a moved anchor keeps the saved measurement, scaled to the full window")
+  assert.equal(figureState(summaryOf(movedRow), "data-projection-state").attributes["data-projection-state"], "measured")
 
   // A reset that passed between the observation and now still invalidates it.
   const reset = T0 + 2 * HOUR - 2 * MIN
