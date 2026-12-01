@@ -390,6 +390,24 @@ function historySavedEstimate(value, windowName) {
   }
 }
 
+// The open window's measured spend, independent of any projection. A malformed
+// triple is dropped; the page and its closed rows are unaffected.
+function historySavedMeasurement(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const nonnegative = (item) => Number.isFinite(item) && item >= 0
+  const whole = (item) => Number.isSafeInteger(item) && item >= 0
+  if (!nonnegative(value.measuredUSD) || !whole(value.measuredSince) || !whole(value.observedAt) ||
+    typeof value.measuredComplete !== "boolean" || !whole(value.instanceAnchorAt) ||
+    value.measuredSince > value.observedAt || value.instanceAnchorAt > value.observedAt) return undefined
+  return {
+    measuredUSD: value.measuredUSD,
+    measuredSince: value.measuredSince,
+    measuredComplete: value.measuredComplete,
+    observedAt: value.observedAt,
+    instanceAnchorAt: value.instanceAnchorAt,
+  }
+}
+
 // Only the totals the chart can use; null when the stored row is not in shape.
 function historyCumulative(value) {
   if (!value || typeof value !== "object") return null
@@ -642,10 +660,12 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
           (parsed.input.cursor === undefined || Number(result.nextCursor) > Number(parsed.input.cursor))
           ? result.nextCursor : null
         const savedEstimate = historySavedEstimate(result.savedEstimate, parsed.input.windowName)
+        const savedMeasurement = historySavedMeasurement(result.savedMeasurement)
         send(res, 200, {
           status: "ok", points, ...(windowsQuery ? { windows } : {}), dropped: dropped + counter.bad,
           nextCursor,
           ...(savedEstimate ? { savedEstimate } : {}),
+          ...(savedMeasurement ? { savedMeasurement } : {}),
           cumulative: windowsQuery ? null : historyCumulative(result.cumulative),
           ...(metadata && wholeNumber(metadata.rawRetentionMs) && wholeNumber(metadata.rawSince) && wholeNumber(metadata.pageSize)
              ? { metadata: { rawRetentionMs: metadata.rawRetentionMs, rawSince: metadata.rawSince, pageSize: metadata.pageSize,

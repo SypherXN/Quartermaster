@@ -189,9 +189,8 @@ export async function registerAgentRouting(
   // Forecasts adjust ranking only for window-protection; they never change
   // eligibility or cooldowns.
   const estimates = await QuotaEstimates.load(ctx.storage)
-  // Read-only view of the same store for close-time measurement. It never ingests,
-  // prunes or folds, so it cannot disturb the collector's ledger; its one store
-  // scan runs per closed window, not per request.
+  // Read-only ledger view: one scan per close or open measurement cache miss.
+  // It never ingests, prunes or folds, so it cannot disturb the collector.
   const measuredLedger = new TokenLedger(ctx.storage)
   let quotaPrices: PriceTable | undefined
   const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through) => {

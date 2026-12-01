@@ -29,6 +29,7 @@ const HOUR_MS = 3_600_000
 const PAGE_SIZE = 1_000
 const MIN_ESTIMATE_SPAN_MS = 15 * 60_000
 const MAX_API_VALUE_SNAPSHOTS = 4
+const OPEN_MEASURED_TTL_MS = 30_000
 
 export interface QuotaHistoryObservationValue {
   apiValue: QuotaApiValue
@@ -225,6 +226,24 @@ export interface QuotaHistoryResult {
    * It is never the mean of closed windows or a closed row's final estimate.
    */
   savedEstimate?: QuotaHistorySavedEstimate
+  /**
+   * The open window's measured spend from the latest durable head, independent of
+   * any projection. Present only for a kind:"windows" query while the head still
+   * describes an open instance: a passed reset deadline or a durable closure
+   * suppresses it, exactly as the exact-clock checkpoint does. `measuredUSD` is a
+   * lower bound when `measuredComplete` is false.
+   */
+  savedMeasurement?: QuotaHistorySavedMeasurement
+}
+
+export interface QuotaHistorySavedMeasurement {
+  measuredUSD: number
+  measuredSince: number
+  measuredComplete: boolean
+  /** The durable observation clock this measurement belongs to. */
+  observedAt: number
+  /** First durable observation of this cycle, not the provider's start time. */
+  instanceAnchorAt: number
 }
 
 export interface QuotaHistorySavedEstimate {
@@ -250,7 +269,7 @@ export interface QuotaHistorySavedEstimate {
 /**
  * Sum priced records for one source between two observation clocks. Supplied by
  * the caller because only it holds the ledger and the pricing inputs. Returning
- * undefined (or throwing) just omits the measured field from the closed row.
+ * undefined (or throwing) omits the ledger measurement.
  */
 export type QuotaMeasuredBetween = (
   sourceID: string,
@@ -689,6 +708,8 @@ export class QuotaHistory {
   private seeded = new Map<string, number>()
   private pending = Promise.resolve()
   private lastCompactedAt: number | undefined
+  // One entry per series; a different anchor or observation clock replaces it.
+  private readonly openMeasuredCache = new Map<string, { at: number; measured: QuotaHistorySavedMeasurement }>()
 
   constructor(storage: Storage, now: () => number = Date.now, measuredBetween?: QuotaMeasuredBetween) {
     this.storage = storage
@@ -736,18 +757,76 @@ export class QuotaHistory {
     return this.serialize(() => this.compactLocked(now))
   }
 
-  /** Exact-clock, read-only durable head view. Never repairs, seeds, folds or prices. */
+  private async readOpenHead(sourceID: string, windowName: string, at?: number) {
+    const raw = await this.storage.get(seriesKey(sourceID, windowName))
+    const head = asHead(raw)
+    if (!head || head.sourceID !== sourceID || head.windowName !== windowName ||
+      (at !== undefined && head.lastObservedAt !== at)) return undefined
+    // A close can be durable before its proving point and replacement head.
+    if (await this.storage.get(windowKey(sourceID, windowName, head.lastObservedAt)) !== undefined) return undefined
+    // Only legacy/damaged anchors need a fallback. Never use an earlier tracker
+    // bound to widen a valid cycle into its predecessor.
+    const anchor = isRecord(raw) ? raw.instanceAnchorAt : undefined
+    const since = whole(anchor) && anchor <= head.lastObservedAt ? anchor
+      : head.currentValue?.measuredSince ?? head.currentValue?.trackingSince ?? head.lastObservedAt
+    return { head, since }
+  }
+
+  private async openMeasured(head: Head, since: number, now: number): Promise<QuotaHistorySavedMeasurement | undefined> {
+    const { sourceID, windowName, instanceAnchorAt, lastObservedAt: observedAt } = head
+    // A deadline that elapsed between observations leaves an old head until the
+    // next observation; do not report that old window's measurement as current.
+    if (head.lastResetsAt !== null && observedAt < head.lastResetsAt && head.lastResetsAt <= now) return undefined
+    if (this.measuredBetween === undefined) {
+      const { measuredUSD, measuredSince, measuredComplete } = head.currentValue ?? {}
+      return measuredUSD === undefined || measuredSince === undefined || measuredComplete === undefined ? undefined
+        : { measuredUSD, measuredSince, measuredComplete, observedAt, instanceAnchorAt }
+    }
+    // One observation is not a span: there is nothing to sum and no scan to run.
+    if (since >= observedAt) return undefined
+    const key = seriesKey(sourceID, windowName)
+    const cached = this.openMeasuredCache.get(key)
+    if (cached && cached.measured.instanceAnchorAt === instanceAnchorAt && cached.measured.observedAt === observedAt &&
+      cached.measured.measuredSince === since && now >= cached.at && now - cached.at < OPEN_MEASURED_TTL_MS) {
+      return cached.measured
+    }
+    this.openMeasuredCache.delete(key)
+    try {
+      const found = asMeasured(await this.measuredBetween(sourceID, since, observedAt), observedAt)
+      if (!found || found.since !== since || found.through !== observedAt) return undefined
+      // ponytail: a raw range cannot distinguish idle time from rows lost to
+      // retention, removeProject or removeUnlisted. Proving coverage would need
+      // ledger coverage metadata; even nonempty ranges are lower bounds today.
+      const measured = { measuredUSD: found.usd, measuredSince: since, measuredComplete: false, observedAt, instanceAnchorAt }
+      this.openMeasuredCache.set(key, { at: now, measured })
+      return measured
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Exact-clock, read-only durable head view. Never repairs, seeds, folds or writes. */
   currentCheckpoint(sourceID: string, windowName: string, at: number): Promise<QuotaCurrentCheckpoint | undefined> {
     return this.serialize(async () => {
       try {
-        const head = asHead(await this.storage.get(seriesKey(sourceID, windowName)))
-        if (!head || head.sourceID !== sourceID || head.windowName !== windowName || head.lastObservedAt !== at) return undefined
-        // A closure can be durable before its proving point/head. That instance
-        // is already closed, even when the caller still holds the old clock.
-        if (await this.storage.get(windowKey(sourceID, windowName, at)) !== undefined) return undefined
+        const open = await this.readOpenHead(sourceID, windowName, at)
+        if (!open) return undefined
+        const { head, since } = open
+        const current = head.currentValue
+        let apiValue = current
+        if (current && this.measuredBetween !== undefined) {
+          // Never fall back to segment carry if the ledger read fails; keep the
+          // rest of the durable value, including its independent projection.
+          const { measuredUSD: _usd, measuredSince: _since, measuredComplete: _complete, ...value } = current
+          const measured = await this.openMeasured(head, since, this.clock())
+          apiValue = measured ? {
+            ...value, measuredUSD: measured.measuredUSD,
+            measuredSince: measured.measuredSince, measuredComplete: measured.measuredComplete,
+          } : value
+        }
         return {
           instanceAnchorAt: head.instanceAnchorAt, observedAt: at,
-          ...(head.currentValue === undefined ? {} : { apiValue: head.currentValue }),
+          ...(apiValue === undefined ? {} : { apiValue }),
         }
       } catch { return undefined }
     })
@@ -767,6 +846,10 @@ export class QuotaHistory {
       // closed window that no new observation has replaced yet. Suppress until
       // a read archives the new cycle, whether or not the source is fresh.
       if (head.lastResetsAt !== null && head.lastObservedAt < head.lastResetsAt && head.lastResetsAt <= now) return undefined
+      // Any value at the head's closure key means this instance already closed,
+      // even if the head write that follows it has not landed yet. A stale head
+      // must not let a projection escape from a durably closed window.
+      if (await this.storage.get(windowKey(sourceID, windowName, head.lastObservedAt)) !== undefined) return undefined
       const current = head.currentValue
       // Legacy heads may have carried a projection across a basis change.
       if (current?.reason === VALUE_REASON_BASIS) return undefined
@@ -777,6 +860,16 @@ export class QuotaHistory {
       // proof (all checks passed except span/delta) qualifies. Legacy points never do.
       if (!current || current.coverageProven !== true) return undefined
       return savedEstimateFrom(current, true, windowName)
+    } catch {
+      return undefined
+    }
+  }
+
+  private async savedMeasurementFor(sourceID: string, windowName: string, now: number): Promise<QuotaHistorySavedMeasurement | undefined> {
+    try {
+      const open = await this.readOpenHead(sourceID, windowName)
+      const measured = open && await this.openMeasured(open.head, open.since, now)
+      return measured && { ...measured }
     } catch {
       return undefined
     }
@@ -802,11 +895,13 @@ export class QuotaHistory {
           )
           const page = rows.length > limit ? rows.slice(0, limit) : rows
           const savedEstimate = await this.savedEstimateFor(input.sourceID, input.windowName, now)
+          const savedMeasurement = await this.savedMeasurementFor(input.sourceID, input.windowName, now)
           return {
             status: "ok", catalog: [], points: [], windows: page,
             nextCursor: rows.length > limit && page.length > 0 ? String(page[page.length - 1].lastObservedAt) : null,
             nextCatalogCursor: null, cumulative: null,
             ...(savedEstimate === undefined ? {} : { savedEstimate }),
+            ...(savedMeasurement === undefined ? {} : { savedMeasurement }),
             metadata: {
               rawRetentionMs: QUOTA_HISTORY_RETENTION_MS,
               rawSince: now - QUOTA_HISTORY_RETENTION_MS,

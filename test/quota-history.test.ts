@@ -11,7 +11,7 @@ import {
   type QuotaHistoryResult,
 } from "../src/quota-history.ts"
 import { QUARTERMASTER_RPC, registerQuartermasterRpc } from "../src/rpc.ts"
-import { QuotaValueTracker, VALUE_REASON_CACHE, VALUE_REASON_NEED_DELTA, VALUE_REASON_NEED_SPAN, VALUE_REASON_RESTARTED, type QuotaApiValue } from "../src/quota-values.ts"
+import { QuotaValueTracker, VALUE_REASON_BASIS, VALUE_REASON_CACHE, VALUE_REASON_NEED_DELTA, VALUE_REASON_NEED_SPAN, VALUE_REASON_RESTARTED, type QuotaApiValue } from "../src/quota-values.ts"
 import type { UsageReadResult, UsageSnapshot, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
 
 const MIN = 60_000
@@ -1270,7 +1270,15 @@ test("two overlapping current windows recover without repricing; closure freezes
   } as never, config, data(now, 30, 34), undefined, undefined, tracker)
   try {
     const status = await routing!.status() as any
-    assert.deepEqual(status.sources.openai.windows[0].apiValue, short.apiValue)
+    // The routing gateway now measures from the ledger, but this fixture's ledger
+    // is empty, so the durable projection is unchanged and the measurement is a
+    // zero lower bound for the span (never "complete").
+    const statusValue = status.sources.openai.windows[0].apiValue
+    assert.equal(statusValue.projectedFullUSD, short.apiValue?.projectedFullUSD)
+    assert.equal(statusValue.observedUSD, short.apiValue?.observedUSD)
+    assert.equal(statusValue.observedAt, short.apiValue?.observedAt)
+    assert.equal(statusValue.measuredUSD, 0, "an empty ledger reports a zero lower bound")
+    assert.equal(statusValue.measuredComplete, false)
     assert.equal(status.sources.openai.windows[0].instanceAnchorAt, t0)
     now += 6 * MIN
     assert.equal((await routing!.status() as any).sources.openai.windows[0].apiValue, undefined)
@@ -1449,10 +1457,17 @@ test("a real tracker proves only fully covered short samples, and RPC carries th
   const fixture = rpcFixture({ quotaHistory: (input: never) => history.query(input) })
   await fixture.register()
   await history.record(usageAt(t0, 20), new QuotaEstimates(), t0, undefined, {
-    valueFor: () => ({ apiValue: partialAt(t0, 1, { observedAt: t0, trackingSince: t0 - 5 * MIN }), commit() {} }),
+    valueFor: () => ({ apiValue: partialAt(t0, 1, {
+      observedAt: t0, trackingSince: t0 - 5 * MIN,
+      measuredUSD: 1, measuredSince: t0, measuredComplete: true,
+    }), commit() {} }),
   } as never)
   const result = await fixture.client().quotaHistory({ kind: "windows", sourceID: "go", windowName: "weekly" })
   assert.equal(result.savedEstimate?.projectedFullUSD, 50)
+  assert.deepEqual(result.savedMeasurement, {
+    measuredUSD: 1, measuredSince: t0, measuredComplete: true,
+    observedAt: t0, instanceAnchorAt: t0,
+  })
 })
 
 // Drives a real tracker through two observations with one priced (or not) record.
@@ -2231,6 +2246,128 @@ test("the open window saved estimate carries measured spend additively", async (
   assert.equal(page.savedEstimate?.measuredComplete, false)
 })
 
+// A durable value that measured spend but cannot project: no coverage proof, so
+// savedEstimate has no candidate and only the measurement survives.
+const measuredOnlyAt = (observedAt: number, measuredUSD = 1.5, measuredSince = t0): QuotaApiValue => ({
+  ...apiAt(observedAt, 1),
+  projectedFullUSD: null,
+  projectionStatus: "unavailable",
+  reason: VALUE_REASON_NEED_SPAN,
+  quotaDeltaPercent: 2,
+  spanMs: 5 * MIN,
+  trackingSince: observedAt - 5 * MIN,
+  measuredUSD,
+  measuredSince,
+  measuredComplete: false,
+})
+
+test("a durable measured spend is exposed without any projection", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 10 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: measuredOnlyAt(t0, 0),
+    [at]: measuredOnlyAt(at),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 20)
+  await rec(history, at, 25)
+
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.windows?.length, 0, "no closed window")
+  assert.equal(page.savedEstimate, undefined, "no projection to save")
+  assert.deepEqual(page.savedMeasurement, {
+    measuredUSD: 1.5, measuredSince: t0, measuredComplete: false,
+    observedAt: at, instanceAnchorAt: t0,
+  })
+  // The measurement belongs to the windows read, not to every query.
+  const points = await history.query({ sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(points.savedMeasurement, undefined)
+})
+
+test("a durable measured spend is suppressed once the head's reset deadline has passed", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 5 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: measuredOnlyAt(t0),
+    [at]: measuredOnlyAt(at),
+  })
+  const first = new QuotaHistory(storage, () => at + MIN)
+  await rec(first, t0, 20, { resetsAt: t0 + 10 * MIN })
+  await rec(first, at, 22, { resetsAt: t0 + 10 * MIN })
+  const read = (clock: number) =>
+    new QuotaHistory(storage, () => clock).query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as Promise<QuotaHistoryResult>
+  assert.equal((await read(at + MIN)).savedMeasurement?.measuredUSD, 1.5)
+  assert.equal((await read(t0 + 10 * MIN)).savedMeasurement, undefined, "deadline crossed")
+})
+
+test("a durable measured spend is suppressed while its window's close is persisted", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0 + 10 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: measuredOnlyAt(t0),
+    [at]: measuredOnlyAt(at, 2),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 50)
+  const openHead = structuredClone(map.get(seriesKeyFor("go", "weekly")))
+  // A two-point drop closes the t0 window; pretend the head write after that
+  // close never landed, exactly the crash state the closure guard covers.
+  await rec(history, at, 1)
+  map.set(seriesKeyFor("go", "weekly"), openHead)
+
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.windows?.length, 1)
+  assert.equal(page.savedMeasurement, undefined, "a durable close wins over the stale head")
+})
+
+test("a measured value survives a tracking-basis change while its projection does not", async () => {
+  const { storage } = fakeStorage()
+  const at = t0 + 10 * MIN
+  const next = t0 + 20 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: measuredOnlyAt(t0),
+    [at]: { ...measuredOnlyAt(at), reason: VALUE_REASON_BASIS },
+    [next]: { ...apiAt(next, 2), measuredUSD: 2, measuredSince: t0, measuredComplete: false },
+  })
+  const history = new QuotaHistory(storage, () => next + MIN)
+  await rec(history, t0, 20)
+  await rec(history, at, 25)
+
+  const basis = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(basis.savedEstimate, undefined, "a carried projection does not cross the basis change")
+  assert.deepEqual(basis.savedMeasurement, {
+    measuredUSD: 1.5, measuredSince: t0, measuredComplete: false,
+    observedAt: at, instanceAnchorAt: t0,
+  }, "measured dollars stay a lower bound, as live status shows them")
+
+  // The next clean observation may project again; the measurement follows it too.
+  await rec(history, next, 35)
+  const after = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(after.savedEstimate?.projectedFullUSD, 20)
+  assert.equal(after.savedMeasurement?.observedAt, next)
+})
+
+test("a saved projection is suppressed when the close is durable but the head is stale", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0 + 10 * MIN
+  const { record: rec } = windowHarness(storage, {}, {
+    [t0]: apiAt(t0, 3),
+    [at]: apiAt(at, 4),
+  })
+  const history = new QuotaHistory(storage, () => at + MIN)
+  await rec(history, t0, 20)
+  const staleHead = structuredClone(map.get(seriesKeyFor("go", "weekly")))
+  // A two-point drop closes the t0 window; pretend the head write after that
+  // close never landed, exactly the crash state the closure guard covers.
+  await rec(history, at, 1)
+  map.set(seriesKeyFor("go", "weekly"), staleHead)
+
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.windows?.length, 1)
+  assert.equal(page.savedEstimate, undefined, "the closed window's projection must not escape")
+  assert.equal(page.savedMeasurement, undefined)
+})
+
 
 test("a closed row inherits an incomplete live measurement", async () => {
   const { storage, map } = fakeStorage()
@@ -2257,4 +2394,171 @@ test("a closed row inherits an incomplete live measurement", async () => {
   assert.equal(page.windows?.length, 1)
   assert.equal(page.windows?.[0].measured?.usd, 9)
   assert.equal(page.windows?.[0].measured?.complete, false, "the ledger total is still a lower bound")
+})
+
+// ---- open-window measured spend from the ledger ----
+
+// A fake ledger: priced records completedAt in (since, through]. It reports the
+// same span and `complete` a close would, so an open read can be compared to it.
+function fakeLedger(spend: Array<{ at: number; usd: number }>, calls?: Array<[number, number]>) {
+  return async (_sourceID: string, since: number, through: number) => {
+    calls?.push([since, through])
+    const rows = spend.filter((row) => row.at > since && row.at <= through)
+    return {
+      usd: rows.reduce((sum, row) => sum + row.usd, 0),
+      pricedRecords: rows.length,
+      unpricedRecords: 0,
+      partialRecords: 0,
+      complete: true,
+      since,
+      through,
+    }
+  }
+}
+
+const measuredHead = (sourceID: string, windowName: string, at: number, instanceAnchorAt: number) => ({
+  version: 1, sourceID, windowName, lastObservedAt: at, lastPercent: 50,
+  lastResetsAt: null, lastResetEstimated: false, instanceAnchorAt,
+  currentValue: measuredOnlyAt(at),
+})
+
+test("the open measurement spans the whole cycle across a mid-window re-anchor", async () => {
+  const { storage, map } = fakeStorage()
+  const config = parseConfig({
+    usageSources: { openai: "codex" },
+    tokenRates: [{
+      providerID: "openai", modelID: "m", inputPerMillion: 10, outputPerMillion: 20,
+      currency: "USD", source: "test", asOf: 1,
+    }],
+  })
+  const spend = [{ at: t0 + 5 * MIN, usd: 10 }]
+  const estimates = new QuotaEstimates()
+  let clock = t0
+  const history = new QuotaHistory(storage, () => clock, fakeLedger(spend))
+  const observe = async (tracker: QuotaValueTracker, at: number, percent: number) => {
+    clock = at
+    const usage = usageAt(at, percent, { sourceID: "codex" })
+    estimates.observe(usage, at)
+    return history.record(usage, estimates, at, undefined, await tracker.prepare(usage, at, new Map()))
+  }
+
+  const before = new QuotaValueTracker(config)
+  await observe(before, t0, 20)
+  before.addTokenRecord({
+    hostContractVersion: "2.0.18", hostEventID: "early", sourceEvent: "session.step.ended",
+    hostSessionID: "s", hostMessageID: "early", hostProjectID: "p", parentSessionID: null,
+    hostAgentID: null, providerID: "openai", modelID: "m", variant: null, completedAt: t0 + 5 * MIN,
+    counts: { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  } as never)
+  await observe(before, t0 + 10 * MIN, 30)
+  assert.equal(before.latestValue("codex", "weekly")?.measuredUSD, 10, "the live carry saw the earlier spend")
+
+  // A restart: a fresh tracker has an empty buffer, so its carried measurement
+  // restarts at zero even though the window and its spend did not.
+  const after = new QuotaValueTracker(config)
+  await observe(after, t0 + 20 * MIN, 35)
+
+  const head = map.get(seriesKeyFor("codex", "weekly")) as {
+    currentValue?: QuotaApiValue; instanceAnchorAt?: number; lastObservedAt?: number
+  }
+  assert.equal(head.instanceAnchorAt, t0, "no boundary, so the cycle anchor survives the restart")
+  assert.equal(head.lastObservedAt, t0 + 20 * MIN)
+  assert.equal(head.currentValue?.measuredUSD, 0, "the in-memory carry restarted at the re-anchor")
+
+  clock = t0 + 20 * MIN
+  const page = await history.query({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+  assert.deepEqual(page.savedMeasurement, {
+    measuredUSD: 10, measuredSince: t0, measuredComplete: false,
+    observedAt: t0 + 20 * MIN, instanceAnchorAt: t0,
+  })
+  const checkpoint = await history.currentCheckpoint("codex", "weekly", t0 + 20 * MIN)
+  assert.equal(checkpoint?.apiValue?.measuredUSD, 10, "live status reads the same ledger total")
+  assert.equal(checkpoint?.apiValue?.projectedFullUSD, head.currentValue?.projectedFullUSD,
+    "the projection is untouched by the measurement")
+})
+
+test("a ledger span longer than retained data never reports complete", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0
+  map.set(seriesKeyFor("go", "weekly"), measuredHead("go", "weekly", at, at - 100 * DAY))
+  const history = new QuotaHistory(storage, () => at + MIN, async (_sourceID, since, through) => ({
+    usd: 5, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: true, since, through,
+  }))
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(page.savedMeasurement?.measuredUSD, 5)
+  assert.equal(page.savedMeasurement?.measuredSince, at - 100 * DAY)
+  // The ledger cannot prove rows older than its retained window were not removed,
+  // so even a `complete` callback result is a lower bound for an open window.
+  assert.equal(page.savedMeasurement?.measuredComplete, false)
+})
+
+test("an empty ledger range stays a zero lower bound that is never complete", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0
+  map.set(seriesKeyFor("go", "weekly"), measuredHead("go", "weekly", at, at - 30 * MIN))
+  const history = new QuotaHistory(storage, () => at + MIN, async (_sourceID, since, through) => ({
+    usd: 0, pricedRecords: 0, unpricedRecords: 0, partialRecords: 0, complete: false, since, through,
+  }))
+  const page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  // Zero is kept because the UI renders an incomplete zero as "No priced spend
+  // measured", never as a dollar figure; the triple pins the span it covers.
+  assert.deepEqual(page.savedMeasurement, {
+    measuredUSD: 0, measuredSince: at - 30 * MIN, measuredComplete: false,
+    observedAt: at, instanceAnchorAt: at - 30 * MIN,
+  })
+  const checkpoint = await history.currentCheckpoint("go", "weekly", at)
+  assert.equal(checkpoint?.apiValue?.measuredUSD, 0)
+  assert.equal(checkpoint?.apiValue?.measuredComplete, false)
+  assert.equal(checkpoint?.apiValue?.observedAt, at, "the observation itself survives")
+})
+
+test("repeated reads within the TTL reuse one ledger scan", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0
+  map.set(seriesKeyFor("go", "weekly"), measuredHead("go", "weekly", at, at - 30 * MIN))
+  const calls: Array<[number, number]> = []
+  let clock = at
+  const history = new QuotaHistory(storage, () => clock, fakeLedger([{ at: at - MIN, usd: 3 }], calls))
+  const read = () => history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as Promise<QuotaHistoryResult>
+
+  const first = await read()
+  assert.equal(first.savedMeasurement?.measuredUSD, 3)
+  assert.equal(calls.length, 1)
+  await read()
+  assert.equal(calls.length, 1, "an unchanged head is served from the cache")
+
+  // A new observation clock changes one of the four cache keys, so it rescans.
+  clock = at + 31_000
+  await read()
+  assert.equal(calls.length, 2)
+})
+
+test("the open measurement equals the close-time total without further spend", async () => {
+  const { storage } = fakeStorage()
+  const spend = [{ at: t0 + 5 * MIN, usd: 10 }]
+  let clock = t0
+  const history = new QuotaHistory(storage, () => clock, fakeLedger(spend))
+  const config = parseConfig({ usageSources: { openai: "codex" } })
+  const tracker = new QuotaValueTracker(config)
+  const estimates = new QuotaEstimates()
+  const observe = async (at: number, percent: number) => {
+    clock = at
+    const usage = usageAt(at, percent, { sourceID: "codex" })
+    estimates.observe(usage, at)
+    return history.record(usage, estimates, at, undefined, await tracker.prepare(usage, at, new Map()))
+  }
+
+  await observe(t0, 20)
+  await observe(t0 + 10 * MIN, 30)
+  const open = await history.query({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(open.savedMeasurement?.measuredUSD, 10)
+
+  // A two-point drop closes the t0..t0+10 window with no new spend in between.
+  await observe(t0 + 20 * MIN, 1)
+  const closed = await history.query({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+  assert.equal(closed.windows?.length, 1)
+  assert.equal(closed.windows?.[0].measured?.usd, 10)
+  assert.equal(closed.windows?.[0].measured?.usd, open.savedMeasurement?.measuredUSD,
+    "the open figure and the frozen close agree")
 })

@@ -182,6 +182,38 @@ test("a malformed saved estimate is dropped without failing the page", async (t)
   }
 })
 
+test("a saved measurement crosses the gateway only in its validated shape", async (t) => {
+  const measurement = {
+    measuredUSD: 1.61829, measuredSince: 1_000_000, measuredComplete: false,
+    observedAt: 1_300_000, instanceAnchorAt: 900_000, secret: "x",
+  }
+  const { get } = await harness(t, { output: { status: "ok", points: [], windows: [windowRow()], nextCursor: null, savedMeasurement: measurement } })
+  const response = await get("kind=windows&sourceID=codex&windowName=weekly")
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  const { secret: _secret, ...narrowed } = measurement
+  assert.deepEqual(body.savedMeasurement, narrowed)
+  assert.equal("secret" in body.savedMeasurement, false)
+  assert.equal(body.windows.length, 1)
+})
+
+test("a malformed saved measurement is dropped without dropping rows", async (t) => {
+  for (const measurement of [
+    { measuredUSD: -1, measuredSince: 1, measuredComplete: true, observedAt: 2, instanceAnchorAt: 1 },
+    { measuredUSD: 1, measuredSince: 3, measuredComplete: true, observedAt: 2, instanceAnchorAt: 1 },
+    { measuredUSD: 1, measuredSince: 1, measuredComplete: "no", observedAt: 2, instanceAnchorAt: 1 },
+    { measuredUSD: 1, measuredSince: 1, measuredComplete: true, observedAt: 2, instanceAnchorAt: 3 },
+    { measuredUSD: 1, measuredSince: 1, measuredComplete: true, observedAt: 2 },
+  ]) {
+    const { get } = await harness(t, { output: { status: "ok", points: [], windows: [windowRow()], nextCursor: null, savedMeasurement: measurement } })
+    const response = await get("kind=windows&sourceID=codex&windowName=weekly")
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal("savedMeasurement" in body, false)
+    assert.equal(body.windows.length, 1, "the page row survives")
+  }
+})
+
 test("a live value clears its own window's projection floor", async (t) => {
   const fast = value({ projectionStatus: "estimated", reason: null, projectedFullUSD: 200, observedUSD: 1,
     quotaDeltaPercent: 0.5, trackingSince: 1_000, observedAt: 301_000, spanMs: 300_000 })
