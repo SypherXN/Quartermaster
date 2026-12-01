@@ -5,14 +5,14 @@ import { join } from "node:path"
 import test from "node:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { parseConfig } from "../src/config.ts"
-import { QUARTERMASTER_RPC, registerQuartermasterRpc, requestReport, requestSelection, requestPlanSelection, requestModuleSelection, reportModuleCooldown } from "../src/rpc.ts"
+import { QUARTERMASTER_RPC, REPORT_MEMO_TTL_MS, registerQuartermasterRpc, requestReport, requestSelection, requestPlanSelection, requestModuleSelection, reportModuleCooldown } from "../src/rpc.ts"
 import { ModuleCooldowns } from "../src/modules.ts"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 
 const config = parseConfig({ plans: { p: ["provider-a/primary"] }, agents: { reviewer: "p" }, workTypes: { review: "p" }, usageSources: { "provider-a": "codex" } })
 const model = { providerID: "provider-a", modelID: "primary", variant: "thinking" }
 
-function context(routing?: unknown, reporting?: unknown, optionsDirectory?: string, modules?: ModuleCooldowns) {
+function context(routing?: unknown, reporting?: unknown, optionsDirectory?: string, modules?: ModuleCooldowns, rpcOptions?: { reportMemoTtlMs?: number }) {
   let handlers: Record<string, (input: unknown, call: never) => unknown> | undefined
   let disposed = false
   const rpc = Object.assign((definition: { id: string }) => {
@@ -31,7 +31,7 @@ function context(routing?: unknown, reporting?: unknown, optionsDirectory?: stri
   return {
     ctx,
     disposed: () => disposed,
-    register: () => registerQuartermasterRpc(ctx as unknown as Pick<Context, "rpc" | "model">, config, routing as never, undefined, reporting as never, optionsDirectory, fixtureConfiguration, modules),
+    register: () => registerQuartermasterRpc(ctx as unknown as Pick<Context, "rpc" | "model">, config, routing as never, undefined, reporting as never, optionsDirectory, fixtureConfiguration, modules, rpcOptions),
     client: () => ctx.rpc(QUARTERMASTER_RPC) as Record<string, (input: unknown, options?: { signal?: AbortSignal }) => Promise<Record<string, unknown>>>,
   }
 }
@@ -260,6 +260,88 @@ test("report RPC rejects unbounded and cross-project requests without leaking da
   assert.equal(denied.projectID, undefined)
   await assert.rejects(client.report({ limit: 101 }), (error: Error & { code?: string }) => error.code === "invalid_input")
   await assert.rejects(client.report({ since: 200, until: 100 }), (error: Error & { code?: string }) => error.code === "invalid_input")
+})
+
+test("report memoises a poll with no new telemetry and rebuilds after an ingest", async () => {
+  const ledger = { revision: 0, list: async () => [], listRollups: async () => [] }
+  const reporting = {
+    projectID: "project-a",
+    tokenLedger: ledger,
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    budgets: [],
+    tokenRates: undefined,
+    now: () => 123,
+  }
+  const testContext = context(undefined, reporting)
+  await testContext.register()
+  const client = testContext.client()
+  const first = await client.report({})
+  const second = await client.report({})
+  assert.equal(second, first, "a poll with no new telemetry returns the cached report")
+  ledger.revision += 1
+  const rebuilt = await client.report({})
+  assert.notEqual(rebuilt, first, "a ledger ingest rebuilds the report")
+  assert.equal(rebuilt.status, "ok")
+  const refreshed = await client.report({ refresh: true })
+  assert.notEqual(refreshed, rebuilt, "an explicit refresh bypasses the memo")
+  assert.equal(refreshed.refresh, "reread")
+})
+
+function memoFixture(options?: { reportMemoTtlMs?: number }) {
+  let clock = 1
+  const state = { builds: 0, ledger: { revision: 0, onList: undefined as undefined | (() => void),
+    list: async () => { state.builds += 1; state.ledger.onList?.(); return [] }, listRollups: async () => [] } }
+  const reporting = {
+    projectID: "project-a", tokenLedger: state.ledger,
+    errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
+    budgets: [], tokenRates: undefined, now: () => clock,
+  }
+  const testContext = context(undefined, reporting, undefined, undefined, options)
+  return { ...testContext, state, tick: () => { clock += 1 } }
+}
+
+test("a revision that moves during a build is not claimed by the memo", async () => {
+  const fixture = memoFixture()
+  await fixture.register()
+  const client = fixture.client()
+  // An ingest lands while the first build is reading its snapshot.
+  fixture.state.ledger.onList = () => { fixture.state.ledger.revision += 1; fixture.state.ledger.onList = undefined }
+  const first = await client.report({})
+  assert.equal(first.generatedAt, 1)
+  fixture.tick()
+  const next = await client.report({})
+  assert.equal(fixture.state.builds, 2, "the memo was stamped with the revision the build started from, so the next poll rebuilds")
+  assert.equal(next.generatedAt, 2, "and reflects the newer state")
+  assert.equal(await client.report({}), next, "once nothing moves during a build the memo holds again")
+  assert.equal(fixture.state.builds, 2)
+})
+
+test("report memo expires on its own TTL, which is not a multiple of the page poll", async () => {
+  assert.notEqual(REPORT_MEMO_TTL_MS % 30_000, 0)
+  const fixture = memoFixture({ reportMemoTtlMs: 20 })
+  await fixture.register()
+  const client = fixture.client()
+  const first = await client.report({})
+  assert.equal(await client.report({}), first)
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  fixture.tick()
+  const later = await client.report({})
+  assert.notEqual(later, first, "an expired memo is rebuilt, not served as fresh")
+  assert.equal(later.generatedAt, 2)
+})
+
+test("the dashboard and report pages keep separate memo slots", async () => {
+  const fixture = memoFixture()
+  await fixture.register()
+  const client = fixture.client()
+  const dashboard = await client.report({ limit: 100, offset: 0 })
+  const page = await client.report({ limit: 50, offset: 0 })
+  assert.equal(await client.report({ limit: 100, offset: 0 }), dashboard, "the 50-row read did not evict the dashboard")
+  assert.equal(await client.report({ limit: 50, offset: 0 }), page)
+  assert.equal(fixture.state.builds, 2)
+  await client.report({ limit: 10, offset: 0 })
+  assert.equal(fixture.state.builds, 3, "a third distinct request rebuilds and keeps at most two slots")
 })
 
 test("report helper returns explicit missing-service outcome", async () => {

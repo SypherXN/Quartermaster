@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
+import { stat } from "node:fs/promises"
 import { resolve } from "node:path"
 import type { Agent } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
@@ -24,7 +25,7 @@ import { adoptProjectQuartermasterOptions, readNativeConfiguration, type Configu
 import { modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
 import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
-import { QuotaHistory, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
+import { QuotaHistory, type QuotaCurrentCheckpoint, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
 import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
 import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
@@ -32,6 +33,9 @@ import { TokenLedger } from "./telemetry/ledger.ts"
 
 const COOLDOWN_STORAGE_KEY = "availability/cooldowns-v1"
 const AVAILABILITY_REFRESH_MS = 60_000
+// One poll interval: matches the page's dashboard poll, and keeps the project
+// configuration read off the per-request routing path.
+const PROVENANCE_READ_TTL_MS = 30_000
 const AGENT_RELOAD_DEBOUNCE_MS = 25
 const PLUGIN_VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version
 // ponytail: sqrt softens the split toward equal (70 vs 30 headroom -> 60/40). Raise
@@ -175,6 +179,8 @@ export async function registerAgentRouting(
   readConfiguration: ConfigurationReader = readNativeConfiguration,
   quotaValues?: QuotaValueTracker,
   priceFetch?: typeof fetch,
+  /** Test seam: shorten the provenance share without changing the production 30 s. */
+  options?: { configurationTtlMs?: number },
 ) {
   if (
     config.exclusiveModels.length === 0 &&
@@ -193,8 +199,11 @@ export async function registerAgentRouting(
   // It never ingests, prunes or folds, so it cannot disturb the collector.
   const measuredLedger = new TokenLedger(ctx.storage)
   let quotaPrices: PriceTable | undefined
-  const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through) => {
-    const records = await measuredLedger.recordsBetween(since, through)
+  const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through, scanned) => {
+    // A batched read hands over one wider scan; each window keeps its own start.
+    const records = scanned === undefined
+      ? await measuredLedger.recordsBetween(since, through)
+      : scanned.filter((record) => record.completedAt > since && record.completedAt <= through)
     if (records.length === 0) {
       // ponytail: an empty range cannot distinguish an idle span from raw rows
       // removed by retention or a destructive tidy-up, so report a lower bound.
@@ -207,7 +216,8 @@ export async function registerAgentRouting(
     )
     return { ...measureSpend(records, sourceID, config, prices), since, through }
   }
-  const history = new QuotaHistory(ctx.storage, undefined, measuredBetween)
+  const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
+    (from, through) => measuredLedger.recordsBetween(from, through))
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
     try {
@@ -573,9 +583,64 @@ export async function registerAgentRouting(
     : undefined
   const exclusiveKeys = new Set(config.exclusiveModels.map((model) => modelKey(model)))
 
+  // Provenance is a loopback round trip: Service.discover() plus one verified
+  // configuration read under a 2 s budget. The adopted result is shared until the
+  // effective settings file changes (mtime + size, one stat per call, so a write
+  // from this process or the gateway is seen at once) or the TTL lapses (which
+  // still bounds changes the stat key cannot see, e.g. which file wins).
+  const configurationTtlMs = options?.configurationTtlMs ?? PROVENANCE_READ_TTL_MS
+  type Adopted = {
+    directory: string; at: number; pending: Promise<unknown>
+    path?: string | undefined; key?: string | undefined
+  }
+  let adoptedProject: Adopted | undefined
+  let adoptionOutcome: { error?: unknown } | undefined
+  let lastSettingsPath: string | undefined
+  let statUnusable = false
+  // undefined = the stat is unusable here (share falls back to the TTL alone).
+  const settingsKey = async (path: string | undefined): Promise<string | undefined> => {
+    if (statUnusable) return undefined
+    if (path === undefined) return "no-path"
+    try {
+      const info = await stat(path)
+      return `${info.mtimeMs}:${info.size}`
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return "missing"
+      statUnusable = true
+      console.warn(`[quartermaster] settings file stat unavailable; project options share falls back to a ${configurationTtlMs} ms window`)
+      return undefined
+    }
+  }
+  const adoptProjectOptions = async (directory: string): Promise<unknown> => {
+    const current = adoptedProject
+    if (current?.directory === directory && Date.now() - current.at < configurationTtlMs) {
+      const key = await settingsKey(current.path)
+      // `current.key` is still undefined while the first read is in flight.
+      if (key === undefined || current.key === undefined || key === current.key) return current.pending
+    }
+    // Stat before the read: a write that lands during it differs from `after`
+    // below and keeps the result out of the share instead of hiding the write.
+    const before = lastSettingsPath === undefined ? undefined : await settingsKey(lastSettingsPath)
+    const entry: Adopted = { directory, at: Date.now(), pending: Promise.resolve() }
+    entry.pending = adoptProjectQuartermasterOptions(config, directory, readConfiguration).then(async (loaded) => {
+      entry.path = lastSettingsPath = loaded.path
+      entry.key = await settingsKey(loaded.path)
+      if (before !== undefined && before !== entry.key) entry.at = -Infinity
+      adoptionOutcome = {}
+      return loaded
+    }, (error) => {
+      adoptionOutcome = { error }
+      // A failed read is not shared: the next request retries it.
+      if (adoptedProject === entry) adoptedProject = undefined
+      throw error
+    })
+    adoptedProject = entry
+    return entry.pending
+  }
+
   const ensureProjectOptions = async () => {
     if (ctx.location?.directory) {
-      await adoptProjectQuartermasterOptions(config, ctx.location.directory, readConfiguration).catch(() => undefined)
+      await adoptProjectOptions(ctx.location.directory).catch(() => undefined)
       const nextHealthOptions = JSON.stringify([config.localEndpoints, config.localHealthTimeoutMs])
       if (nextHealthOptions !== localHealthOptions) {
         localHealthOptions = nextHealthOptions
@@ -1133,17 +1198,23 @@ export async function registerAgentRouting(
         const source = currentUsage.snapshot.sources[sourceID as UsageSourceID]
         if (!source) return [providerID, { sourceID, authenticated: false, checkedAt: null, stale: true, availability: "unknown", nextAvailableAt: null, windows: [] }]
         const stale = freshObservationAt(source, Date.now()) === undefined
-        return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt, windows: await Promise.all(source.windows.map(async (window) => {
+        // Every window of a source shares one observation clock, so one batch
+        // resolves them with a single raw-ledger scan instead of one per window.
+        const checkpoints: Map<string, QuotaCurrentCheckpoint> = source.checkedAt === null
+          ? new Map()
+          : await history.currentCheckpoints(sourceID, source.windows.map((window) => window.name), source.checkedAt)
+        const windows = source.windows.map((window) => {
           const { name, usedPercent, state, resetsAt, resetEstimated } = window
           const estimate = typeof usedPercent === "number"
             ? stale ? estimates.stale() : estimates.estimate(sourceID as UsageSourceID, window)
             : undefined
-          const checkpoint = source.checkedAt === null ? undefined : await history.currentCheckpoint(sourceID, name, source.checkedAt)
+          const checkpoint = checkpoints.get(name)
           const frozenValue = stale ? undefined : checkpoint?.apiValue
           return { name, usedPercent, state, resetsAt, ...(resetEstimated === undefined ? {} : { resetEstimated }), ...(estimate ? { estimate } : {}),
             ...(checkpoint ? { instanceAnchorAt: checkpoint.instanceAnchorAt } : {}),
             ...(frozenValue ? { apiValue: frozenValue } : {}) }
-        })) }]
+        })
+        return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt, windows }]
       }))),
     }
   }
@@ -1181,6 +1252,14 @@ export async function registerAgentRouting(
       return history.query(query)
     },
     diagnoseSession,
+    /** Drop the shared adoption so the next read re-adopts the saved settings at once. */
+    invalidateProjectOptions() {
+      adoptedProject = undefined
+    },
+    /** Outcome of the latest adoption: `{}` on success, `{ error }` on failure, undefined before any. */
+    projectOptionsOutcome() {
+      return adoptionOutcome
+    },
     refresh(nextEligibility?: ReadonlyMap<string, ModelEligibility>) {
       return refresh(nextEligibility)
     },

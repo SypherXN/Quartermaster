@@ -1280,6 +1280,13 @@ test("two overlapping current windows recover without repricing; closure freezes
     assert.equal(statusValue.measuredUSD, 0, "an empty ledger reports a zero lower bound")
     assert.equal(statusValue.measuredComplete, false)
     assert.equal(status.sources.openai.windows[0].instanceAnchorAt, t0)
+    // Both windows of the source resolve through one batched read; each still carries its own value.
+    const longValue = status.sources.openai.windows[1].apiValue
+    assert.equal(status.sources.openai.windows[1].name, "7d")
+    assert.equal(longValue.projectedFullUSD, long.apiValue?.projectedFullUSD)
+    assert.equal(longValue.observedAt, long.apiValue?.observedAt)
+    assert.equal(longValue.measuredUSD, 0)
+    assert.equal(status.sources.openai.windows[1].instanceAnchorAt, t0)
     now += 6 * MIN
     assert.equal((await routing!.status() as any).sources.openai.windows[0].apiValue, undefined)
   } finally { await routing!.dispose() }
@@ -2202,6 +2209,67 @@ test("a closed window persists measured spend from the ledger dependency", async
     complete: true, since: t0, through: t0 + 10 * MIN,
   })
   assert.deepEqual(calls, [["go", t0, t0 + 10 * MIN]], "measured covers the window interval, once per close")
+})
+
+test("one read scans the ledger once for every open window and keeps each window's start", async () => {
+  const { storage, map } = fakeStorage()
+  const now = t0 + 20 * MIN
+  const seed = (windowName: string, anchor: number) => map.set(seriesKeyFor("go", windowName), {
+    version: 1, sourceID: "go", windowName,
+    lastObservedAt: now, lastPercent: 20, lastResetsAt: null, lastResetEstimated: false,
+    instanceAnchorAt: anchor,
+    currentValue: { ...apiAt(now, usdAt(now)), measuredUSD: 1, measuredSince: anchor, measuredComplete: false },
+  })
+  seed("weekly", t0)
+  seed("monthly", t0 - 10 * MIN)
+  const scans: Array<[number, number]> = []
+  const calls: Array<[number, number, number]> = []
+  const measuredBetween = async (_sourceID: string, since: number, through: number, scanned?: readonly unknown[]) => {
+    calls.push([since, through, scanned?.length ?? -1])
+    return { usd: 2, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false, since, through }
+  }
+  const recordScan = async (from: number, through: number) => {
+    scans.push([from, through])
+    return [{ completedAt: from + 1 }, { completedAt: through - 1 }, { completedAt: through + 1 }] as never
+  }
+  const history = new QuotaHistory(storage, () => now, measuredBetween, recordScan)
+  const checkpoints = await history.currentCheckpoints("go", ["weekly", "monthly"], now)
+
+  assert.equal(scans.length, 1, "one ledger scan for the whole batch")
+  assert.deepEqual(scans[0], [t0 - 10 * MIN, now], "from the earliest window start through the shared clock")
+  assert.deepEqual(calls.map(([since]) => since), [t0, t0 - 10 * MIN], "each window keeps its own start")
+  assert.deepEqual(calls.map(([, , rows]) => rows), [3, 3], "both windows read the shared rows")
+  assert.equal(checkpoints.get("weekly")?.apiValue?.measuredSince, t0)
+  assert.equal(checkpoints.get("monthly")?.apiValue?.measuredSince, t0 - 10 * MIN)
+  assert.equal(checkpoints.get("weekly")?.apiValue?.measuredUSD, 2)
+
+  await history.currentCheckpoints("go", ["weekly", "monthly"], now)
+  assert.equal(scans.length, 1, "a fully cached batch scans nothing")
+})
+
+test("one unreadable or failing window loses only itself from a batch", async () => {
+  const bad = seriesKeyFor("go", "monthly")
+  const { storage, map } = fakeStorage({ failGet: (key) => key === bad })
+  const now = t0 + 20 * MIN
+  for (const name of ["weekly", "monthly", "daily"]) map.set(seriesKeyFor("go", name), {
+    version: 1, sourceID: "go", windowName: name,
+    lastObservedAt: now, lastPercent: 20, lastResetsAt: null, lastResetEstimated: false,
+    instanceAnchorAt: t0,
+    currentValue: { ...apiAt(now, usdAt(now)), measuredUSD: 1, measuredSince: t0, measuredComplete: false },
+  })
+  // A batch hands every window the shared rows; an unshared read means the batch was bypassed.
+  const measuredBetween = async (_sourceID: string, since: number, through: number, scanned?: readonly unknown[]) => {
+    if (scanned === undefined) throw new Error("unexpected unshared read")
+    return { usd: 3, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false, since, through }
+  }
+  const history = new QuotaHistory(storage, () => now, measuredBetween, async () => [{ completedAt: now - MIN }] as never)
+  const found = await history.currentCheckpoints("go", ["weekly", "monthly", "daily"], now)
+  assert.deepEqual([...found.keys()].sort(), ["daily", "weekly"], "only the unreadable head is lost")
+  assert.equal(found.get("weekly")?.apiValue?.measuredUSD, 3)
+  assert.equal(found.get("daily")?.instanceAnchorAt, t0)
+  // The single-window delegate answers from the same implementation.
+  assert.equal((await history.currentCheckpoint("go", "monthly", now)), undefined)
+  assert.equal((await history.currentCheckpoint("go", "weekly", now))?.instanceAnchorAt, t0)
 })
 
 test("a measured failure or a malformed result omits the field and keeps the closed row", async () => {

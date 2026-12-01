@@ -94,6 +94,50 @@ async function readLimited(response) {
   return Buffer.concat(chunks).toString()
 }
 
+const ERROR_BODY_BYTES = 2_048
+
+// A failed upstream response, reduced to one short message. Never throws: a body
+// that cannot be read or parsed just means there is nothing extra to say.
+async function errorBodyMessage(response) {
+  try {
+    const reader = response.body?.getReader()
+    if (!reader) return ""
+    const chunks = []
+    let size = 0
+    while (size < ERROR_BODY_BYTES) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+      size += value.byteLength
+    }
+    await reader.cancel().catch(() => {})
+    const text = Buffer.concat(chunks).subarray(0, ERROR_BODY_BYTES).toString()
+    let message = text
+    try {
+      const body = JSON.parse(text)
+      const found = body?.error?.message ?? body?.message ?? body?.error
+      if (typeof found === "string") message = found
+    } catch {
+      // A slice cut mid-document is not JSON; pull the first message string out of it.
+      const found = /"message"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(text)?.[1]
+      if (found) message = found.replace(/\\(["\\/])/g, "$1").replace(/\\[nrt]/g, " ")
+    }
+    return redactDetail(message)
+  } catch {
+    return ""
+  }
+}
+
+// Enough of a failure to diagnose it: no embedded credentials, no second line,
+// bounded length.
+export function redactDetail(message) {
+  return String(message)
+    .replace(/\/\/[^\s/@]+@/g, "//[redacted]@")
+    .replace(/\b[^\s/@:]+:[^\s/@]+@/g, "[redacted]@")
+    .replace(/[\r\n]+/g, " ")
+    .slice(0, 200)
+}
+
 function checkedOrigin(openCodeURL) {
   const upstream = new URL(openCodeURL)
   if (upstream.hostname === "localhost") upstream.hostname = "127.0.0.1"
@@ -449,7 +493,12 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       method, body, redirect: "error", signal: AbortSignal.timeout(timeoutMs),
       headers: { ...Service.headers(endpoint), accept: "application/json", "x-opencode-directory": directory, ...(body ? { "content-type": "application/json" } : {}) },
     })
-    if (!response.ok) throw Object.assign(new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}`), { status: response.status })
+    if (!response.ok) {
+      // The host's own words are what tell a slow read from a rejected one. Only a
+      // bounded slice is read; `target.pathname` carries no credentials or query.
+      const said = await errorBodyMessage(response)
+      throw Object.assign(new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}${said ? `: ${said}` : ""}`), { status: response.status })
+    }
     return JSON.parse(await readLimited(response))
   }
   async function upstreamJSON(url, { method = "GET", body, timeoutMs = 30_000 } = {}) {
@@ -481,6 +530,15 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (typeof body?.project?.id !== "string" || !body.project.id || typeof found !== "string" || !sameDirectory(found))
       throw new Error("project")
     return body.project.id
+  }
+  // The page reads none of these; the status RPC keeps them for other consumers.
+  function dashboardReport(report) {
+    const { breakdown: _breakdown, planAttribution: _planAttribution, pluginAttribution: _pluginAttribution, ...rest } = report
+    return rest
+  }
+  // Enough of a failure to diagnose it, never a credential, never a second line.
+  function failureDetail(error) {
+    return redactDetail(error instanceof Error ? error.message : typeof error === "string" ? error : "")
   }
   function scopedEnvelope(body, projectID) {
     const location = body?.location
@@ -541,8 +599,14 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     const body = await upstreamJSON(endpoint, { method: "POST", body: JSON.stringify({ input }), timeoutMs: 60_000 })
     return body?.output
   }
+  // `/api/location` guards the project scope on every provenance read; a caller
+  // that already resolved the project for this request uses the bare fetch and
+  // a write path never reuses a cached answer.
   async function readConfiguration() {
     await projectIDForDirectory()
+    return readConfigurationSources()
+  }
+  async function readConfigurationSources() {
     const endpoint = new URL("/api/config", upstream)
     endpoint.searchParams.set("location[directory]", directory)
     const sources = await upstreamJSON(endpoint)
@@ -680,21 +744,29 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (req.method === "GET" && (req.url === "/api/dashboard" || req.url?.startsWith("/api/dashboard?"))) {
       const since = Number(new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("since"))
       const range = Number.isSafeInteger(since) && since > 0 ? { since } : {}
+      // An explicit "Refresh workspace" asks for `?refresh=1` and bypasses the report memo.
+      const forced = new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("refresh") === "1" ? { refresh: true } : {}
       try {
         const projectID = await projectIDForDirectory()
         // The plugin cannot see the host's project list, so the view is built here:
         // chat directories fold into one row, the reviewer's isolation sandbox is left out.
         const [view, loaded] = await Promise.all([
           projectView(upstream, upstreamJSON).catch(() => ({ entries: [], rows: [] })),
-          readProjectQuartermasterOptions(directory, readConfiguration).catch(() => null),
+          // The request already resolved this project; one location read is enough.
+          readProjectQuartermasterOptions(directory, readConfigurationSources).catch(() => null),
         ])
         const projects = ignoredProjectView(view, loaded?.config.ignoredProjectDirectories ?? [])
+        let statusError
+        const requestedAt = Date.now()
         const [plans, reportResult] = await Promise.all([
-          rpc("status", {}).catch(() => null),
-          rpc("report", { limit: 100, offset: 0, ...range, projects }).catch(() => null),
+          rpc("status", {}).catch((error) => { statusError = error; return null }),
+          rpc("report", { limit: 100, offset: 0, ...range, ...forced, projects }).catch(() => null),
         ])
         if (plans?.apiVersion !== 1 || !plans.plans || !plans.agents || !plans.workTypes)
-          return send(res, 502, { error: "Quartermaster status unavailable" })
+          // Without this the page can only say "unavailable"; the status RPC's own
+          // words are what distinguish a slow read from a rejected one.
+          return send(res, 502, { error: "Quartermaster status unavailable",
+            detail: statusError === undefined ? "status returned no catalogue" : failureDetail(statusError) })
         const sources = plans.availability?.sources ?? plans.sources ?? {}
         if (!sources || typeof sources !== "object" || Array.isArray(sources)) throw new Error("status")
         const status = Object.entries(sources).map(([providerID, source]) => {
@@ -768,10 +840,17 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         send(res, 200, { apiVersion: 1, projectID, generatedAt: new Date().toISOString(),
           plans: plans.plans, agents: plans.agents, workTypes: plans.workTypes,
           availability,
-          ...(cooldowns ? { cooldowns } : {}), report,
+          ...(cooldowns ? { cooldowns } : {}),
+          // The page reads none of the three stripped sections; the status RPC
+          // keeps them for other consumers.
+          report: report ? dashboardReport(report) : null,
+          // Additive. True when the report was built before this request, i.e. the
+          // plugin's memo answered; the page then labels telemetry with the report's
+          // own time instead of this envelope's.
+          ...(report ? { reportReused: typeof report.generatedAt === "number" && report.generatedAt < requestedAt } : {}),
           ...(!report ? { reportError: "Quartermaster report unavailable" } : {}) })
-      } catch {
-        send(res, 502, { error: "Quartermaster status unavailable" })
+      } catch (error) {
+        send(res, 502, { error: "Quartermaster status unavailable", detail: failureDetail(error) })
       }
       return
     }

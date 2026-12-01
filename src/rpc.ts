@@ -21,6 +21,10 @@ import { applyProjectQuartermasterOptions, readProjectQuartermasterOptions, read
 type AgentRouting = NonNullable<Awaited<ReturnType<typeof registerAgentRouting>>>
 
 export const QUARTERMASTER_API_VERSION = 1 as const
+// Deliberately not a multiple of the page's 30 s poll: a poll at ~29 s must not
+// alternate between a hit and a rebuild, and a hit is at most one poll stale.
+export const REPORT_MEMO_TTL_MS = 42_000
+const REPORT_MEMO_SLOTS = 2
 export type ReportingServices = {
   projectID: string
   tokenLedger: TokenLedger
@@ -485,7 +489,14 @@ export async function registerQuartermasterRpc(
   optionsDirectory?: string,
   readConfiguration: ConfigurationReader = readNativeConfiguration,
   modules?: ModuleCooldowns,
+  /** Test seam: shorten the report memo without changing the production TTL. */
+  options?: { reportMemoTtlMs?: number },
 ) {
+  // The ledger revision changes on every ingest, prune and fold; the TTL bounds
+  // the other inputs (prices, attribution, direct usage, errors) that carry no
+  // revision of their own. `at` is the build START, the clock the content has.
+  const reportMemoTtlMs = options?.reportMemoTtlMs ?? REPORT_MEMO_TTL_MS
+  let reportMemos: { key: string; revision: number | undefined; at: number; report: Awaited<ReturnType<typeof buildQuartermasterReport>> }[] = []
   return ctx.rpc.register(QUARTERMASTER_RPC, {
     async selectModule(input, call) {
       if (!moduleInput(input, false)) throw call.error("invalid_input", "Invalid module selection.", { path: "module", message: "expected only a non-empty module" })
@@ -535,8 +546,14 @@ export async function registerQuartermasterRpc(
       return { apiVersion: 1, ...(routing ? await routing.explain(input.agent, typeof input.sessionID === "string" ? input.sessionID : undefined) : { status: "no-plan", reasonCode: "unbound-agent", reason: "No model plan is configured for this agent.", skipped: [] }) }
     },
     async status() {
-      await modules?.refresh()
+      // routing.status() adopts the project configuration first, so the module
+      // refresh below reuses it instead of reading provenance a second time.
       const status = routing ? await routing.status() : statusFallback(config, usage)
+      // Pass routing's adoption outcome so a configuration failure noted at startup
+      // is cleared by a later success, and a later failure is noted, even though
+      // the module refresh no longer reads provenance itself on this path.
+      const adopted = routing?.projectOptionsOutcome?.()
+      await modules?.refresh({ readConfiguration: !routing, ...(adopted ? { adopted } : {}) })
       return modules && Object.keys(config.modules ?? {}).length ? {
         ...status,
         modules: await modules.selections(),
@@ -633,11 +650,28 @@ export async function registerQuartermasterRpc(
         limit,
         offset,
       }
-      const report = await buildQuartermasterReport({
+      // Taken BEFORE the build: the build reads a snapshot from its own start, so a
+      // write that lands mid-build is newer than the content. Stamping the later
+      // revision would claim knowledge the report does not contain. If the build
+      // itself folds, the next poll rebuilds once; that is the accepted cost.
+      const revision = reporting.tokenLedger.revision
+      // `generatedAt` and `freshness` repeat on a memo hit: the same ledger state
+      // is described by the same report, and the page polls for the figures.
+      const memoKey = JSON.stringify([limit, offset, query.since ?? null, query.until ?? null,
+        input.projectID ?? null, input.projects ?? null])
+      const now = Date.now()
+      const reused = input.refresh === true ? undefined : reportMemos.find((entry) =>
+        entry.key === memoKey && entry.revision === revision && now >= entry.at && now - entry.at < reportMemoTtlMs)
+      const report = reused?.report ?? await buildQuartermasterReport({
         ...reporting,
         plans: reporting.plans ?? expandPlans(config),
         catalog: reporting.catalog ?? (() => readCatalogSnapshot(() => ctx.model.list())),
       }, query, input.refresh === true, { names, merge, exclude, known, fallback })
+      if (!reused) {
+        // Two slots: the dashboard (limit 100) and /api/report (limit 50) differ by key.
+        const kept = reportMemos.filter((entry) => entry.key !== memoKey)
+        reportMemos = [{ key: memoKey, revision, at: now, report }, ...kept].slice(0, REPORT_MEMO_SLOTS)
+      }
       // Opt-in only; ranged/paged requests must not replace the all-time snapshot.
       if (process.env.QUARTERMASTER_REPORT_CACHE && query.since === undefined && query.until === undefined && offset === 0) {
         try { await writeReportCache(process.env.QUARTERMASTER_REPORT_CACHE, report) }
@@ -705,6 +739,9 @@ export async function registerQuartermasterRpc(
       }
       try {
         await applyProjectQuartermasterOptions({ directory: optionsDirectory, options: input.options, revision: input.revision, signal: call.signal, readConfiguration })
+        // In-process writes are visible to routing at once; a write from another
+        // process (the gateway) is caught by routing's settings-file stat key.
+        routing?.invalidateProjectOptions?.()
         const loaded = await readProjectQuartermasterOptions(optionsDirectory, readConfiguration)
         return { apiVersion: QUARTERMASTER_API_VERSION, status: "saved", options: loaded.options, revision: loaded.revision }
       } catch (error) {

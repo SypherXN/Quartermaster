@@ -132,9 +132,21 @@ export class ModuleCooldowns {
     return this.cooldowns.get(module)?.snapshot(this.time()) ?? []
   }
 
-  async refresh(): Promise<void> {
+  /**
+   * A caller that has just adopted the project configuration passes
+   * `readConfiguration: false` so the provenance read is not repeated, and its
+   * `adopted` outcome so the recorded configuration state still follows reality:
+   * a success clears a failure noted at startup, a later unresolved provenance
+   * is noted just as `refreshConfiguration()` would have.
+   */
+  async refresh({ readConfiguration = true, adopted }: { readConfiguration?: boolean; adopted?: { error?: unknown } } = {}): Promise<void> {
     const refresh = this.refreshPending.catch(() => {}).then(async () => {
-      await this.refreshConfiguration()
+      if (readConfiguration) await this.refreshConfiguration()
+      else if (adopted) {
+        if (adopted.error === undefined) this.configurationError = undefined
+        else if (adopted.error instanceof ProjectConfigurationUnresolved &&
+          this.configurationError?.message !== errorMessage(adopted.error)) this.noteConfigurationFailure(adopted.error)
+      }
       const now = this.time()
       for (const [module, previous] of this.cooldowns) {
         const rows = previous.snapshot(now)

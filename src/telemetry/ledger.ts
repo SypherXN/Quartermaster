@@ -515,6 +515,7 @@ function asJournal(value: unknown): FoldJournal | undefined {
 
 export class TokenLedger {
   private pending = Promise.resolve()
+  private written = 0
   // Per instance: first activity after startup, then at most once per 24 hours.
   private lastPrunedAt: number | undefined
   private readonly storage: StorageDomain
@@ -529,6 +530,14 @@ export class TokenLedger {
     this.retentionMs = Math.max(1, options.retentionMs ?? TOKEN_LEDGER_RETENTION_MS)
     this.onRemove = options.onRemove
     this.apiPrice = options.apiPrice
+  }
+
+  /**
+   * Bumped whenever raw rows change: ingest, prune, fold or removal. Derived
+   * views use it to tell a stale copy from a current one.
+   */
+  get revision(): number {
+    return this.written
   }
 
   ingest(input: TokenTelemetryRecord): Promise<void> {
@@ -563,6 +572,7 @@ export class TokenLedger {
         ...(performance === undefined ? {} : { performance }),
       } as unknown as Schema.Json)
       await this.pruneLocked()
+      this.written += 1
     })
   }
 
@@ -667,6 +677,7 @@ export class TokenLedger {
       }
       await Promise.all(keys.map((key) => this.storage.remove(key)))
       this.onRemove?.(removedRecords)
+      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
   }
@@ -701,6 +712,7 @@ export class TokenLedger {
         await this.storage.remove(key)
       }
       this.onRemove?.(removedRecords)
+      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
   }
@@ -738,6 +750,7 @@ export class TokenLedger {
         await this.storage.remove(key)
       }
       this.onRemove?.(removedRecords)
+      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
   }
@@ -787,6 +800,8 @@ export class TokenLedger {
     }
     for (const key of journal.rawKeys) await this.storage.remove(key)
     await this.storage.remove(FOLD_JOURNAL_KEY)
+    // A fold rewrites raw rows into lifetime rows, so any derived view is stale.
+    this.written += 1
   }
 
   private async readRaw(query: TokenLedgerQuery = {}, limit = Infinity): Promise<TokenTelemetryRecord[]> {
@@ -908,5 +923,6 @@ export class TokenLedger {
     for (const key of invalid) await this.storage.remove(key)
     this.onRemove?.(folder)
     this.lastPrunedAt = now
+    if (folder.length > 0 || invalid.length > 0) this.written += 1
   }
 }

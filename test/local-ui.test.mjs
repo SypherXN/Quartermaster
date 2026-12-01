@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
-import { createLocalUiServer, ensureLocalUi, localUiListenError, localUiOwnerCount, releaseLocalUi, shouldOpenLocalUiBrowser, watchLocalUiParent } from "../src/local-ui.mjs"
+import { createLocalUiServer, ensureLocalUi, localUiListenError, redactDetail, localUiOwnerCount, releaseLocalUi, shouldOpenLocalUiBrowser, watchLocalUiParent } from "../src/local-ui.mjs"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 
 const report = { apiVersion: 1, status: "ok", projectID: "project-a", generatedAt: 1, totals: {}, costs: {} }
@@ -278,6 +278,119 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
   assert.equal(dashboard.report, null)
   assert.equal(dashboard.availability.sources.demo.windows[0].name, "weekly")
   assert.equal(JSON.stringify(dashboard).includes(secret), false)
+})
+
+test("dashboard strips the report sections the page never reads and keeps the rest", async (t) => {
+  const upstreamReport = {
+    ...report,
+    breakdown: { items: [{ agentID: "reviewer", observedTokens: 10 }] },
+    planAttribution: { status: "model-match-unique", complete: false },
+    pluginAttribution: { attribution: "self-reported-unverified", verified: false },
+    range: { since: 1, until: 2 },
+    sessions: { items: [] },
+  }
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    response.writeHead(200, { "content-type": "application/json" })
+    if (url.pathname === "/api/location") return response.end(JSON.stringify(locationBody()))
+    if (url.pathname === "/api/session") return response.end(JSON.stringify([]))
+    if (url.pathname.endsWith("/status")) return response.end(JSON.stringify({ output: { ...plans, sources: {} } }))
+    if (url.pathname.endsWith("/report")) return response.end(JSON.stringify({ output: upstreamReport }))
+    return response.end(JSON.stringify({ output: { status: "unavailable" } }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const local = createLocalUiServer({ openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "token",
+    projectDirectory: process.cwd(), port: 0 })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const dashboard = await (await fetch(`${origin}/api/dashboard`, { headers: { origin, "sec-fetch-site": "same-origin" } })).json()
+
+  assert.equal(dashboard.report.breakdown, undefined, "breakdown is not sent to the page")
+  assert.equal(dashboard.report.planAttribution, undefined, "plan attribution is not sent to the page")
+  assert.equal(dashboard.report.pluginAttribution, undefined, "plugin attribution is not sent to the page")
+  assert.deepEqual(Object.keys(dashboard.report).sort(),
+    ["apiVersion", "costs", "generatedAt", "projectID", "range", "sessions", "status", "totals"])
+  assert.deepEqual(dashboard.report.range, { since: 1, until: 2 }, "every other report section is unchanged")
+  assert.deepEqual(dashboard.report.totals, upstreamReport.totals)
+})
+
+test("redactDetail strips credentials in every URL-ish form, joins lines and caps the length", () => {
+  assert.equal(redactDetail("failed http://user:secret@127.0.0.1:4096/x"), "failed http://[redacted]@127.0.0.1:4096/x")
+  assert.equal(redactDetail("failed https://token@host/x"), "failed https://[redacted]@host/x")
+  assert.equal(redactDetail("bad opencode:hunter2@127.0.0.1 here"), "bad [redacted]@127.0.0.1 here")
+  assert.equal(redactDetail("line one\r\nline two\nthree"), "line one line two three")
+  assert.equal(redactDetail("x".repeat(500)).length, 200)
+  for (const text of ["http://a:b@h", "a:b@h", "//tok@h"]) assert.doesNotMatch(redactDetail(text), /\bb@|tok@|a:b/)
+})
+
+test("a failing status RPC reaches the 502 body as its own sanitised words", async (t) => {
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    if (url.pathname === "/api/location") {
+      response.writeHead(200, { "content-type": "application/json" })
+      return response.end(JSON.stringify(locationBody()))
+    }
+    if (url.pathname.endsWith("/status")) {
+      response.writeHead(500, { "content-type": "application/json" })
+      // A body far larger than the slice the gateway reads, with a credential in it.
+      return response.end(JSON.stringify({ error: { message: `ledger scan exploded at http://u:pw@127.0.0.1/x ${"y".repeat(5000)}` } }))
+    }
+    response.writeHead(200, { "content-type": "application/json" })
+    return response.end(JSON.stringify({ output: { status: "unavailable" } }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const local = createLocalUiServer({ openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "token",
+    projectDirectory: process.cwd(), port: 0 })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const response = await fetch(`${origin}/api/dashboard`, { headers: { origin, "sec-fetch-site": "same-origin" } })
+  assert.equal(response.status, 502)
+  const body = await response.json()
+  assert.equal(body.error, "Quartermaster status unavailable")
+  assert.match(body.detail, /returned HTTP 500: ledger scan exploded/, "the RPC's own message, not just the status code")
+  assert.doesNotMatch(body.detail, /u:pw|pw@/)
+  assert.ok(body.detail.length <= 200)
+  assert.deepEqual(Object.keys(body).sort(), ["detail", "error"])
+})
+
+test("dashboard forwards an explicit refresh and flags a report built before the request", async (t) => {
+  const inputs = []
+  let generatedAt = 1
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    response.writeHead(200, { "content-type": "application/json" })
+    if (url.pathname === "/api/location") return response.end(JSON.stringify(locationBody()))
+    if (url.pathname === "/api/session") return response.end(JSON.stringify([]))
+    if (url.pathname.endsWith("/status")) return response.end(JSON.stringify({ output: { ...plans, sources: {} } }))
+    if (url.pathname.endsWith("/report")) {
+      inputs.push(JSON.parse(Buffer.concat(chunks).toString()).input)
+      return response.end(JSON.stringify({ output: { ...report, generatedAt: generatedAt === "now" ? Date.now() + 60_000 : generatedAt } }))
+    }
+    return response.end(JSON.stringify({ output: { status: "unavailable" } }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const local = createLocalUiServer({ openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "token",
+    projectDirectory: process.cwd(), port: 0 })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const get = async (path) => (await fetch(`${origin}${path}`, { headers: { origin, "sec-fetch-site": "same-origin" } })).json()
+
+  const polled = await get("/api/dashboard")
+  assert.equal(inputs.at(-1).refresh, undefined, "the silent poll does not force a rebuild")
+  assert.equal(polled.reportReused, true, "an older report is labelled as reused")
+  const clicked = await get("/api/dashboard?refresh=1")
+  assert.equal(inputs.at(-1).refresh, true, "an explicit refresh reaches the report RPC")
+  generatedAt = "now"
+  assert.equal((await get("/api/dashboard?refresh=1")).reportReused, false, "a report built for this request is not reused")
+  assert.equal(clicked.apiVersion, 1)
 })
 
 test("dashboard marks quota reused from the last snapshot as cached and fresh quota as not cached", async (t) => {

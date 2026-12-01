@@ -6,6 +6,9 @@ import test from "node:test"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
 import { applyAgentRouting, registerAgentRouting } from "../src/agent-routing.ts"
 import { parseConfig } from "../src/config.ts"
+import { ModuleCooldowns } from "../src/modules.ts"
+import { adoptProjectQuartermasterOptions, type ConfigurationReader } from "../src/project-options.ts"
+import { QUARTERMASTER_RPC, registerQuartermasterRpc } from "../src/rpc.ts"
 import { modelKey, type ModelEligibility } from "../src/select.ts"
 import { TokenBudgetGate } from "../src/telemetry/budget-gate.ts"
 import type { TokenTelemetryRecord } from "../src/telemetry/types.ts"
@@ -941,6 +944,154 @@ test("adopting project options revalidates and persists project-scoped pins", as
     assert.deepEqual(baseConfig.plans.review, [{ providerID: "provider-a", modelID: "primary" }])
     assert.deepEqual(values.get("pins/v1/project-z"), {}, "removed project-plan pins are persisted as cleared")
     assert.deepEqual(values.get("pins/v1"), undefined, "project-scoped pins do not write the legacy shared key")
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+// A routing context over test-owned storage, shaped like the pins fixture above.
+function provenanceContext(directory: string, rpc: unknown) {
+  return {
+    location: { directory, project: { id: "project-z" } },
+    model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+    storage: {
+      get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }),
+    },
+    rpc,
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: {
+      hook: async () => ({ dispose: async () => {} }),
+      get: async () => ({ data: {} }),
+      switchModel: async () => {},
+    },
+    event: { subscribe: () => (async function* () {})() },
+  } as never
+}
+
+function capturingRpc() {
+  let handlers: Record<string, (input: unknown, call: never) => unknown> | undefined
+  const call = {
+    signal: new AbortController().signal,
+    error: (code: string, message: string, data: unknown) => Object.assign(new Error(message), { code, data }),
+  }
+  const rpc = Object.assign((definition: { id: string }) => {
+    if (!handlers || definition.id !== QUARTERMASTER_RPC.id) throw new Error("RPC service missing")
+    return new Proxy({}, { get: (_target, name: string) => (input: unknown) => handlers?.[name](input, call as never) })
+  }, {
+    register: async (_definition: unknown, methods: typeof handlers) => {
+      handlers = methods
+      return { dispose: async () => {} }
+    },
+  })
+  return { rpc, client: () => rpc(QUARTERMASTER_RPC) as Record<string, (input: unknown) => Promise<Record<string, unknown>>> }
+}
+
+const provenanceSettings = (plans: string[]) => JSON.stringify({ plans: { review: plans }, agents: { reviewer: "review" } })
+
+test("a status call reads project provenance once, adapter and module refresh sharing the read", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-"))
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+    await writeFile(join(directory, "quartermaster.jsonc"), provenanceSettings(["provider-a/primary"]))
+    let reads = 0
+    const reader: ConfigurationReader = async (root) => { reads += 1; return fixtureConfiguration(root) }
+    const routed = parseConfig({
+      plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" },
+      modules: { direct: { models: ["provider-a/primary"], cooldownMs: 100 } },
+    })
+    const modules = await ModuleCooldowns.load(routed, { get: async () => undefined, set: async () => {} }, "project-z", Date.now,
+      () => adoptProjectQuartermasterOptions(routed, directory, reader))
+    const { rpc, client } = capturingRpc()
+    const context = provenanceContext(directory, rpc)
+    routing = await registerAgentRouting(context, routed, undefined, undefined, reader)
+    assert.ok(routing)
+    await registerQuartermasterRpc(context, routed, routing, undefined, undefined, directory, reader, modules)
+    const status = await client().status({})
+    assert.equal(status.apiVersion, 1)
+    assert.equal(reads, 1, "routing adopts once and the module refresh reuses it")
+    await client().status({})
+    assert.equal(reads, 1, "the next poll inside the share reads nothing")
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a settings save shows in the very next status; an unchanged file shares one read", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-write-"))
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+    await writeFile(join(directory, "quartermaster.jsonc"), provenanceSettings(["provider-a/primary"]))
+    let reads = 0
+    const reader: ConfigurationReader = async (root) => { reads += 1; return fixtureConfiguration(root) }
+    const routed = parseConfig({ plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" } })
+    const { rpc } = capturingRpc()
+    // The production 30 s share: only the settings file's identity can end it here.
+    routing = await registerAgentRouting(provenanceContext(directory, rpc), routed, undefined, undefined, reader)
+    assert.ok(routing)
+    const plansOf = async () => (await routing!.status() as { plans: Record<string, unknown> }).plans.review
+    assert.deepEqual(await plansOf(), [{ providerID: "provider-a", modelID: "primary" }])
+    assert.deepEqual(await plansOf(), [{ providerID: "provider-a", modelID: "primary" }])
+    assert.equal(reads, 1, "an unchanged settings file shares one provenance read")
+    // A save from another process (the gateway) changes the file's mtime and size.
+    await writeFile(join(directory, "quartermaster.jsonc"), provenanceSettings(["provider-b/backup"]))
+    assert.deepEqual(await plansOf(), [{ providerID: "provider-b", modelID: "backup" }], "the save is not hidden by the share")
+    assert.equal(reads, 2)
+    assert.deepEqual(await plansOf(), [{ providerID: "provider-b", modelID: "backup" }])
+    assert.equal(reads, 2, "the new file identity is shared again")
+    routing.invalidateProjectOptions()
+    await plansOf()
+    assert.equal(reads, 3, "the in-process invalidator forces the next read even with an unchanged file")
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("the options RPC write invalidates routing's shared adoption at once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-rpc-"))
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+    await writeFile(join(directory, "quartermaster.jsonc"), provenanceSettings(["provider-a/primary"]))
+    const routed = parseConfig({ plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" } })
+    const { rpc, client } = capturingRpc()
+    const context = provenanceContext(directory, rpc)
+    routing = await registerAgentRouting(context, routed, undefined, undefined, fixtureConfiguration)
+    assert.ok(routing)
+    await registerQuartermasterRpc(context, routed, routing, undefined, undefined, directory, fixtureConfiguration)
+    const before = await client().readOptions({}) as { revision: number }
+    await client().status({})
+    await client().applyOptions({ revision: before.revision, options: JSON.parse(provenanceSettings(["provider-b/backup"])) })
+    const status = await client().status({}) as { plans: Record<string, unknown> }
+    assert.deepEqual(status.plans.review, [{ providerID: "provider-b", modelID: "backup" }])
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a later successful adoption clears a configuration failure noted at startup", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-clear-"))
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+    await writeFile(join(directory, "quartermaster.jsonc"), provenanceSettings(["provider-a/primary"]))
+    const routed = parseConfig({ plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" } })
+    // No refreshOptions: the only thing that can clear the failure is routing's outcome.
+    const modules = await ModuleCooldowns.load(routed, { get: async () => undefined, set: async () => {} }, "project-z")
+    modules.noteConfigurationFailure(new Error("startup read failed"))
+    await assert.rejects(modules.query("direct"), /Module configuration is unavailable/)
+    const { rpc, client } = capturingRpc()
+    const context = provenanceContext(directory, rpc)
+    routing = await registerAgentRouting(context, routed, undefined, undefined, fixtureConfiguration)
+    assert.ok(routing)
+    await registerQuartermasterRpc(context, routed, routing, undefined, undefined, directory, fixtureConfiguration, modules)
+    await client().status({})
+    assert.equal((await modules.query("direct")).status, "no-module", "the failure no longer sticks")
   } finally {
     await routing?.dispose()
     await rm(directory, { recursive: true, force: true })

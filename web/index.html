@@ -2552,7 +2552,7 @@ function renderDashboard(data){
   paintOverview();paintUsage()
    const label=document.querySelector('#project-label'), projectID=typeof data.projectID==='string'?data.projectID:report?.projectID
   if(label)label.textContent=projectID?`PROJECT / ${projectID}`:'NOT CONNECTED'
-  const when=epoch(data.generatedAt)??epoch(report?.generatedAt)
+  const reportTime=epoch(report?.generatedAt),when=data.reportReused===true&&reportTime!==undefined?reportTime:(epoch(data.generatedAt)??reportTime) /* a memoised report is older than its envelope: stamp the sentence with the time its totals are from */
     setDashboardStatus(`Workspace snapshot ${timeText(when)}. ${telemetryIssue()||'Telemetry shown from the report timestamp.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`)
   const quotaStatus=data.availability?.status||report?.availability?.status
     setMessage('#quota-status',`${hasUsage?`Quota snapshot ${timeText(epoch(data.availability?.updatedAt)??epoch(data.updatedAt))}.${typeof quotaStatus==='string'?` Source status: ${quotaStatus}.`:''}`:'No quota payload in this workspace snapshot.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`.trim())
@@ -2563,7 +2563,7 @@ async function refreshWorkspace(range=activeRange,silent=false){
  const presets=[...(document.querySelectorAll?.('#range-presets button') ?? [])];for(const node of presets)node.disabled=true
  if(!silent){setDashboardStatus('Reading workspace…');setMessage('#quota-status','Reading quota…')}
  try{
-  const since=RANGES[range].ms?`?since=${Date.now()-RANGES[range].ms}`:''
+  const params=[];if(RANGES[range].ms)params.push(`since=${Date.now()-RANGES[range].ms}`);if(!silent)params.push('refresh=1') /* the 30 s poll is silent and may hit the report memo; a click asks for a fresh read */;const since=params.length?`?${params.join('&')}`:''
   const response=await fetch(`/api/dashboard${since}`,{cache:'no-store',credentials:'same-origin'})
   if(!response.ok)throw Error('Gateway unavailable')
   const data=await response.json();activeRange=range;renderDashboard(data)
