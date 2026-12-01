@@ -206,6 +206,15 @@ const closedRow = (index, over = {}) => {
   }
 }
 const finalAt = (row, over = {}) => valueAt(row.lastObservedAt - MIN, over)
+// A closed fixed-budget window with a measured spend, so its unused share can be derived.
+const measuredClosed = (index, over = {}) => {
+  const lastObservedAt = T0 + index * 4 * HOUR
+  return {
+    ...closedRow(index), windowName: "Weekly", lastPercent: 40,
+    measured: { usd: 2, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: true, since: lastObservedAt - MIN, through: lastObservedAt },
+    ...over,
+  }
+}
 // The gateway's validated fallback for the open window. `partial` means the interval is
 // shorter or slower than a live projection needs; the counts still prove pricing.
 const savedEstimateAt = (observedAt, over = {}) => {
@@ -1428,4 +1437,85 @@ test("an aged saved measurement without a cycle check expires, even after a fail
   assert.match(textOf(roleNodes(expired, "current-amount")[0]), /No estimate/)
   assert.equal(roleNodes(expired, "saved-age").length, 0)
   assert.equal(roleNodes(expired, "saved-observed-age").length, 0)
+})
+
+test("a closed fixed-budget window shows the share and API-equivalent value left unused", async () => {
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([measuredClosed(0)]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock, "Weekly")] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Weekly")
+  const amounts = roleNodes(row, "unused-amount")
+  assert.equal(amounts.length, 1, "one unused figure per qualifying closed window")
+  assert.equal(textOf(amounts[0]), "Unused at close 60% · ≈ USD 3")
+  assert.match(textOf(roleNodes(row, "unused-note")[0]), /expired unused/, "a deadline close is named")
+  assert.match(textOf(roleNodes(row, "unused-note")[0]), /does not roll forward/, "the loss is explained")
+  assert.match(textOf(readoutOf(row)), /Unused at close 60% · ≈ USD 3/, "the chart readout carries the same figure")
+  const tile = tileFor(h, "fixture/prov")
+  assert.equal(textOf(roleNodes(tile, "unused-total")[0]), "Unused at close: 60% average · ≈ USD 3 across 1 fixed-budget window")
+  assert.doesNotMatch(textOf(summaryOf(row)), /Unused/, "Current and Projected stay as they are")
+})
+
+test("an incomplete measurement marks the unused value as a lower bound", async () => {
+  const base = measuredClosed(0)
+  const partial = { ...base, measured: { ...base.measured, complete: false, unpricedRecords: 1 } }
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([partial]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock, "Weekly")] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Weekly")
+  assert.equal(textOf(roleNodes(row, "unused-amount")[0]), "Unused at close 60% · ≈ USD 3 · lower bound", "the same figures, marked as a lower bound")
+  assert.match(textOf(roleNodes(row, "unused-note")[0]), /lower bound on the value left unspent/)
+  assert.match(textOf(roleNodes(tileFor(h, "fixture/prov"), "unused-total")[0]), /60% average · ≈ USD 3 across 1 fixed-budget window · includes lower bounds/)
+  assert.match(textOf(readoutOf(row)), /a lower bound on the value left unspent/)
+})
+
+test("a rolling window shows no unused figure and never joins the tile total", async () => {
+  const weekly = measuredClosed(0)
+  const rolling = { ...measuredClosed(0), windowName: "Rolling", lastPercent: 10, measured: { ...measuredClosed(0).measured, usd: 100 } }
+  const h = await renderHarness({ estimates: true, historyFetch: async url => {
+    const name = new URL(url, "http://local").searchParams.get("windowName")
+    return okPage(name === "Weekly" ? [weekly] : [rolling])
+  } })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock, "Weekly"), quotaWindow(h.clock, "Rolling")] }) })
+  await settle()
+  const rollingRow = rowFor(h, "src-a", "Rolling")
+  assert.equal(roleNodes(rollingRow, "unused-amount").length, 0, "rolling capacity rolls forward, so nothing is lost")
+  assert.doesNotMatch(textOf(rollingRow), /Unused/, "no unused wording at all on a rolling window")
+  assert.match(textOf(rollingRow), /USD 100/, "its measured spend is still shown")
+  assert.equal(textOf(roleNodes(tileFor(h, "fixture/prov"), "unused-total")[0]), "Unused at close: 60% average · ≈ USD 3 across 1 fixed-budget window", "only the fixed-budget window contributes")
+})
+
+test("a closed window without a measurement, or with a zero quota share, shows no unused figure", async () => {
+  const noMeasure = { ...closedRow(0), windowName: "Weekly", lastPercent: 40 }
+  const zeroPercent = measuredClosed(0, { lastPercent: 0 })
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([noMeasure, zeroPercent]) })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock, "Weekly")] }) })
+  await settle()
+  const row = rowFor(h, "src-a", "Weekly")
+  assert.equal(roleNodes(row, "unused-amount").length, 0)
+  assert.doesNotMatch(textOf(row), /Unused at close/)
+  assert.doesNotMatch(textOf(row), /Infinity|NaN/)
+  assert.equal(roleNodes(tileFor(h, "fixture/prov"), "unused-total").length, 0, "a tile with no qualifying window omits the line")
+  assert.doesNotMatch(textOf(tileFor(h, "fixture/prov")), /Unused at close/)
+})
+
+test("the tile total sums and averages only qualifying fixed-budget windows and names the count", async () => {
+  const weekly = [measuredClosed(0), measuredClosed(1, { lastPercent: 50 })]
+  const daily = { ...measuredClosed(0), windowName: "Daily", measured: { ...measuredClosed(0).measured, usd: 10 } }
+  const h = await renderHarness({ estimates: true, historyFetch: async url => {
+    const u = new URL(url, "http://local")
+    if (u.searchParams.get("windowName") !== "Weekly") return okPage([daily])
+    return u.searchParams.get("cursor") ? okPage(weekly, null) : okPage([weekly[0]], "c1")
+  } })
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock, "Weekly"), quotaWindow(h.clock, "Daily")] }) })
+  await settle()
+  const tile = tileFor(h, "fixture/prov")
+  assert.equal(textOf(roleNodes(tile, "unused-total")[0]), "Unused at close: 60% average · ≈ USD 3 across 1 fixed-budget window", "the first page totals what it loaded")
+  assert.equal(roleNodes(rowFor(h, "src-a", "Daily"), "unused-amount").length, 0, "a Daily window is not fixed-budget")
+
+  openRow(rowFor(h, "src-a", "Weekly"))
+  moreButton(rowFor(h, "src-a", "Weekly")).handlers.click()
+  await settle()
+  const grown = rowFor(h, "src-a", "Weekly")
+  assert.equal(roleNodes(grown, "unused-amount").length, 2, "each qualifying window keeps its own figure")
+  assert.equal(textOf(roleNodes(tile, "unused-total")[0]), "Unused at close: 55% average · ≈ USD 5 across 2 fixed-budget windows", "the newly loaded window joins the total, and Daily never does")
 })

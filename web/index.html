@@ -110,6 +110,7 @@ p+p{margin-top:8px}
 .wh-row-value{display:block;font:17px/1.25 Georgia,serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .wh-row-value.wh-none{font:12px/1.5 'Segoe UI',sans-serif;color:var(--muted);padding-top:2px}
 .wh-row-age{display:block;font:10px/1.5 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.wh-unused{display:block;font:10px/1.5 var(--mono);color:var(--muted);margin-top:2px;white-space:normal}
 .wh-row-note{grid-area:note;font-size:11px;color:var(--muted);min-width:0}
 .wh-row .caret{grid-area:caret;justify-self:end;color:var(--muted);transition:transform .16s}
 .wh-row[open]>.wh-row-summary .caret{transform:rotate(90deg)}
@@ -1718,6 +1719,9 @@ function windowHistoryFill(entry){
   const open=entry.openKeys.has(box.rowKey)
   box.replaceChildren(windowRowSummary(box.card,entry,now),windowRowBody(box.card,entry,now))
   box.open=open
+  // A new page of history changes the tile's unused total, which sums the loaded windows.
+  const tile=box.closest?.('.window-tile')?.tileData
+  if(tile)paintUnusedTotal(tile)
   // A repaint must not drop the user's place: put focus back on the same control.
   if(focusKey)box.querySelector?.(`[data-wh-focus="${focusKey}"]`)?.focus?.()
  }
@@ -1760,12 +1764,37 @@ function windowHistoryRequest(entry,more=false,force=false){
  })().catch(()=>{if(entry.rows.length)entry.failure=more?'append':'refresh';else entry.state='error'}).finally(()=>{entry.inflight=null;entry.busy=false;entry.at=Date.now();windowHistoryFill(entry)})
  return entry.inflight
 }
+// A fixed-budget window loses whatever it did not use when it resets; a rolling window
+// carries its capacity forward, so leftover there was never wasted. The unused value needs
+// no stored projection: measured spend scaled by the quota it did not use is exactly the
+// projection minus the spend. Without a usable measurement or quota share there is no figure,
+// and a zero is a gap rather than "USD 0".
+function fixedBudgetWindow(name){return /^(weekly|monthly|7d|30d)$/i.test(String(name??''))}
+function unusedClose(row){
+ if(!row||!fixedBudgetWindow(row.windowName))return undefined
+ const percent=row.lastPercent,usd=row.measured?.usd
+ if(!known(percent)||percent<=0||percent>100)return undefined
+ if(!known(usd)||usd<0)return undefined
+ const unusedPercent=100-percent,unusedUSD=usd*(100-percent)/percent
+ if(!(unusedPercent>0)||!known(unusedUSD)||!(unusedUSD>0))return undefined
+ return {percent:unusedPercent,usd:unusedUSD,lowerBound:row.measured.complete===false}
+}
+// How the window closed, in the page's own two cases. A validated row always reports
+// deadlineCrossed; the neutral sentence is only a fallback.
+function unusedCloseNote(row){
+ return row.deadlineCrossed?'This budget expired unused; it does not roll forward.':'This budget was discarded by an early reset; it does not roll forward.'
+}
+function unusedAmountText(unused){
+ return `Unused at close ${number(unused.percent)}% · ≈ USD ${money(unused.usd)}${unused.lowerBound?' · lower bound':''}`
+}
 function windowRowDetail(row){
  const date=at=>new Date(at).toLocaleString()
  const boundary=row.deadlineCrossed?(row.resetEstimated?'estimated reset':'reported reset'):'inferred reset'
  const value=row.finalEstimate?.projectedFullUSD
  const parts=[`Window closed between the quota observations at ${date(row.lastObservedAt)} and ${date(row.nextObservedAt)} (${boundary}; the exact end is not known).`]
  if(row.measured)parts.push(`Measured spend ≈ USD ${money(row.measured.usd)} from priced telemetry between ${date(row.measured.since)} and ${date(row.measured.through)}${row.measured.complete?'':' (lower bound: some records could not be priced)'}. API-equivalent, not billed.`)
+ const unused=unusedClose(row)
+ if(unused)parts.push(`${unusedAmountText(unused)}${unused.lowerBound?' (a lower bound on the value left unspent)':''}.`)
  parts.push(known(value)?`Saved projection ≈ USD ${money(value)}, taken from the observation at ${date(row.finalEstimate.observedAt)}. API-equivalent, not billed.`:`No estimate saved${row.reason?`: ${row.reason}`:' (no estimate was recorded for this window)'}.`)
  if(row.instanceAnchorAt!==undefined)parts.push(`Tracked from ${date(row.instanceAnchorAt)}, the first observation of this window, not the provider's start time.`)
  return parts.join(' ')
@@ -1862,7 +1891,13 @@ function windowHistoryBody(entry){
  else if(entry.nextCursor)nodes.push(action('Load newer windows',true))
  const body=rows.map(row=>{
   const value=row.finalEstimate?.projectedFullUSD
-  return h('tr',{},h('td',{text:`${new Date(row.lastObservedAt).toLocaleString()} – ${new Date(row.nextObservedAt).toLocaleString()}`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'No estimate'}),h('td',{text:known(value)?new Date(row.finalEstimate.observedAt).toLocaleString():row.reason||'—'}),h('td',{class:'num',text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}))
+  const unused=unusedClose(row)
+  const measured=h('td',{class:'num'},h('span',{text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}))
+  if(unused){
+   measured.append(h('span',{class:'wh-unused','data-role':'unused-amount',text:unusedAmountText(unused)}))
+   measured.append(h('span',{class:'wh-unused','data-role':'unused-note',text:`${unusedCloseNote(row)}${unused.lowerBound?' Coverage may be incomplete, so this is a lower bound on the value left unspent.':''}`}))
+  }
+  return h('tr',{},h('td',{text:`${new Date(row.lastObservedAt).toLocaleString()} – ${new Date(row.nextObservedAt).toLocaleString()}`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'No estimate'}),h('td',{text:known(value)?new Date(row.finalEstimate.observedAt).toLocaleString():row.reason||'—'}),measured)
  })
  const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Saved projection'}),h('th',{scope:'col',text:'Estimated at / reason'}),h('th',{scope:'col',class:'num',text:'Measured spend'}))),h('tbody',{},...body))
  const details=h('details',{class:'wh-details'},h('summary',{'data-wh-focus':'details',text:`Window details (${number(rows.length)})`}),h('div',{class:'ledger-wrap'},table))
@@ -2089,7 +2124,38 @@ function windowTileNode(tile){
  const fresh=cards.map(card=>estimateFresh(card.source))
  const badge=fresh.every(Boolean)?{tone:'neutral',text:'Fresh quota'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
  const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID}),h('p',{class:'hint',text:'Current is measured API-equivalent spend; Projected scales that measured spend to a full window by the quota used, falling back to a live or saved projection when there is no measurement. The measured average of closed windows is in the expanded body. Not billed. Expand a window for its saved history.'})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
- return h('section',{class:'panel window-tile','data-provider':tile.providerID},head,h('div',{class:'wh-rows'},...cards.map(windowRowNode)))
+ const rowsNode=h('div',{class:'wh-rows'},...cards.map(windowRowNode))
+ // The unused total reads the loaded closed windows, so it is filled now and refreshed
+ // whenever a page of history lands. With no fixed-budget window it stays empty.
+ const total=h('div',{class:'wh-unused-total'})
+ tile.unusedTotal=total
+ paintUnusedTotal(tile)
+ const node=h('section',{class:'panel window-tile','data-provider':tile.providerID},head,rowsNode,total)
+ node.tileData=tile
+ return node
+}
+// Only fixed-budget windows are totalled: a rolling window carries its leftover forward, so
+// including it would invent waste. The total covers the loaded closed windows, like the average.
+function fixedBudgetUnused(tile){
+ const unused=[]
+ for(const card of tile.windows.values()){
+  if(!fixedBudgetWindow(card.windowName))continue
+  const entry=card.sourceID&&card.windowName?windowHistoryCache.get(historyKey(card.sourceID,card.windowName)):undefined
+  for(const row of entry?.rows||[]){const value=unusedClose(row);if(value)unused.push(value)}
+ }
+ return unused
+}
+function unusedTotalText(tile){
+ const unused=fixedBudgetUnused(tile)
+ if(!unused.length)return undefined
+ const average=unused.reduce((sum,value)=>sum+value.percent,0)/unused.length
+ const usd=unused.reduce((sum,value)=>sum+value.usd,0)
+ const lower=unused.some(value=>value.lowerBound)?' · includes lower bounds':''
+ return `Unused at close: ${number(average)}% average · ≈ USD ${money(usd)} across ${number(unused.length)} fixed-budget window${unused.length===1?'':'s'}${lower}`
+}
+function paintUnusedTotal(tile){
+ const target=tile?.unusedTotal,text=target?unusedTotalText(tile):undefined
+ target?.replaceChildren(...(text?[h('p',{class:'hint','data-role':'unused-total',text})]:[]))
 }
 function paintUsageEstimates(){
  const tiles=providerTiles().map(windowTileNode)
