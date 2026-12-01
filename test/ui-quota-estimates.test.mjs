@@ -240,6 +240,7 @@ const rows = harness => descendants(pane(harness)).filter(node => hasClass(node,
 const rowFor = (harness, sourceID, windowName) => rows(harness)
   .find(node => node.attributes["data-source"] === sourceID && node.attributes["data-window"] === windowName)
 const summaryOf = row => row?.children.find(node => node.tag === "summary")
+const labelOf = row => descendants(summaryOf(row)).find(node => node.tag === "strong")?.textContent
 const roleNodes = (root, role) => descendants(root).filter(node => node.attributes?.["data-role"] === role)
 const figureState = (root, attribute) => descendants(root).find(node => attribute in (node.attributes ?? {}))
 const marksOf = row => descendants(row).filter(node => hasClass(node, "wh-mark"))
@@ -768,7 +769,7 @@ test("the chart plots only saved final estimates, never raw points, observed sub
   const svg = svgOf(row)
   assert.ok(svg, "a saved estimate gives the row a chart")
   const label = svg.attributes["aria-label"]
-  assert.match(label, /^Full-window estimates for Daily on src-a: 1 of 4 loaded closed windows have an estimate/)
+  assert.match(label, /^Full-window estimates for daily on src-a: 1 of 4 loaded closed windows have an estimate/)
   assert.match(label, /USD 76[.,]54/)
   assert.match(label, /Y axis: USD per full window/)
   assert.match(label, /X axis: closed windows, oldest first/)
@@ -859,7 +860,7 @@ test("all-unavailable, empty and unavailable-channel states stay honest", async 
   await settle()
   const emptyRow = rowFor(empty, "src-a", "Daily")
   assert.match(textOf(roleNodes(emptyRow, "average-amount")[0]), /None saved/)
-  assert.match(textOf(emptyRow), /No closed window saved yet\. An estimate is saved here when a Daily window closes\./)
+  assert.match(textOf(emptyRow), /No closed window saved yet\. An estimate is saved here when a daily window closes\./)
 
   const unavailable = await renderHarness({ estimates: true, historyFetch: async () => ({ ok: true, status: 200, json: async () => ({ status: "unavailable" }) }) })
   unavailable.renderSources({ "fixture/prov": sourceFixture(unavailable.clock, { windows: [quotaWindow(unavailable.clock)] }) })
@@ -1122,7 +1123,7 @@ test("row expansion, chart keyboard readout and accessible labels survive a repa
   assert.equal(plot.attributes.role, "group")
   assert.equal(plot.attributes.tabindex, "0")
   assert.equal(plot.attributes["data-wh-focus"], "plot")
-  assert.match(plot.attributes["aria-label"], /Full-window estimate chart for Daily\. Use the left and right arrow keys/)
+  assert.match(plot.attributes["aria-label"], /Full-window estimate chart for daily\. Use the left and right arrow keys/)
   const readout = readoutOf(row)
   assert.equal(readout.attributes["aria-live"], "polite")
   assert.match(textOf(readout), /Window 2 of 2 loaded/)
@@ -1196,7 +1197,7 @@ test("quota tabs, the Usage pane and routing annotations are unchanged", async (
 
   h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock)] }) })
   const usage = h.text("#quota-providers")
-  assert.match(usage, /Daily 42% used/)
+  assert.match(usage, /daily 42% used/)
   assert.match(usage, /Provider reset · /)
   assert.doesNotMatch(usage, /USD|cutoff|Estimate ·/)
 
@@ -1217,19 +1218,6 @@ test("quota tabs, the Usage pane and routing annotations are unchanged", async (
   assert.match(screen, /95% used/)
   assert.doesNotMatch(screen, /95% used · quota fully used/, "95% is not marked limited")
   assert.match(screen, /100% used · quota fully used/, "only 100% is fully used")
-})
-
-test("the pane notes state the retention, non-billed and non-additive limits", async () => {
-  const page = await readPage()
-  const panel = page.slice(page.indexOf('id="quota-panel-estimates"'), page.indexOf('id="quota-estimates"'))
-  assert.match(panel, /informational only/)
-  assert.match(panel, /not a bill/)
-  assert.match(panel, /never add their measured spend together/)
-  assert.match(panel, /not limited to 90 days/)
-  assert.match(panel, /shown as a gap, never as zero/)
-  assert.match(panel, /API-price equivalents/)
-  assert.match(panel, /no historical backfill/)
-  assert.doesNotMatch(panel, /Past windows|over the last 7 window lengths/, "obsolete observation-chart wording is gone")
 })
 
 
@@ -1518,4 +1506,55 @@ test("the tile total sums and averages only qualifying fixed-budget windows and 
   const grown = rowFor(h, "src-a", "Weekly")
   assert.equal(roleNodes(grown, "unused-amount").length, 2, "each qualifying window keeps its own figure")
   assert.equal(textOf(roleNodes(tile, "unused-total")[0]), "Unused at close: 55% average · ≈ USD 5 across 2 fixed-budget windows", "the newly loaded window joins the total, and Daily never does")
+})
+
+test("window labels use one naming scheme while the raw name stays the key", async () => {
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([]) })
+  const cases = [
+    ["primary_5h", "5h"], ["secondary_5h", "5h"], ["5h", "5h"], ["rolling", "5h rolling"],
+    ["secondary_7d", "weekly"], ["primary_7d", "weekly"], ["7d", "weekly"], ["weekly", "weekly"],
+    ["monthly", "monthly"], ["30d", "monthly"], ["daily", "daily"], ["1d", "daily"],
+    ["Requests", "Requests"],
+  ]
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, {
+    windows: cases.map(([name], index) => quotaWindow(h.clock, name, { percent: 10 + index })),
+  }) })
+  await settle()
+  assert.equal(rows(h).length, cases.length, "each raw name keeps its own row")
+  for (const [raw, label] of cases) {
+    const row = rowFor(h, "src-a", raw)
+    assert.ok(row, `data-window keeps the raw name: ${raw}`)
+    assert.equal(labelOf(row), label, `${raw} is shown as ${label}`)
+  }
+  assert.deepEqual(
+    h.windowsRequests().map(request => new URL(request.url, "http://local").searchParams.get("windowName")).sort(),
+    cases.map(([raw]) => raw).sort(),
+    "history requests still send the raw name",
+  )
+  assert.match(h.text("#quota-providers"), /5h rolling 13% used/, "the Usage pane reads the same scheme")
+
+  const rolling = rowFor(h, "src-a", "rolling")
+  openRow(rolling)
+  assert.match(textOf(rolling), /window rolling · 13% used/, "the expanded body keeps the provider's own wording")
+  assert.doesNotMatch(textOf(summaryOf(rolling)), /window rolling/, "the collapsed row does not repeat the raw name")
+  assert.match(textOf(summaryOf(rolling)), /5h rolling/, "the collapsed row shows the label")
+})
+
+test("5h and rolling on one provider read differently and expand independently", async () => {
+  const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([]) })
+  const windows = [quotaWindow(h.clock, "5h", { percent: 30 }), quotaWindow(h.clock, "rolling", { percent: 12 })]
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows }) })
+  await settle()
+  const five = rowFor(h, "src-a", "5h")
+  const rolling = rowFor(h, "src-a", "rolling")
+  assert.ok(five && rolling, "two raw names, two rows")
+  assert.equal(labelOf(five), "5h")
+  assert.equal(labelOf(rolling), "5h rolling")
+  assert.equal(five.attributes["data-window"], "5h", "the row keeps its raw key")
+  assert.equal(rolling.attributes["data-window"], "rolling", "the row keeps its raw key")
+  openRow(five)
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows }) })
+  assert.equal(rowFor(h, "src-a", "5h").open, true, "the 5h row stays open")
+  assert.equal(rowFor(h, "src-a", "rolling").open, false, "the 5h rolling row stays shut")
+  assert.match(h.text("#quota-providers"), /5h rolling 12% used/)
 })

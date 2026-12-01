@@ -396,13 +396,17 @@ test("weighted-priority preview survives huge finite weights without overflowing
   assert.deepEqual(shareCells("#routing-groups"), ["—", "100%"], "an infinite product is dropped, as the router does")
 })
 
-test("static wiring: both strategy selects and the page note carry the strategies; no network calls", async () => {
+test("static wiring: both strategy selects and the strategy cards carry the strategies; no network calls", async () => {
   const page = await readPage()
   assert.equal(page.split("value:'weighted-pace',text:'Weighted pace'").length - 1, 2, "slot control and plan pick select both list it")
   assert.equal(page.split("value:'weighted-priority',text:'Weighted by headroom and priority'").length - 1, 2)
   assert.equal(page.split("value:'window-protection',text:'Window protection'").length - 1, 2)
-  assert.match(page, /Weighted pace draws assignments in proportion to the square root of remaining headroom/)
-  assert.match(page, /window protection ranks by sustainable pace times a risk factor/i)
+  assert.match(page, /id="routing-panel-strategies"[^>]*>\s*<div id="routing-strategies"/, "strategies pane opens straight into the cards")
+  assert.match(page, /id="routing-panel-categories"[^>]*>\s*<fieldset id="category-fields"/, "categories pane opens straight into the category fields")
+  assert.doesNotMatch(page, /Each category orders its own models with the strategy it names/)
+  assert.doesNotMatch(page, /Row one is the next pick/)
+  assert.doesNotMatch(page, /#routing-panel-(strategies|categories) \.note/, "the pane note rule is gone with its notes")
+  assert.doesNotMatch(page, /Weighted pace draws assignments in proportion to the square root of remaining headroom/)
   assert.doesNotMatch(page, /Share is how the traffic splits/)
   const h = await routingHarness()
   h.run(`saved={categories:{}};usageData=[];paintRouting()`)

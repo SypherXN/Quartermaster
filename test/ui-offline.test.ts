@@ -83,18 +83,18 @@ test("brand uses a decorative supply chest beside the readable wordmark", async 
   assert.match(brand, /<\/svg><\/span>Quartermaster$/)
 })
 
-test("report viewer uses only the opt-in same-origin report endpoint", async () => {
+test("dashboard uses only opt-in same-origin endpoints", async () => {
   const page = await readPage("index.html")
-  assert.match(page, /type="file"/)
-  assert.match(page, /file\.text\(\)/)
-  assert.match(page, /apiVersion!==1/)
-  assert.match(page, /status!=='ok'/)
+  assert.doesNotMatch(page, /type="file"/)
+  assert.doesNotMatch(page, /file\.text\(\)/)
+  assert.doesNotMatch(page, /data\.apiVersion!==1/)
+  assert.doesNotMatch(page, /data\.status!=='ok'/)
   assert.doesNotMatch(page, /pre\.textContent=JSON\.stringify/)
-  assert.match(page, /id="live"/)
-  assert.match(page, /fetch\('\/api\/report',\{cache:'no-store',credentials:'same-origin'\}\)/)
+  assert.doesNotMatch(page, /id="live"/)
+  assert.doesNotMatch(page, /\/api\/report/)
   assert.match(page, /fetch\('\/api\/options',\{cache:'no-store',credentials:'same-origin'\}\)/)
   assert.match(page, /fetch\('\/api\/options',\{method:'POST'/)
-  assert.match(page, /token server-side/)
+  assert.doesNotMatch(page, /token server-side/)
   assert.match(page, /Plans/)
   assert.match(page, /Observed tokens/)
   assert.match(page, /label for="plans"/)
@@ -105,7 +105,7 @@ test("report viewer uses only the opt-in same-origin report endpoint", async () 
   assert.match(page, /current session is unchanged/)
   assert.doesNotMatch(page, /password|OPENCODE_TOKEN/)
   assert.doesNotMatch(page, /\b(?:XMLHttpRequest|WebSocket|EventSource)\b/)
-  assert.doesNotMatch(page, /fetch\((?!['`]\/api\/(?:report|options|dashboard|providers))/)
+  assert.doesNotMatch(page, /fetch\((?!['`]\/api\/(?:quota-history|options|dashboard|providers))/)
 })
 
 test("assignment editor locks pending loads and saves, then restores Cancel on success or failure", async () => {
@@ -311,7 +311,7 @@ test("usage distinguishes partial telemetry, stale quota resets, and QM cooldown
       cooldownsKnown: true, cooldowns: [{ modelID: "fixture/model", until: 1780000060000 }] }],
   }
   const { context, text } = await dashboardContext({ fixture: JSON.stringify(fixture) })
-  runInContext("const f=JSON.parse(fixture);usageData=f.usage;render(f.report)", context)
+  runInContext("const f=JSON.parse(fixture);renderDashboard({report:f.report});usageData=f.usage;paintUsage()", context)
   const usage = text("#quota-providers")
   assert.doesNotMatch(usage, /1,400|unknown token counts|Quartermaster cooldowns|fixture\/model/)
   assert.match(usage, /Stale quota/)
@@ -335,7 +335,9 @@ test("dashboard has four accessible hash views and no automatic network or unsaf
   assert.match(page, /function renderDashboard/)
   assert.match(page, /function renderCatalog/)
   assert.match(page, /Skip to content/)
-  assert.doesNotMatch(page, /innerHTML|setInterval|https?:\/\/|<script[^>]+src=/)
+  assert.doesNotMatch(page, /innerHTML|<script[^>]+src=/)
+  assert.doesNotMatch(page, /https?:\/\/(?!www\.w3\.org\/2000\/svg)/)
+  assert.doesNotMatch(page, /\b(?:XMLHttpRequest|WebSocket|EventSource)\b/)
 })
 
 test("catalog adapter keeps exact variant names and does not invent effort", async () => {
@@ -386,9 +388,9 @@ test("dashboard adapter maps quota windows separately from cooldowns and omits u
   assert.doesNotMatch(text("#quota-providers"), /\d+%/)
 })
 
-test("report:null clears old imported telemetry but preserves current status plans and project", async () => {
+test("report:null clears older telemetry but preserves current status plans and project", async () => {
   const { context, text } = await dashboardContext()
-  runInContext(`render({apiVersion:1,status:'ok',projectID:'old-import',generatedAt:1780000000000,totals:{records:9,observedTokens:987654,unknownTokenRecords:0},costs:{currencies:[{currency:'USD',estimatedAmount:42}]},plans:{old:['old/model']}})`, context)
+  runInContext(`renderDashboard({report:{apiVersion:1,status:'ok',projectID:'old-import',generatedAt:1780000000000,totals:{records:9,observedTokens:987654,unknownTokenRecords:0},costs:{currencies:[{currency:'USD',estimatedAmount:42}]},plans:{old:['old/model']}}})`, context)
   runInContext(`renderDashboard({apiVersion:1,projectID:'current-project',generatedAt:1780003600000,plans:{current:[{providerID:'fixture',modelID:'primary',variant:'Exact High'}]},agents:{reviewer:'current'},workTypes:{review:'current'},availability:{status:'ok',sources:{fixture:{availability:'available',stale:false,checkedAt:1780000000000,windows:[{name:'Session',usedPercent:23,resetsAt:null}]}}},report:null,reportError:'Telemetry reporting is unsupported by this host.',cooldowns:[]})`, context)
   assert.equal(runInContext("currentReport", context), null)
   assert.match(text("#project-label"), /current-project/)
@@ -398,7 +400,7 @@ test("report:null clears old imported telemetry but preserves current status pla
   assert.doesNotMatch(text("#overview-plans"), /old\/model/)
   assert.match(text("#overview-stats"), /Observed tokens — Telemetry unavailable/)
   assert.match(text("#overview-stats"), /Routing plans 1/)
-  for (const selector of ["#status", "#overview-attention", "#dashboard-status"]) {
+  for (const selector of ["#status", "#dashboard-status"]) {
     assert.match(text(selector), /unsupported by this host/)
   }
   assert.match(text("#quota-providers"), /23% used/)
