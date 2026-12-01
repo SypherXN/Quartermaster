@@ -66,7 +66,7 @@ export const QUARTERMASTER_RPC = Rpc.define({
     status: { input: object({}), output },
     quotaHistory: {
       input: object({
-        kind: { type: "string", enum: ["points", "windows"] },
+        kind: { type: "string", enum: ["points", "windows", "model-rates"] },
         sourceID: string,
         windowName: string,
         from: { type: "integer", minimum: 0 },
@@ -560,6 +560,30 @@ export async function registerQuartermasterRpc(
       } : status
     },
     async quotaHistory(input, call) {
+      // The model-rate analysis is a separate, additive view over one series. It
+      // takes no paging parameters and returns no points.
+      if (isRecord(input) && input.kind === "model-rates") {
+        for (const key of Object.keys(input)) {
+          if (!["kind", "sourceID", "windowName"].includes(key)) {
+            throw call.error("invalid_input", "Invalid quota history query.", { path: key, message: "unknown field" })
+          }
+        }
+        const sourceID = input.sourceID
+        const windowName = input.windowName
+        for (const [field, value] of [["sourceID", sourceID], ["windowName", windowName]] as const) {
+          if (typeof value !== "string" || !value.trim() || value.length > 128) {
+            throw call.error("invalid_input", "Invalid quota history query.", {
+              path: field, message: "expected a non-empty string up to 128 characters",
+            })
+          }
+        }
+        if (!routing || typeof routing.quotaModelRates !== "function") {
+          return { apiVersion: QUARTERMASTER_API_VERSION, status: "unavailable", reason: "not-configured" }
+        }
+        const result = await routing.quotaModelRates(sourceID as string, windowName as string)
+        call.signal.throwIfAborted()
+        return { apiVersion: QUARTERMASTER_API_VERSION, ...result }
+      }
       const parsed = quotaHistoryQueryFromInput(input)
       if (!parsed.ok) {
         throw call.error("invalid_input", "Invalid quota history query.", { path: parsed.path, message: parsed.message })

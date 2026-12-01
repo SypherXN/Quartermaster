@@ -24,6 +24,12 @@ import type { UsageReadResult, UsageSourceID, UsageWindow, UsageWindowState } fr
 export const QUOTA_HISTORY_RETENTION_MS = 90 * 86_400_000
 export const QUOTA_HISTORY_MAX_PAGE = 1_000
 export const QUOTA_HISTORY_DEFAULT_LIMIT = 200
+/**
+ * Bound on the raw points one on-demand model-rate analysis loads. Raw points
+ * older than the 90-day retention are already folded away, so this only caps an
+ * unusually dense series; the newest points are kept first.
+ */
+export const QUOTA_MODEL_RATES_MAX_POINTS = 5_000
 const MAX_TEXT = 128
 const MAX_CATALOG_CURSOR = 4_096
 const HOUR_MS = 3_600_000
@@ -1013,6 +1019,43 @@ export class QuotaHistory {
         status: "ok", catalog: [], points: page, nextCursor,
         nextCatalogCursor: null, cumulative, metadata,
         ...(savedEstimate === undefined ? {} : { savedEstimate }),
+      }
+    })
+  }
+
+  /**
+   * Raw points of one series, oldest first, for the on-demand model-rate
+   * analysis. Read-only: no fold, no repair, no write. When a dense series
+   * exceeds QUOTA_MODEL_RATES_MAX_POINTS, the newest points win, because the
+   * analysis is about the recent plan, not the oldest retained rows. Undefined
+   * when the storage cannot be scanned, so the caller can report it unavailable
+   * rather than show an empty analysis.
+   */
+  pointsFor(sourceID: string, windowName: string): Promise<QuotaHistoryPoint[] | undefined> {
+    if (!this.readable()) return Promise.resolve(undefined)
+    return this.serialize(async () => {
+      try {
+        const points: QuotaHistoryPoint[] = []
+        const prefix = pointPrefix(sourceID, windowName)
+        let after: string | undefined
+        while (true) {
+          const page = await this.scanPage(prefix, after)
+          for (const entry of page.entries) {
+            const point = asPoint(entry.value)
+            if (!point || entry.key !== pointKey(point.sourceID, point.windowName, point.observedAt)) continue
+            if (point.sourceID !== sourceID || point.windowName !== windowName) continue
+            points.push(point)
+          }
+          if (points.length > QUOTA_MODEL_RATES_MAX_POINTS) {
+            points.splice(0, points.length - QUOTA_MODEL_RATES_MAX_POINTS)
+          }
+          if (!page.next || page.next === after) break
+          after = page.next
+          await yieldToHost()
+        }
+        return points.sort((left, right) => left.observedAt - right.observedAt)
+      } catch {
+        return undefined
       }
     })
   }

@@ -333,3 +333,52 @@ test("quota history passes measured spend through and drops only a malformed blo
   assert.equal(windows.windows[1].lastObservedAt, 2_000)
   assert.equal(windows.dropped, 0, "an optional measured block never counts as a dropped row")
 })
+
+const rateRow = (over = {}) => ({
+  model: "openai/gpt-6-luna", providerID: "openai", modelID: "gpt-6-luna",
+  points: 30, intervals: 24, days: 5, dollars: 4.5, pricedRecords: 24, unpricedRecords: 0,
+  pointsPerDollar: 6.67, index: 1.6, band: 0.18, suppressedReason: null,
+  tokens: { input: 1_200_000, output: 300_000, reasoning: 40_000, cacheRead: 9_000_000, cacheWrite: 50_000 },
+  nonCacheTokens: 1_540_000, pointsPerMillionNonCacheTokens: 19.48,
+  cycles: [{ cycle: 1, points: 30, index: 1.6 }], cyclesVary: false, ...over,
+})
+const rateAnalysis = (over = {}) => ({
+  sourceID: "codex", windowName: "weekly", guardMs: 120_000,
+  intervals: 42, attributedIntervals: 40, unseenIntervals: 2,
+  eligiblePoints: 54, attributedPoints: 52, unseenPoints: 2, unseenShare: 0.037,
+  coverageProven: true, pooledPoints: 52, pooledDollars: 12.5, pooledPointsPerDollar: 4.16,
+  cycles: 1, cycleSummary: [{ cycle: 1, points: 52, dollars: 12.5, pointsPerDollar: 4.16 }],
+  mixedIntervalsExcluded: 3, mixedPointsExcluded: 5, vetoedIntervals: 0, cutIntervals: 1,
+  models: [rateRow()], ...over,
+})
+
+test("quota efficiency by model crosses the gateway only as a validated analysis", async (t) => {
+  const { get, seen } = await harness(t, { output: { apiVersion: 1, status: "ok", analysis: rateAnalysis({ extra: "drop me" }) } })
+  const response = await get("kind=model-rates&sourceID=codex&windowName=weekly")
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.status, "ok")
+  assert.deepEqual(seen[0], { kind: "model-rates", sourceID: "codex", windowName: "weekly" }, "one series, no paging")
+  assert.equal(body.analysis.models[0].index, 1.6)
+  assert.equal(body.analysis.models[0].tokens.cacheRead, 9_000_000)
+  assert.equal("extra" in body.analysis, false, "unknown analysis fields never cross the gateway")
+  assert.equal("points" in body, false, "this view carries no raw points")
+
+  const paged = await get("kind=model-rates&sourceID=codex&windowName=weekly&limit=5")
+  assert.equal(paged.status, 400, "paging parameters do not apply")
+
+  const malformed = await harness(t, { output: { apiVersion: 1, status: "ok", analysis: { sourceID: "codex" } } })
+  const broken = await malformed.get("kind=model-rates&sourceID=codex&windowName=weekly")
+  assert.equal(broken.status, 502)
+  assert.deepEqual(await broken.json(), { error: "Quota efficiency unavailable" })
+})
+
+test("model-rate allowance provenance survives the gateway only for config and catalog", async (t) => {
+  const models = ["config", "catalog", "default"].map((allocatedCapSource) =>
+    rateRow({ allocatedUSD: 4, allocatedCapUSD: 100, allocatedCapSource }))
+  const { get } = await harness(t, { output: { status: "ok", analysis: rateAnalysis({ sourceID: "go", models }) } })
+  const response = await get("kind=model-rates&sourceID=go&windowName=weekly")
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.deepEqual(body.analysis.models.map((row) => row.allocatedCapSource), ["config", "catalog", null])
+})

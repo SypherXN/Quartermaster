@@ -233,7 +233,7 @@ test("allows no bindings and accepts custom durations", () => {
     plans: {}, categories: {}, agents: {}, workTypes: {}, usageSources: {}, quotaExemptModels: [], exclusiveModels: [], sharedRateLimits: [],
     probeRateLimits: [], probeIntervalMs: 300_000, probeMaxBackoffMs: 1_800_000,
     providerCooldownMs: 300_000, localHealthTimeoutMs: 2_000, localEndpoints: {}, fetchApiPrices: true,
-    ignoredProjectDirectories: [], providerPriority: [],
+    ignoredProjectDirectories: [], providerPriority: [], planAllowances: undefined, goAllowanceTier: undefined,
   })
   assert.equal(parseConfig({ providerCooldownMs: 30, localHealthTimeoutMs: 50 }).providerCooldownMs, 30)
 })
@@ -389,6 +389,39 @@ test("parses an optional exclusive model list", () => {
   assert.throws(() => parseConfig({ exclusiveModels: [" p/m"] }), /without surrounding whitespace/)
   assert.throws(() => parseConfig({ exclusiveModels: ["p/m", "p/m"] }), /duplicate exclusive model/)
   assert.throws(() => parseConfig({ exclusiveModels: "p/m" }), /exclusiveModels: expected an array/)
+})
+
+test("parses optional monthly allowance caps and names an invalid key", () => {
+  assert.equal(parseConfig({}).planAllowances, undefined, "absent means no caps configured")
+  assert.deepEqual(parseConfig({ planAllowances: { "opencode-go/deepseek-v4.1-flash": 100 } }).planAllowances, {
+    "opencode-go/deepseek-v4.1-flash": 100,
+  })
+  // Like every other map option, a repeated key is already resolved by the object.
+  assert.deepEqual(parseConfig({ planAllowances: Object.assign({}, { "p/m": 10 }, { "p/m": 20 }) }).planAllowances, { "p/m": 20 })
+  assert.throws(() => parseConfig({ planAllowances: [] }), /planAllowances: expected an object/)
+  assert.throws(() => parseConfig({ planAllowances: { "": 100 } }), /planAllowances\.: expected a non-empty string/)
+  assert.throws(() => parseConfig({ planAllowances: { " p/m": 100 } }), /planAllowances\. p\/m: expected a non-empty string without surrounding whitespace/)
+  assert.throws(() => parseConfig({ planAllowances: { pm: 100 } }), /planAllowances\.pm: expected providerID\/modelID/)
+  for (const amount of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, "100"]) {
+    assert.throws(
+      () => parseConfig({ planAllowances: { "p/m": amount } }),
+      /planAllowances\.p\/m: expected a positive dollar amount/,
+      String(amount),
+    )
+  }
+})
+
+test("Go allowance tier is explicit and omitted settings clear previously adopted allowances", () => {
+  for (const tier of ["go", "go-plus", "go-teams"]) {
+    assert.equal(parseConfig({ goAllowanceTier: tier }).goAllowanceTier, tier)
+  }
+  for (const tier of [null, "", "GO", " go", "go-team", true, ["go"]]) {
+    assert.throws(() => parseConfig({ goAllowanceTier: tier }), /goAllowanceTier: expected one of/)
+  }
+  const config = parseConfig({ goAllowanceTier: "go-plus", planAllowances: { "opencode-go/model-a": 100 } })
+  Object.assign(config, parseConfig({}))
+  assert.equal(config.goAllowanceTier, undefined)
+  assert.equal(config.planAllowances, undefined)
 })
 
 test("fetches first-party API prices by default and can be disabled", () => {

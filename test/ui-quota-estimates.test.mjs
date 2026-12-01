@@ -123,7 +123,7 @@ const okPage = (windows, nextCursor = null, extra = {}) => ({
 })
 const httpFailure = status => ({ ok: false, status, json: async () => ({ error: "Quota history unavailable" }) })
 
-async function renderHarness({ historyFetch, estimates = false } = {}) {
+async function renderHarness({ historyFetch, estimates = false, modelRatesFetch, optionsFetch } = {}) {
   const page = await readPage()
   const script = page.match(/<script>([\s\S]*?)<\/script>/)?.[1]
   assert.ok(script, "the page keeps exactly one inline script")
@@ -145,6 +145,8 @@ async function renderHarness({ historyFetch, estimates = false } = {}) {
     fetch(url, options = {}) {
       const target = String(url)
       requests.push({ url: target, options })
+      if (target === "/api/options" && optionsFetch) return optionsFetch(target, options)
+      if (target.includes("kind=model-rates")) return modelRatesFetch ? modelRatesFetch(target, options) : new Promise(() => {})
       if (!target.includes("kind=windows")) return new Promise(() => {})
       return historyFetch ? historyFetch(target, options) : new Promise(() => {})
     },
@@ -1557,4 +1559,340 @@ test("5h and rolling on one provider read differently and expand independently",
   assert.equal(rowFor(h, "src-a", "5h").open, true, "the 5h row stays open")
   assert.equal(rowFor(h, "src-a", "rolling").open, false, "the 5h rolling row stays shut")
   assert.match(h.text("#quota-providers"), /5h rolling 12% used/)
+})
+
+// --- Quota efficiency by model -------------------------------------------------
+// The section lives on the Quota Usage pane, stays collapsed, and computes only
+// when expanded. These checks assert what the pane shows, not helper names.
+
+const modelRateSection = (h) => descendants(h.nodes.get("#quota-providers")).find(node => hasClass(node, "model-rates"))
+const openModelRateSection = (section) => {
+  section.open = true
+  section.handlers.toggle?.()
+}
+const modelRatesPage = (analysis) => ({ ok: true, status: 200, json: async () => ({ status: "ok", analysis }) })
+const ratesAnalysis = (over = {}) => ({
+  sourceID: "src-a", windowName: "weekly", guardMs: 120000,
+  intervals: 42, attributedIntervals: 40, unseenIntervals: 2,
+  eligiblePoints: 54, attributedPoints: 52, unseenPoints: 2, unseenShare: 0.037,
+  coverageProven: true, pooledPoints: 52, pooledDollars: 12.5, pooledPointsPerDollar: 4.16,
+  cycles: 2,
+  cycleSummary: [
+    { cycle: 1, points: 20, dollars: 5, pointsPerDollar: 4 },
+    { cycle: 2, points: 32, dollars: 7.5, pointsPerDollar: 4.27 },
+  ],
+  mixedIntervalsExcluded: 3, mixedPointsExcluded: 5, vetoedIntervals: 0, cutIntervals: 1,
+  models: [{
+    model: "openai/gpt-6-luna", providerID: "openai", modelID: "gpt-6-luna",
+    points: 30, intervals: 24, days: 5, dollars: 4.5, pricedRecords: 24, unpricedRecords: 0,
+    pointsPerDollar: 6.67, index: 1.6, band: 0.18, suppressedReason: null,
+    tokens: { input: 1200000, output: 300000, reasoning: 40000, cacheRead: 9000000, cacheWrite: 50000 },
+    nonCacheTokens: 1540000, pointsPerMillionNonCacheTokens: 19.48,
+    cycles: [{ cycle: 1, points: 12, index: 1.4 }, { cycle: 2, points: 18, index: 1.8 }], cyclesVary: false,
+  }],
+  ...over,
+})
+
+test("the quota efficiency section stays collapsed until expanded, then shows the index", async () => {
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
+  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
+  h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
+  await settle()
+
+  const section = modelRateSection(h)
+  assert.ok(section, "the usage card carries the collapsed section")
+  assert.equal(section.open, false, "it starts collapsed")
+  assert.equal(h.requests.filter(request => request.url.includes("kind=model-rates")).length, 0, "nothing is computed before expanding")
+  assert.match(textOf(section), /Quota efficiency by model/)
+
+  openModelRateSection(section)
+  await settle()
+
+  const requests = h.requests.filter(request => request.url.includes("kind=model-rates"))
+  assert.equal(requests.length, 1, "one analysis for the one window")
+  const query = new URL(requests[0].url, "http://local").searchParams
+  assert.equal(query.get("sourceID"), "src-a")
+  assert.equal(query.get("windowName"), "weekly")
+
+  const text = textOf(section)
+  assert.match(text, /Pooled 4[.,]?16 quota points per \$1 API-equivalent over 42 eligible intervals/)
+  assert.match(text, /1[.,]?6× API-equivalent ± 0[.,]?18/)
+  assert.match(text, /30 pts/)
+  assert.match(text, /19[.,]?48 pts \/ M non-cache tokens/)
+  assert.match(text, /5 points excluded as mixed/)
+  assert.match(text, /cache read/)
+  assert.match(text, /cycle 1: 1[.,]?4×/)
+  assert.match(text, /cycle 2: 1[.,]?8×/)
+  assert.doesNotMatch(text, /differ by more than 2×/)
+  assert.doesNotMatch(text, /undefined/)
+})
+
+const allModelRateSections = (h) => descendants(h.nodes.get("#quota-providers")).filter(node => hasClass(node, "model-rates"))
+const rateRequests = (h) => h.requests.filter(request => request.url.includes("kind=model-rates"))
+
+test("an expanded quota efficiency section survives a repaint without refetching", async () => {
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
+  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
+  const payload = () => ({
+    "one/provider": sourceFixture(h.clock, { sourceID: "src-a", windows }),
+    "other/provider": sourceFixture(h.clock, { sourceID: "src-b", windows }),
+  })
+  h.renderSources(payload())
+  await settle()
+  openModelRateSection(allModelRateSections(h)[0])
+  await settle()
+  assert.equal(rateRequests(h).length, 1)
+
+  h.renderSources(payload())
+  await settle()
+  const [first, second] = allModelRateSections(h)
+  assert.equal(first.open, true, "the expanded section is still expanded after the repaint")
+  assert.equal(second.open, false, "a different source stays collapsed")
+  assert.equal(rateRequests(h).length, 1, "the cached analysis is reused, no second fetch")
+  assert.match(textOf(first), /Pooled 4[.,]?16 quota points per \$1/, "the figures are re-rendered from the cache")
+
+  first.open = false
+  first.handlers.toggle?.()
+  h.renderSources(payload())
+  assert.equal(allModelRateSections(h)[0].open, false, "a section the user closed stays closed")
+})
+
+test("a vanished quota efficiency key is dropped quietly", async () => {
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
+  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
+  const withSource = () => ({ openai: sourceFixture(h.clock, { sourceID: "src-a", windows }) })
+  h.renderSources(withSource())
+  await settle()
+  openModelRateSection(modelRateSection(h))
+  await settle()
+
+  assert.doesNotThrow(() => h.renderSources({}), "the provider is gone")
+  await settle()
+  assert.equal(allModelRateSections(h).length, 0)
+
+  h.renderSources(withSource())
+  await settle()
+  assert.equal(modelRateSection(h).open, false, "the stale open state was dropped, not resurrected")
+})
+
+test("unproven coverage hides the index but keeps the points and tokens", async () => {
+  const hidden = ratesAnalysis({
+    coverageProven: false, unseenShare: 0.2, unseenPoints: 4, eligiblePoints: 20,
+    models: [{
+      ...ratesAnalysis().models[0], index: null, band: null,
+      suppressedReason: "Coverage unproven: 20% of eligible quota points had no usage records (limit 10%).",
+    }],
+  })
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(hidden) })
+  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
+  h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
+  await settle()
+
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+
+  const text = textOf(section)
+  assert.match(text, /Coverage unproven: 20% of eligible quota points had no usage records/)
+  assert.match(text, /Indices hidden/)
+  assert.doesNotMatch(text, /× API-equivalent/, "no index is rendered while coverage is unproven")
+  assert.match(text, /30 pts/, "quota points still show")
+  assert.match(text, /M non-cache tokens/, "the token columns still show")
+})
+
+test("the per-model API price comparison shows beside a gated index and never invents an unpriced value", async () => {
+  const base = ratesAnalysis().models[0]
+  const analysis = ratesAnalysis({
+    models: [
+      { ...base, model: "openai/gated", points: 35, days: 1, dollars: 3.45, pointsPerDollar: 10.145, index: null, band: null,
+        suppressedReason: "Needs 20 points over 3 days; has 35 points on 1 day." },
+      base,
+      { ...base, model: "openai/unpriced", dollars: null, pointsPerDollar: null, pricedRecords: 0, unpricedRecords: 3, index: null, band: null,
+        suppressedReason: "No frozen API price for some of its records; token counts only." },
+    ],
+  })
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(analysis) })
+  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
+  h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
+  await settle()
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+  const rows = descendants(section).filter(node => node.tag === "tr" && node.parent?.tag === "tbody").map(textOf)
+  const gated = rows.find(row => row.includes("openai/gated"))
+  const passing = rows.find(row => row.includes("openai/gpt-6-luna"))
+  const unpriced = rows.find(row => row.includes("openai/unpriced"))
+  assert.match(gated, /Needs 20 points over 3 days; has 35 points on 1 day\./)
+  assert.match(gated, /≈ 3[.,]45 USD/)
+  assert.match(gated, /10[.,]15 pts \/ \$1/)
+  assert.doesNotMatch(gated, /× API-equivalent/)
+  assert.match(passing, /1[.,]6× API-equivalent ± 0[.,]18/)
+  assert.match(passing, /≈ 4[.,]50 USD/)
+  assert.match(passing, /6[.,]67 pts \/ \$1/)
+  assert.match(unpriced, /No frozen API price for some of its records; token counts only\./)
+  assert.doesNotMatch(unpriced, /USD|pts \/ \$1/)
+  assert.match(textOf(section), /Pooled 4[.,]?16 quota points per \$1 API-equivalent/)
+})
+
+test("computed figures in the quota efficiency pane are rounded for display, never raw floats", async () => {
+  const base = ratesAnalysis().models[0]
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({
+    models: [
+      { ...base, model: "openai/floaty", points: 7.0000000000000036, days: 1, dollars: 3.456, pointsPerDollar: 10.2, index: 1.234, band: 0.187, suppressedReason: null },
+      { ...base, model: "openai/third", points: 12.3456, days: 3, index: 1.1, band: 0.1, suppressedReason: null },
+      { ...base, model: "openai/half", points: 7.5, days: 7, index: null, band: null,
+        suppressedReason: "Needs 20 points over 3 days; has 7.0000000000000036 points on 1 day." },
+    ],
+  })) })
+  h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  await settle()
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+  const text = textOf(section)
+  assert.match(text, /7 pts/, "a float artefact renders as the integer it is")
+  assert.match(text, /7\.5 pts/, "a real decimal is kept")
+  assert.match(text, /12\.3 pts/, "points carry one decimal at most")
+  assert.doesNotMatch(text, /12\.35/)
+  assert.doesNotMatch(text, /7\.0000/, "no long fraction reaches the pane")
+  assert.match(text, /10\.2 pts \/ \$1/, "a rate shows two decimals at most, without a trailing zero")
+  assert.doesNotMatch(text, /10\.20/)
+  assert.match(text, /has 7 points on 1 day\./, "the gateway's gate sentence is rounded too")
+  assert.doesNotMatch(text, /NaN|Infinity/)
+
+  // A percentage keeps one decimal, and a point total that is not finite prints a dash.
+  const wild = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({
+    coverageProven: false, unseenShare: 0.0371, mixedPointsExcluded: 5.250000000000001,
+  })) })
+  wild.renderSources({ openai: sourceFixture(wild.clock, { windows: [{ ...quotaWindow(wild.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  await settle()
+  const wildSection = modelRateSection(wild)
+  openModelRateSection(wildSection)
+  await settle()
+  const wildText = textOf(wildSection)
+  assert.match(wildText, /Coverage unproven: 3\.7% of eligible quota points had no matching usage records/)
+  assert.match(wildText, /5\.3 points excluded as mixed/)
+  assert.doesNotMatch(wildText, /NaN|Infinity/)
+
+  // A share large enough to overflow its percentage is not finite any more: it prints a dash.
+  const overflow = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({ coverageProven: false, unseenShare: 1e307 })) })
+  overflow.renderSources({ openai: sourceFixture(overflow.clock, { windows: [{ ...quotaWindow(overflow.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  await settle()
+  const overflowSection = modelRateSection(overflow)
+  openModelRateSection(overflowSection)
+  await settle()
+  const overflowText = textOf(overflowSection)
+  assert.match(overflowText, /Coverage unproven: —% of eligible quota points/)
+  assert.doesNotMatch(overflowText, /NaN|Infinity/)
+})
+
+// --- Allocated dollars of a model's own monthly allowance ---------------------
+const allocatedRow = (over = {}) => ({
+  ...ratesAnalysis().models[0],
+  model: "opencode-go/deepseek-v4.1-flash", providerID: "opencode-go", modelID: "deepseek-v4.1-flash",
+  allocatedUSD: 4.5, allocatedExact: true, allocatedCapUSD: 100, allocatedCapSource: "catalog",
+  ...over,
+})
+const uncappedRow = (over = {}) => ({
+  ...ratesAnalysis().models[0],
+  model: "openai/gpt-6-luna", providerID: "openai", modelID: "gpt-6-luna",
+  allocatedUSD: null, allocatedExact: false, allocatedCapUSD: null, allocatedCapSource: null,
+  ...over,
+})
+const headerCells = section => descendants(section).find(node => node.tag === "tr" && node.parent?.tag === "thead")
+const bodyCells = section => descendants(section).filter(node => node.tag === "tr" && node.parent?.tag === "tbody")
+
+test("the Allocated $ column shows cap-backed dollars and a dash without a cap", async () => {
+  const analysis = ratesAnalysis({ windowName: "monthly", models: [allocatedRow(), uncappedRow()] })
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(analysis) })
+  h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Monthly", { percent: 40 }), name: "monthly" }] }) })
+  await settle()
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+
+  const headers = descendants(headerCells(section)).filter(node => node.tag === "th").map(node => node.textContent)
+  assert.ok(headers.includes("Allocated $"), headers.join(","))
+  const rows = bodyCells(section)
+  const capped = rows.find(row => textOf(row).includes("opencode-go/deepseek-v4.1-flash"))
+  const uncapped = rows.find(row => textOf(row).includes("openai/gpt-6-luna"))
+  assert.match(textOf(capped.children[4]), /≈ 4.50 USD.*Go catalog allowance/)
+  assert.equal(textOf(uncapped.children[4]), "—", "a model without a cap keeps a dash, never a zero")
+  const text = textOf(section)
+  assert.match(text, /retrospective estimate using current monthly allowances/)
+  assert.match(text, /not historical caps\. Manual allowances take precedence/)
+  assert.doesNotMatch(text, /approximate/, "a window's only capped model needs no approximation note")
+})
+
+test("a shared window marks the points split as approximate in the caption", async () => {
+  const analysis = ratesAnalysis({
+    windowName: "weekly",
+    models: [allocatedRow({ allocatedExact: false }), uncappedRow({ allocatedExact: false })],
+  })
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(analysis) })
+  h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  await settle()
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+  assert.match(textOf(section), /The split between models sharing a window is approximate, following quota points\./)
+})
+
+test("the Allocated $ column is left out when no model in the window has a cap", async () => {
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({ models: [uncappedRow()] })) })
+  h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  await settle()
+  const section = modelRateSection(h)
+  openModelRateSection(section)
+  await settle()
+  const headers = descendants(headerCells(section)).filter(node => node.tag === "th").map(node => node.textContent)
+  assert.equal(headers.includes("Allocated $"), false, "no cap means no column")
+  assert.doesNotMatch(textOf(section), /Allocated \$ is a retrospective/)
+})
+
+test("manual and catalog allowance sources are identified per row", async () => {
+  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({ models: [
+    allocatedRow(), allocatedRow({ model: "opencode-go/manual", allocatedCapSource: "config" }),
+  ] })) })
+  h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock), name: "monthly" }] }) })
+  openModelRateSection(modelRateSection(h))
+  await settle()
+  const rows = bodyCells(modelRateSection(h))
+  assert.match(textOf(rows[0].children[4]), /Go catalog allowance/)
+  assert.match(textOf(rows[1].children[4]), /Manual allowance/)
+})
+
+test("saving changed allowances invalidates warm and in-flight efficiency results", async () => {
+  const ctl = controlled()
+  const h = await renderHarness({
+    modelRatesFetch: ctl.handler,
+    optionsFetch: async (_url, options) => ({ ok: true, json: async () => ({ revision: 2, writable: true, options: JSON.parse(options.body).options }) }),
+  })
+  const opts = { plans: {}, agents: {}, workTypes: {}, categories: {}, goAllowanceTier: "go" }
+  h.eval(`saved=${JSON.stringify(opts)};revision=1;canWrite=true;show(saved)`)
+  const source = { openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock), name: "monthly" }] }) }
+  h.renderSources(source)
+  openModelRateSection(modelRateSection(h))
+  await settle()
+  ctl.pages[0].resolve(modelRatesPage(ratesAnalysis({ models: [allocatedRow()] })))
+  await settle()
+  assert.match(textOf(modelRateSection(h)), /4.50 USD/)
+  h.eval("draft.goAllowanceTier='go-plus'")
+  await h.nodes.get("#apply-options").handlers.click()
+  await settle()
+  assert.equal(ctl.pages.length, 2, "a warm cache is replaced after saving")
+  assert.doesNotMatch(textOf(modelRateSection(h)), /4.50 USD/)
+  h.eval("delete draft.goAllowanceTier")
+  await h.nodes.get("#apply-options").handlers.click()
+  await settle()
+  assert.equal(ctl.pages.length, 3, "clearing starts a fresh request")
+  ctl.pages[1].resolve(modelRatesPage(ratesAnalysis({ models: [allocatedRow({ allocatedUSD: 7 })] })))
+  await settle()
+  assert.doesNotMatch(textOf(modelRateSection(h)), /7.00 USD/, "pre-save response cannot paint")
+  ctl.pages[2].resolve(modelRatesPage(ratesAnalysis({ models: [allocatedRow({ allocatedUSD: 9 })] })))
+  await settle()
+  assert.match(textOf(modelRateSection(h)), /9.00 USD/)
+  h.renderSources(source)
+  await settle()
+  assert.match(textOf(modelRateSection(h)), /9.00 USD/, "pre-save response did not restore the cache")
 })

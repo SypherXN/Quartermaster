@@ -83,6 +83,7 @@ export interface PlanCategoryRef {
 }
 
 export type PlanEntry = ModelRef | PlanCategoryRef
+export type GoAllowanceTier = "go" | "go-plus" | "go-teams"
 
 /** Decides a category's member order for one request. */
 export type PlanOrder = (category: CategoryDef) => readonly ModelRef[]
@@ -109,6 +110,13 @@ export interface QuartermasterConfig {
   providerCooldownMs: number
   localHealthTimeoutMs: number
   localEndpoints: Record<string, string>
+  /**
+   * Monthly dollar allowance per "providerID/modelID". Display-only: it feeds the
+   * quota efficiency pane and never routing. Absent means no caps were configured.
+   */
+  planAllowances?: Record<string, number>
+  /** Explicit tier for display-only Go catalog allowances; absent means no catalog caps. */
+  goAllowanceTier?: GoAllowanceTier
   /** Allow the quota valuation to fetch first-party API prices from models.dev (default true). */
   fetchApiPrices: boolean
   /** Directory exclusions for the local dashboard view only; never deletes history. */
@@ -329,6 +337,26 @@ function quotaExemptModels(value: unknown): string[] {
     seen.add(key)
     return id
   })
+}
+
+// Display-only monthly caps. The key is the same "providerID/modelID" the quota
+// efficiency rows use; an invalid key or amount names that key so a typo is easy
+// to find. There is no duplicate check: a JSON object already keeps the last value.
+function planAllowances(value: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [rawKey, raw] of Object.entries(record(value, "planAllowances"))) {
+    const path = `planAllowances.${rawKey}`
+    const key = string(rawKey, path)
+    const split = key.indexOf("/")
+    if (split <= 0 || split === key.length - 1 || /\s/.test(key)) {
+      throw new Error(`${path}: expected providerID/modelID`)
+    }
+    if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+      throw new Error(`${path}: expected a positive dollar amount`)
+    }
+    out[key] = raw
+  }
+  return out
 }
 
 function qualifiedModel(value: unknown, path: string): ModelRef {
@@ -647,7 +675,7 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
   const fields = new Set([
     "plans", "categories", "agents", "workTypes", "usageSources", "quotaExemptModels", "exclusiveModels", "sharedRateLimits", "providerCooldownMs",
     "localHealthTimeoutMs", "localEndpoints", "budgets", "tokenRates", "modules", "probeRateLimits", "probeIntervalMs",
-    "probeMaxBackoffMs", "fetchApiPrices", "ignoredProjectDirectories", "providerPriority",
+    "probeMaxBackoffMs", "fetchApiPrices", "ignoredProjectDirectories", "providerPriority", "planAllowances", "goAllowanceTier",
   ])
   for (const key of Object.keys(options)) {
     if (!fields.has(key)) throw new Error(`options.${key}: unknown field`)
@@ -674,6 +702,11 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
   const probeIntervalMs = duration(options.probeIntervalMs, "probeIntervalMs", DEFAULTS.probeIntervalMs)
   const probeMaxBackoffMs = duration(options.probeMaxBackoffMs, "probeMaxBackoffMs", DEFAULTS.probeMaxBackoffMs)
   const local = options.localEndpoints === undefined ? {} : localEndpoints(options.localEndpoints)
+  const planAllowanceCaps = options.planAllowances === undefined ? undefined : planAllowances(options.planAllowances)
+  const goAllowanceTier = options.goAllowanceTier
+  if (goAllowanceTier !== undefined && goAllowanceTier !== "go" && goAllowanceTier !== "go-plus" && goAllowanceTier !== "go-teams") {
+    throw new Error("goAllowanceTier: expected one of go, go-plus, go-teams")
+  }
   const fetchApiPrices = flag(options.fetchApiPrices, "fetchApiPrices", true)
 
   for (const [agent, plan] of Object.entries(agents)) {
@@ -701,6 +734,9 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
     providerCooldownMs,
     localHealthTimeoutMs: duration(options.localHealthTimeoutMs, "localHealthTimeoutMs", DEFAULTS.localHealthTimeoutMs),
     localEndpoints: local,
+    // Adoption assigns parsed settings in place; an omitted option must clear a previous value.
+    planAllowances: planAllowanceCaps,
+    goAllowanceTier,
     fetchApiPrices,
     ignoredProjectDirectories: options.ignoredProjectDirectories === undefined ? [] : ignoredDirectories(options.ignoredProjectDirectories),
     providerPriority: options.providerPriority === undefined ? [] : providerPriorityList(options.providerPriority),

@@ -325,6 +325,8 @@ details.plan[open]>summary{margin-bottom:18px}
 .settings-fact>span:last-child{margin:0}
 @media(max-width:700px){.module-card>summary,.module-model,.settings-fact{grid-template-columns:1fr}}
 .quota-window+.quota-window{margin-top:18px}
+.model-rates{margin-top:16px}
+.model-rates-body{margin-top:8px}
 
 
 
@@ -516,6 +518,7 @@ details.plan[open]>summary{margin-bottom:18px}
   <div id="limits"></div>
   <div id="ignored-projects"></div>
   <div id="provider-priority"></div>
+  <div id="plan-allowances"></div>
   <div id="budget-readings" class="settings-card"></div>
    </div>
    </div>
@@ -605,8 +608,11 @@ function h(tag,props,...kids){
 }
 function mount(selector,...children){const node=document.querySelector(selector);if(node&&typeof node.replaceChildren==='function')node.replaceChildren(...children)}
 function empty(title,detail){return h('div',{class:'empty'},h('strong',{text:title}),h('span',{text:detail}))}
-function number(value){return typeof value==='number'&&Number.isFinite(value)?value.toLocaleString(undefined,{maximumFractionDigits:2}):'—'}
+function number(value,digits=2){return typeof value==='number'&&Number.isFinite(value)?value.toLocaleString(undefined,{maximumFractionDigits:digits}):'—'}
 function known(value){return typeof value==='number'&&Number.isFinite(value)}
+// A gateway sentence can carry an unrounded total (a points sum). Round it for display only:
+// an over-precise decimal becomes at most one place, and the words around it never change.
+function tidyNumbers(text){return typeof text==='string'?text.replace(/\d+\.\d{3,}/g,raw=>{const value=Number(raw);return Number.isFinite(value)?number(value,1):raw}):text}
 // A positive amount below one cent must not round to a literal "0": zero means exactly zero.
 function money(value){return typeof value==='number'&&Number.isFinite(value)&&value>0&&value<0.01?'<0.01':number(value)}
 function stat(label,value,detail,accent=false){return h('div',{class:`stat${accent?' accent':''}`},h('div',{class:'eyebrow',text:label}),h('div',{class:'number',text:value}),h('p',{text:detail}))}
@@ -1549,9 +1555,170 @@ function estimateFresh(source,now=Date.now()){
   const observedAt=source?epoch(source.observedAt)??epoch(source.checkedAt):undefined
   return source?.stale!==true&&source?.authenticated!==false&&observedAt!==undefined&&observedAt<=now&&now-observedAt<=5*60000
 }
+// On-demand quota efficiency by model. Nothing here runs on a dashboard refresh:
+// each provider card holds a collapsed section, and expanding it fetches one
+// analysis per quota window. The estimator is pure server code; this only renders it.
+const MODEL_RATES_TTL_MS=60000
+const modelRatesCache=new Map()
+let modelRatesGeneration=0
+function modelRatesKey(sourceID,windowName){return JSON.stringify([sourceID,windowName])}
+// The gateway rebuilt a validated view; this only rejects a payload the pane
+// cannot render and never invents a missing number.
+function modelRatesView(raw){
+ const num=value=>known(value)&&value>=0
+ const nullable=value=>value===null||num(value)
+ if(!raw||typeof raw!=='object'||Array.isArray(raw))return null
+ for(const key of ['intervals','attributedIntervals','unseenIntervals','cycles','mixedIntervalsExcluded','vetoedIntervals','cutIntervals','guardMs'])
+  if(!Number.isSafeInteger(raw[key])||raw[key]<0)return null
+ for(const key of ['eligiblePoints','attributedPoints','unseenPoints','pooledPoints','unseenShare','pooledDollars'])
+  if(!num(raw[key]))return null
+ if(typeof raw.coverageProven!=='boolean'||!nullable(raw.pooledPointsPerDollar))return null
+ if(typeof raw.sourceID!=='string'||typeof raw.windowName!=='string'||!Array.isArray(raw.models))return null
+ const models=[]
+ for(const item of raw.models){
+  if(!item||typeof item!=='object'||typeof item.model!=='string'||!num(item.points)||!Number.isSafeInteger(item.days)||
+   !nullable(item.index)||!nullable(item.dollars)||!nullable(item.pointsPerDollar===undefined?null:item.pointsPerDollar)||!nullable(item.band)||!nullable(item.pointsPerMillionNonCacheTokens)||
+   !Number.isSafeInteger(item.nonCacheTokens)||!(item.suppressedReason===null||typeof item.suppressedReason==='string')||
+   !item.tokens||typeof item.tokens!=='object')return null
+  const tokens={}
+  for(const key of ['input','output','reasoning','cacheRead','cacheWrite']){
+   if(!Number.isSafeInteger(item.tokens[key])||item.tokens[key]<0)return null
+   tokens[key]=item.tokens[key]
+  }
+  const cycles=Array.isArray(item.cycles)?item.cycles
+   .filter(entry=>entry&&Number.isSafeInteger(entry.cycle)&&num(entry.points)&&nullable(entry.index))
+   .map(entry=>({cycle:entry.cycle,points:entry.points,index:entry.index})):[]
+  models.push({model:item.model,points:item.points,days:item.days,dollars:item.dollars,pointsPerDollar:item.pointsPerDollar===undefined?null:item.pointsPerDollar,index:item.index,band:item.band,
+   nonCacheTokens:item.nonCacheTokens,pointsPerMillionNonCacheTokens:item.pointsPerMillionNonCacheTokens,
+   suppressedReason:item.suppressedReason,intervals:item.intervals,tokens,cycles,cyclesVary:item.cyclesVary===true,
+   allocatedUSD:known(item.allocatedUSD)&&item.allocatedUSD>0?item.allocatedUSD:null,allocatedExact:item.allocatedExact===true,
+   allocatedCapUSD:known(item.allocatedCapUSD)&&item.allocatedCapUSD>0?item.allocatedCapUSD:null,
+   allocatedCapSource:['config','catalog','default'].includes(item.allocatedCapSource)?item.allocatedCapSource:null})
+ }
+ return {...raw,models}
+}
+function tokenMixText(tokens){
+ const parts=[`in ${number(tokens.input)}`,`out ${number(tokens.output)}`]
+ if(tokens.reasoning)parts.push(`reason ${number(tokens.reasoning)}`)
+ parts.push(`cache read ${number(tokens.cacheRead)}`,`cache write ${number(tokens.cacheWrite)}`)
+ return parts.join(' · ')
+}
+// The index is unitless: it is never a dollar amount of quota.
+function modelRatesIndexText(row){
+ if(!known(row.index))return tidyNumbers(row.suppressedReason)||'Index unavailable'
+ return `${number(row.index)}× API-equivalent${known(row.band)?` ± ${number(row.band)}`:''}`
+}
+// The raw comparison does not depend on the index gate: it needs only a fully
+// priced model. Unpriced models show a dash, never a zero.
+function modelRatesDollarText(row){
+  if(!known(row.dollars)||!(row.dollars>0))return '—'
+  return row.dollars<0.01?'≈ <0.01 USD':`≈ ${row.dollars.toFixed(2)} USD`
+}
+function modelRatesRateText(row){
+  return known(row.pointsPerDollar)?`${number(row.pointsPerDollar)} pts / $1`:'—'
+}
+// Allocated $ is the dollars of this model's own monthly allowance used in this
+// window. Absent caps show a dash; a positive sub-cent share never becomes zero.
+function modelRatesAllocatedText(row){
+  if(!known(row.allocatedUSD)||!(row.allocatedUSD>0))return '—'
+  return row.allocatedUSD<0.01?'≈ <0.01 USD':`≈ ${row.allocatedUSD.toFixed(2)} USD`
+}
+function modelRatesCycleText(row){
+ const indices=(row.cycles||[]).filter(entry=>known(entry.index))
+ if(indices.length<2)return ''
+ const text=indices.map(entry=>`cycle ${entry.cycle}: ${number(entry.index)}×`).join(' · ')
+ return row.cyclesVary?`${text} — cycles differ by more than 2×`:text
+}
+function modelRatesBlock(window,entry){
+ const block=h('div',{class:'quota-window'},h('p',{class:'hint'},h('strong',{text:windowLabel(window.label)||window.name||'Quota window'})))
+ if(entry.error){block.append(h('p',{class:'hint',text:entry.error}));return block}
+ const analysis=entry.analysis
+ if(!analysis){block.append(h('p',{class:'hint',text:'Quota efficiency unavailable.'}));return block}
+ if(!analysis.coverageProven)block.append(h('p',{class:'hint',text:`Coverage unproven: ${number(analysis.unseenShare*100,1)}% of eligible quota points had no matching usage records (limit 10%). Indices hidden.`}))
+ if(analysis.mixedPointsExcluded>0)block.append(h('p',{class:'hint',text:`${number(analysis.mixedPointsExcluded,1)} points excluded as mixed.`}))
+ block.append(h('p',{class:'hint',text:known(analysis.pooledPointsPerDollar)
+  ?`Pooled ${number(analysis.pooledPointsPerDollar)} quota points per $1 API-equivalent over ${number(analysis.intervals)} eligible interval${analysis.intervals===1?'':'s'}.`
+  :'Pooled rate unavailable: no priced intervals in this window.'}))
+ if(!analysis.models.length){block.append(h('p',{class:'hint',text:'No model could be attributed to this window yet.'}));return block}
+ const hasAllocated=analysis.models.some(row=>known(row.allocatedUSD))
+ const approximate=analysis.models.some(row=>known(row.allocatedUSD)&&row.allocatedExact===false)
+ const body=h('tbody')
+ for(const row of analysis.models){
+  const cycleText=modelRatesCycleText(row)
+  body.append(h('tr',{},
+   h('td',{class:'mono',text:row.model}),
+   h('td',{},h('div',{text:modelRatesIndexText(row)}),cycleText?h('div',{class:'hint',text:cycleText}):null),
+   h('td',{class:'mono',text:`${number(row.points,1)} pts`}),
+   h('td',{class:'mono',text:modelRatesDollarText(row)}),
+    hasAllocated?h('td',{class:'mono'},h('div',{text:modelRatesAllocatedText(row)}),
+     known(row.allocatedUSD)&&row.allocatedCapSource?h('div',{class:'hint',text:row.allocatedCapSource==='config'?'Manual allowance':row.allocatedCapSource==='catalog'?'Go catalog allowance':'Legacy default allowance'}):null):null,
+   h('td',{class:'mono',text:modelRatesRateText(row)}),
+   h('td',{},h('div',{text:known(row.pointsPerMillionNonCacheTokens)?`${number(row.pointsPerMillionNonCacheTokens)} pts / M non-cache tokens`:'—'}),
+    h('div',{class:'hint',text:tokenMixText(row.tokens)}))))
+ }
+ const caption=`Quota efficiency by model for ${windowLabel(window.label)||window.name}: an index above 1 means the subscription charges this model more than API pricing implies, relative to the other models on this plan. Quota pts / $1 is quota points per API-equivalent dollar, not a dollar value of quota; compare it with the pooled line above.`+
+    (hasAllocated?` Allocated $ is a retrospective estimate using current monthly allowances from Settings or the public Go catalog for the selected tier, not historical caps. Manual allowances take precedence.`:'')+
+  (approximate?` The split between models sharing a window is approximate, following quota points.`:'')
+ block.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
+  h('caption',{class:'hint',text:caption}),
+  h('thead',{},h('tr',{},h('th',{text:'Model'}),h('th',{text:'Index'}),h('th',{text:'Quota points'}),h('th',{text:'API-equivalent $'}),hasAllocated?h('th',{text:'Allocated $'}):null,h('th',{text:'Quota pts / $1'}),h('th',{text:'Secondary rate'}))),
+  body)))
+ return block
+}
+async function modelRatesWindow(sourceID,windowName){
+ const key=modelRatesKey(sourceID,windowName)
+ const cached=modelRatesCache.get(key)
+ if(cached&&Date.now()-cached.at<MODEL_RATES_TTL_MS)return cached
+ const generation=modelRatesGeneration
+ const entry={at:Date.now(),analysis:null,error:null}
+ try{
+  const query=`kind=model-rates&sourceID=${encodeURIComponent(sourceID)}&windowName=${encodeURIComponent(windowName)}`
+  const response=await fetch(`/api/quota-history?${query}`,{cache:'no-store',credentials:'same-origin'})
+  const payload=await response.json().catch(()=>null)
+  const analysis=response.ok&&payload?.status==='ok'?modelRatesView(payload.analysis):null
+  if(analysis)entry.analysis=analysis
+  else entry.error=payload&&typeof payload.error==='string'?payload.error:'Quota efficiency unavailable.'
+ }catch{entry.error='Quota efficiency unavailable.'}
+  if(generation===modelRatesGeneration)modelRatesCache.set(key,entry)
+ return entry
+}
+async function loadModelRates(source,body){
+  const generation=modelRatesGeneration
+ const windows=(source.windows||[]).filter(window=>typeof window.name==='string'&&window.name)
+ if(!windows.length){body.replaceChildren(h('p',{class:'hint',text:'No quota window to analyse.'}));return}
+ body.replaceChildren(h('p',{class:'hint',text:'Reading archived quota observations…'}))
+ const entries=await Promise.all(windows.map(window=>modelRatesWindow(source.sourceID,window.name)))
+  if(generation!==modelRatesGeneration||body.isConnected===false)return
+ body.replaceChildren(...entries.map((entry,index)=>modelRatesBlock(windows[index],entry)))
+}
+// Open state survives the ~30 s repaint: in-memory, keyed by provider + usage source
+// (the section is one per source; its window blocks have no separate open state).
+const modelRatesOpen=new Set()
+function modelRatesOpenKey(source){return JSON.stringify([source.providerID,source.sourceID])}
+function modelRatesSection(source){
+ const openKey=modelRatesOpenKey(source)
+ const details=h('details',{class:'wh-details model-rates'})
+ details.append(h('summary',{},h('strong',{text:'Quota efficiency by model'}),h('span',{class:'hint',text:' · compares the plan against API pricing'})))
+ const body=h('div',{class:'model-rates-body'},h('p',{class:'hint',text:'Expand to compute from archived quota observations and frozen API prices.'}))
+ details.append(body)
+ let loading=false
+ const load=async()=>{
+  if(loading)return
+  loading=true
+  try{await loadModelRates(source,body)}finally{loading=false}
+ }
+ details.addEventListener('toggle',()=>{
+  if(details.open){modelRatesOpen.add(openKey);void load()}
+  else modelRatesOpen.delete(openKey)
+ })
+ if(modelRatesOpen.has(openKey)){details.open=true;void load()}
+ return details
+}
 function paintUsage(){
  const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID)
  const cards=[]
+ const liveRateKeys=new Set(sources.filter(item=>item.sourceID&&item.windows?.length).map(modelRatesOpenKey))
+ for(const key of [...modelRatesOpen])if(!liveRateKeys.has(key))modelRatesOpen.delete(key)
  for(const source of sources){
   const id=source.providerID
   const provider=catalogData?.providers.find(item=>item.id===id)
@@ -1577,6 +1744,7 @@ function paintUsage(){
    if(source.sourceID)quota.append(h('p',{class:'time',text:`Usage source · ${source.sourceID}`}))
    if(source.observedAt)quota.append(h('p',{class:'time',text:`Quota observed · ${timeText(source.observedAt)}${source.stale?' · STALE — cached reading; workspace refresh may return the same observation':''}`}))
    card.append(quota)
+   if(source.sourceID&&source.windows?.length)card.append(modelRatesSection(source))
   cards.push(card)
  }
  mount('#quota-providers',...(cards.length?cards:[empty('No quota snapshot yet.','Open this page through the local gateway, or refresh quota. Missing windows stay unknown.')]))
@@ -2511,7 +2679,7 @@ function usageWindows(windows){
     const resetsAt=epoch(item?.resetsAt)
     const estimate=usageEstimate(item)
     const apiValue=usageApiValue(item)
-    return {label:typeof item?.label==='string'?item.label:typeof item?.name==='string'?item.name:'Quota window',...(percent===undefined?{}:{percent}),...(resetsAt===undefined?{}:{resetsAt}),...(item?.resetEstimated===true?{resetEstimated:true}:{}),...(windowRowClock(item?.instanceAnchorAt)?{instanceAnchorAt:item.instanceAnchorAt}:{}),...(finite(item?.used)!==undefined?{used:item.used}:{}),...(finite(item?.remaining)!==undefined?{remaining:item.remaining}:{}),...(finite(item?.limit)!==undefined?{limit:item.limit}:{}),...(typeof item?.unit==='string'?{unit:item.unit}:{}),...(typeof item?.state==='string'?{state:item.state}:{}),...(estimate?{estimate}:{}),...(apiValue?{apiValue}:{})}
+    return {label:typeof item?.label==='string'?item.label:typeof item?.name==='string'?item.name:'Quota window',...(typeof item?.name==='string'?{name:item.name}:{}),...(percent===undefined?{}:{percent}),...(resetsAt===undefined?{}:{resetsAt}),...(item?.resetEstimated===true?{resetEstimated:true}:{}),...(windowRowClock(item?.instanceAnchorAt)?{instanceAnchorAt:item.instanceAnchorAt}:{}),...(finite(item?.used)!==undefined?{used:item.used}:{}),...(finite(item?.remaining)!==undefined?{remaining:item.remaining}:{}),...(finite(item?.limit)!==undefined?{limit:item.limit}:{}),...(typeof item?.unit==='string'?{unit:item.unit}:{}),...(typeof item?.state==='string'?{state:item.state}:{}),...(estimate?{estimate}:{}),...(apiValue?{apiValue}:{})}
   })
 }
 function usageEntry(providerID, source){
@@ -2683,6 +2851,20 @@ function normalizeIgnoredDirectories(value){
     return text
   })
 }
+let allowanceDraftText=null
+function parseAllowanceLines(text){
+  const out={}
+  const lines=String(text).split(/\r?\n/)
+  for(const [index,raw] of lines.entries()){
+    const line=raw.trim()
+    if(!line)continue
+    const at=line.lastIndexOf(':')
+    const id=line.slice(0,at).trim(), amount=line.slice(at+1).trim(), usd=Number(amount), split=id.indexOf('/')
+    if(at<=0||split<=0||split===id.length-1||/\s/.test(id)||!amount||!Number.isFinite(usd)||usd<=0)throw Error(`Monthly dollar allowances: line ${index+1} needs provider/model: positive dollars.`)
+    out[id]=usd
+  }
+  return out
+}
 function normalizeProviderPriority(value){
   if(!Array.isArray(value))throw Error('Preferred providers must be a list')
   const seen=new Set(),out=[]
@@ -2697,6 +2879,7 @@ function normalizeProviderPriority(value){
 function editedOptions(){
   if(!draft)throw Error('Load project options before applying')
   const out=ownCopy(draft)
+  if(allowanceDraftText!==null)out.planAllowances=parseAllowanceLines(allowanceDraftText)
   out.plans=normalizePlans(out.plans)
   out.categories=normalizeCategories(out.categories)
   out.agents=normalizeMap(out.agents,'agent')
@@ -2721,7 +2904,7 @@ function editedOptions(){
   }
   return out
 }
-function show(options){draft=ownCopy(options);if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
+function show(options){draft=ownCopy(options);allowanceDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
 function setPlanModels(plan,models){if(!draft?.plans)throw Error('Load project options before applying');draft.plans[plan]=models.slice();renderBoard()}
 function moveItem(list,index,delta){const target=index+delta;if(target<0||target>=list.length)return;list.splice(target,0,list.splice(index,1)[0]);renderBoard()}
 function moveKey(object,key,delta){
@@ -3220,7 +3403,7 @@ function renderCategories(){
 }
 function renderBoard(){
   if(typeof document.createElement!=='function'||!draft)return
-  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects'),providerPriority:document.querySelector('#provider-priority')}
+  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects'),providerPriority:document.querySelector('#provider-priority'),planAllowances:document.querySelector('#plan-allowances')}
    if(Object.values(mounts).some(node=>!node||typeof node.replaceChildren!=='function'))return
    variantRefreshers=[]
   const inPool=pooled(), inProbe=probed()
@@ -3402,6 +3585,21 @@ function renderBoard(){
   mounts.providerPriority.replaceChildren(h('div',{class:'plan settings-card'},
     h('label',{class:'field wide',for:'provider-priority-input'},h('span',{text:'Preferred providers'}),priorityInput),
     h('p',{class:'hint',id:'provider-priority-hint',text:'Provider IDs tried first inside each category, most preferred first. Plan slot and category order stay unchanged, so a later category never jumps an earlier one. One provider per line; blank lines and repeats are dropped. An empty list changes nothing.'})))
+  const configuredAllowances=draft.planAllowances&&typeof draft.planAllowances==='object'&&!Array.isArray(draft.planAllowances)?draft.planAllowances:{}
+  const allowanceLines=Object.entries(configuredAllowances).map(([id,usd])=>`${id}: ${usd}`)
+  const tierSelect=h('select',{id:'go-allowance-tier','aria-describedby':'go-allowance-tier-hint',onChange:()=>{if(tierSelect.value)draft.goAllowanceTier=tierSelect.value;else delete draft.goAllowanceTier}},
+    h('option',{value:'',text:'Disabled'}),
+    h('option',{value:'go',text:'Go'}),
+    h('option',{value:'go-plus',text:'Go Plus'}),
+    h('option',{value:'go-teams',text:'Go Teams'}))
+  tierSelect.value=draft.goAllowanceTier||''
+  const allowanceInput=h('textarea',{id:'plan-allowances-input',rows:'4',spellcheck:'false',placeholder:'provider/model: dollars','aria-describedby':'plan-allowances-hint',value:allowanceDraftText??allowanceLines.join('\n')})
+  allowanceInput.addEventListener('input',()=>{allowanceDraftText=allowanceInput.value})
+  mounts.planAllowances.replaceChildren(h('div',{class:'plan settings-card'},
+    h('label',{class:'field',for:'go-allowance-tier'},h('span',{text:'OpenCode Go allowance tier'}),tierSelect),
+    h('p',{class:'hint',id:'go-allowance-tier-hint',text:'Optional. Select your tier to use public catalog allowances in Quota efficiency. Disabled uses no catalog allowances.'}),
+    h('label',{class:'field wide',for:'plan-allowances-input'},h('span',{text:'Monthly dollar allowances'}),allowanceInput),
+    h('p',{class:'hint',id:'plan-allowances-hint',text:'Display only, for the Quota efficiency pane: one "provider/model: dollars" per line gives each model its own monthly allowance. Manual allowances override catalog values. Routing ignores this list.'})))
   paintAccess()
 }
 function poolProbeNote(){
@@ -3893,11 +4091,14 @@ async function applyChanges(){
     const response=await fetch('/api/options',{method:'POST',cache:'no-store',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({options,revision})})
     const body=await response.json()
     if(!response.ok)throw Error(body.error||'apply failed')
+    const capsKey=value=>JSON.stringify([value?.goAllowanceTier||'',Object.entries(value?.planAllowances||{}).sort(([a],[b])=>a.localeCompare(b))])
+    const capsChanged=capsKey(saved)!==capsKey(body.options)
     revision=body.revision
     saved=body.options
     canWrite=body.writable===true
     if(typeof body.path==='string')settingsPath=body.path
     show(saved)
+    if(capsChanged){modelRatesGeneration++;modelRatesCache.clear();paintUsage()}
     optionsStatus.textContent='Applied. The current session is unchanged. The next assignment uses these options.'
     if(dashboardData)void refreshWorkspace(activeRange,true)
   }catch(error){optionsStatus.textContent=error.message||'Could not apply changes.'}

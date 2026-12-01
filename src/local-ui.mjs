@@ -274,8 +274,12 @@ function quotaHistoryInput(searchParams) {
   const input = { sourceID, windowName }
   if (searchParams.has("kind")) {
     const kind = searchParams.get("kind")
-    if (kind !== "points" && kind !== "windows") return { error: "kind must be points or windows" }
+    if (kind !== "points" && kind !== "windows" && kind !== "model-rates") return { error: "kind must be points, windows or model-rates" }
     input.kind = kind
+  }
+  // The model-rate analysis reads one series whole; paging parameters do not apply.
+  if (input.kind === "model-rates" && ["from", "to", "limit", "cursor"].some((key) => searchParams.has(key))) {
+    return { error: "model-rates takes only sourceID and windowName" }
   }
   for (const key of ["from", "to"]) {
     if (!searchParams.has(key)) continue
@@ -301,6 +305,107 @@ function quotaHistoryInput(searchParams) {
 
 const wholeNumber = (value) => Number.isSafeInteger(value) && value >= 0
 const nullableWhole = (value) => value === null || wholeNumber(value)
+const nullableNumber = (value) => value === null || (Number.isFinite(value) && value >= 0)
+// Outcome: the on-demand quota-efficiency analysis, one series at a time. The
+// estimator is pure server code, so the gateway only rebuilds a validated view
+// and drops anything malformed rather than letting it reach the page.
+function modelRatesTokens(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const tokens = {}
+  for (const key of ["input", "output", "reasoning", "cacheRead", "cacheWrite"]) {
+    if (!wholeNumber(value[key])) return undefined
+    tokens[key] = value[key]
+  }
+  return tokens
+}
+function modelRatesCycle(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  if (!wholeNumber(value.cycle) || !Number.isFinite(value.points) || value.points < 0 || !nullableNumber(value.index)) return undefined
+  return { cycle: value.cycle, points: value.points, index: value.index }
+}
+function modelRatesRow(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  if (!plainText(value.model, 200) || !plainText(value.providerID, 128) || !plainText(value.modelID, 160)) return undefined
+  if (!Number.isFinite(value.points) || value.points < 0) return undefined
+  for (const key of ["intervals", "days", "pricedRecords", "unpricedRecords", "nonCacheTokens"]) {
+    if (!wholeNumber(value[key])) return undefined
+  }
+  for (const key of ["dollars", "pointsPerDollar", "index", "band", "pointsPerMillionNonCacheTokens"]) {
+    if (!nullableNumber(value[key])) return undefined
+  }
+  if (!(value.suppressedReason === null ||
+    (plainText(value.suppressedReason, 240) && !/[\u0000-\u001f\u007f]/.test(value.suppressedReason)))) return undefined
+  if (typeof value.cyclesVary !== "boolean" || !Array.isArray(value.cycles)) return undefined
+  const tokens = modelRatesTokens(value.tokens)
+  const cycles = []
+  for (const item of value.cycles.slice(0, 512)) {
+    const cycle = modelRatesCycle(item)
+    if (!cycle) return undefined
+    cycles.push(cycle)
+  }
+  if (!tokens) return undefined
+  const allocatedUSD = value.allocatedUSD === undefined || value.allocatedUSD === null
+    ? null
+    : Number.isFinite(value.allocatedUSD) && value.allocatedUSD > 0
+      ? value.allocatedUSD
+      : undefined
+  const allocatedCapUSD = value.allocatedCapUSD === undefined || value.allocatedCapUSD === null
+    ? null
+    : Number.isFinite(value.allocatedCapUSD) && value.allocatedCapUSD > 0
+      ? value.allocatedCapUSD
+      : undefined
+  if (allocatedUSD === undefined || allocatedCapUSD === undefined) return undefined
+  const allocatedCapSource = value.allocatedCapSource === "config" || value.allocatedCapSource === "catalog"
+    ? value.allocatedCapSource
+    : null
+  return {
+    model: value.model, providerID: value.providerID, modelID: value.modelID,
+    points: value.points, intervals: value.intervals, days: value.days,
+    dollars: value.dollars, pricedRecords: value.pricedRecords, unpricedRecords: value.unpricedRecords,
+    pointsPerDollar: value.pointsPerDollar, index: value.index, band: value.band,
+    suppressedReason: value.suppressedReason, tokens, nonCacheTokens: value.nonCacheTokens,
+    pointsPerMillionNonCacheTokens: value.pointsPerMillionNonCacheTokens,
+    cycles, cyclesVary: value.cyclesVary,
+    allocatedUSD, allocatedExact: value.allocatedExact === true, allocatedCapUSD, allocatedCapSource,
+  }
+}
+function modelRatesAnalysis(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  if (!plainText(value.sourceID, 128) || !plainText(value.windowName, 128)) return undefined
+  for (const key of ["intervals", "attributedIntervals", "unseenIntervals", "cycles",
+    "mixedIntervalsExcluded", "vetoedIntervals", "cutIntervals", "guardMs"]) {
+    if (!wholeNumber(value[key])) return undefined
+  }
+  for (const key of ["eligiblePoints", "attributedPoints", "unseenPoints", "pooledPoints", "pooledDollars"]) {
+    if (!Number.isFinite(value[key]) || value[key] < 0) return undefined
+  }
+  if (!Number.isFinite(value.unseenShare) || value.unseenShare < 0 || typeof value.coverageProven !== "boolean") return undefined
+  if (!nullableNumber(value.pooledPointsPerDollar)) return undefined
+  if (!Array.isArray(value.cycleSummary) || !Array.isArray(value.models)) return undefined
+  const cycleSummary = []
+  for (const item of value.cycleSummary.slice(0, 512)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return undefined
+    if (!wholeNumber(item.cycle) || !Number.isFinite(item.points) || item.points < 0 ||
+      !Number.isFinite(item.dollars) || item.dollars < 0 || !nullableNumber(item.pointsPerDollar)) return undefined
+    cycleSummary.push({ cycle: item.cycle, points: item.points, dollars: item.dollars, pointsPerDollar: item.pointsPerDollar })
+  }
+  const models = []
+  for (const item of value.models.slice(0, 200)) {
+    const row = modelRatesRow(item)
+    if (!row) return undefined
+    models.push(row)
+  }
+  return {
+    sourceID: value.sourceID, windowName: value.windowName, guardMs: value.guardMs,
+    intervals: value.intervals, attributedIntervals: value.attributedIntervals, unseenIntervals: value.unseenIntervals,
+    eligiblePoints: value.eligiblePoints, attributedPoints: value.attributedPoints, unseenPoints: value.unseenPoints,
+    unseenShare: value.unseenShare, coverageProven: value.coverageProven,
+    pooledPoints: value.pooledPoints, pooledDollars: value.pooledDollars,
+    pooledPointsPerDollar: value.pooledPointsPerDollar, cycles: value.cycles, cycleSummary,
+    mixedIntervalsExcluded: value.mixedIntervalsExcluded, mixedPointsExcluded: Number.isFinite(value.mixedPointsExcluded) ? value.mixedPointsExcluded : 0,
+    vetoedIntervals: value.vetoedIntervals, cutIntervals: value.cutIntervals, models,
+  }
+}
 // A closed window's measured total is optional; a malformed one is dropped and the
 // row's existing fields still cross the gateway.
 function historyMeasured(value, throughBound) {
@@ -701,6 +806,21 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (req.method === "GET" && (req.url === "/api/quota-history" || req.url?.startsWith("/api/quota-history?"))) {
       const parsed = quotaHistoryInput(new URL(req.url, "http://127.0.0.1").searchParams)
       if (parsed.error) return send(res, 400, { error: parsed.error })
+      // One series' whole-archive analysis. Computed only when the page asks for
+      // it; the dashboard never requests this view.
+      if (parsed.input.kind === "model-rates") {
+        try {
+          const result = await rpc("quotaHistory", parsed.input)
+          if (result?.status === "unavailable") {
+            return send(res, 200, { status: "unavailable", reason: typeof result.reason === "string" ? result.reason.slice(0, 160) : "unavailable" })
+          }
+          const analysis = result?.status === "ok" ? modelRatesAnalysis(result.analysis) : undefined
+          if (!analysis) throw new Error("model-rates")
+          return send(res, 200, { status: "ok", analysis })
+        } catch {
+          return send(res, 502, { error: "Quota efficiency unavailable" })
+        }
+      }
       try {
         const result = await rpc("quotaHistory", parsed.input)
         if (result?.status === "unavailable") {

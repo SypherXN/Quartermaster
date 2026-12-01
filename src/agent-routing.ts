@@ -26,10 +26,13 @@ import { modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, 
 import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
 import { QuotaHistory, type QuotaCurrentCheckpoint, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
+import { estimateQuotaModelRates } from "./quota-model-rates.ts"
+import { peekGoAllowances } from "./go-allowance-catalog.ts"
 import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
 import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
 import { TokenLedger } from "./telemetry/ledger.ts"
+import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 
 const COOLDOWN_STORAGE_KEY = "availability/cooldowns-v1"
 const AVAILABILITY_REFRESH_MS = 60_000
@@ -1250,6 +1253,34 @@ export async function registerAgentRouting(
     status,
     quotaHistory(query: QuotaHistoryQuery) {
       return history.query(query)
+    },
+    /**
+     * On-demand quota efficiency by model for one series. Reads the archived
+     * points once and the raw ledger once, then runs the pure estimator with
+     * any cached Go allowances. Never awaits the catalog or runs on a dashboard refresh.
+     */
+    async quotaModelRates(sourceID: string, windowName: string) {
+      const points = await history.pointsFor(sourceID, windowName)
+      if (points === undefined) return { status: "unavailable" as const, reason: "storage-unavailable" }
+      let records: readonly TokenTelemetryRecord[] = []
+      // One read for the whole span; the estimator buckets it per interval.
+      if (points.length > 1) {
+        try {
+          records = await measuredLedger.recordsBetween(points[0].observedAt, points[points.length - 1].observedAt)
+        } catch {
+          return { status: "unavailable" as const, reason: "ledger-unavailable" }
+        }
+      }
+      if (ctx.location?.directory) await adoptProjectOptions(ctx.location.directory).catch(() => undefined)
+      return {
+        status: "ok" as const,
+        analysis: estimateQuotaModelRates({
+          sourceID, windowName, points, records,
+          usageSources: config.usageSources, quotaExemptModels: config.quotaExemptModels,
+          planAllowances: config.planAllowances,
+          goCatalogAllowances: peekGoAllowances(sourceID, config.goAllowanceTier),
+        }),
+      }
     },
     diagnoseSession,
     /** Drop the shared adoption so the next read re-adopts the saved settings at once. */

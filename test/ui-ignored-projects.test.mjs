@@ -104,6 +104,61 @@ const baseOptions = {
   providerCooldownMs: 60000,
 }
 
+test("Go tier loads, clears and reapplies without changing manual allowances", async () => {
+  const allowances = { "opencode-go/example": 123 }
+  const harness = await pageHarness({ ...baseOptions, goAllowanceTier: "go-plus", planAllowances: allowances })
+  harness.load()
+  const find = id => findNode(harness.nodes.get("#plan-allowances"), entry => entry.attributes?.id === id)
+  let tier = find("go-allowance-tier")
+  assert.equal(tier.value, "go-plus")
+  assert.deepEqual(tier.children.map(option => [option.value, option.textContent]), [
+    ["", "Disabled"], ["go", "Go"], ["go-plus", "Go Plus"], ["go-teams", "Go Teams"],
+  ])
+  assert.equal(find("plan-allowances-input").value, "opencode-go/example: 123")
+  tier.value = ""
+  tier.handlers.change()
+  let pending = harness.click("#apply-options")
+  assert.equal(Object.hasOwn(harness.body().options, "goAllowanceTier"), false)
+  assert.deepEqual(harness.body().options.planAllowances, allowances)
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  tier = find("go-allowance-tier")
+  assert.equal(tier.value, "")
+  tier.value = "go-teams"
+  tier.handlers.change()
+  pending = harness.click("#apply-options")
+  assert.equal(harness.body().options.goAllowanceTier, "go-teams")
+  assert.deepEqual(harness.body().options.planAllowances, allowances)
+  harness.respond({ ok: true, json: async () => ({ revision: 3, options: harness.body().options, writable: true }) })
+  await pending
+  assert.equal(find("go-allowance-tier").value, "go-teams")
+  const empty = await pageHarness(baseOptions)
+  empty.load()
+  assert.equal(findNode(empty.nodes.get("#plan-allowances"), entry => entry.attributes?.id === "plan-allowances-input").value, "")
+})
+
+test("invalid allowance text survives repaint and blocks Apply and Download", async () => {
+  const harness = await pageHarness({ ...baseOptions, planAllowances: { "provider/model": 42 } })
+  harness.load()
+  const editor = () => findNode(harness.nodes.get("#plan-allowances"), entry => entry.attributes?.id === "plan-allowances-input")
+  editor().value = "provider/model: 42\nprovider/other: $100"
+  editor().handlers.input()
+  runInContext("renderBoard()", harness.context)
+  assert.equal(editor().value, "provider/model: 42\nprovider/other: $100")
+  await harness.click("#apply-options")
+  assert.deepEqual(harness.requests(), [])
+  assert.match(harness.field("#options-status").textContent, /line 2/)
+  harness.click("#download-options")
+  assert.match(harness.field("#options-status").textContent, /line 2/)
+  assert.deepEqual(harness.draft().planAllowances, { "provider/model": 42 })
+  editor().value = "provider/model: 42\nprovider/other: 100"
+  editor().handlers.input()
+  const pending = harness.click("#apply-options")
+  assert.deepEqual(harness.body().options.planAllowances, { "provider/model": 42, "provider/other": 100 })
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+})
+
 test("settings renders the ignored directories editor, empty by default and with existing paths", async () => {
   const page = await readPage()
   const settings = page.slice(page.indexOf('id="panel-settings"'), page.indexOf('id="budget-readings"'))
