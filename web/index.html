@@ -521,6 +521,7 @@ details.plan[open]>summary{margin-bottom:18px}
     <div class="editor-section"><label for="limits">Settings summary</label><p class="hint">The cooldown floor and the rest of the loaded configuration. Changes here stay in the draft until Apply.</p>
   <div id="limits"></div>
   <div id="ignored-projects"></div>
+  <div id="provider-priority"></div>
   <div id="budget-readings" class="settings-card"></div>
    </div>
    </div>
@@ -2640,6 +2641,17 @@ function normalizeIgnoredDirectories(value){
     return text
   })
 }
+function normalizeProviderPriority(value){
+  if(!Array.isArray(value))throw Error('Preferred providers must be a list')
+  const seen=new Set(),out=[]
+  for(const entry of value){
+    if(typeof entry!=='string')throw Error('Each preferred provider must be a provider ID')
+    const id=entry.trim()
+    if(!id||seen.has(id))continue
+    seen.add(id);out.push(id)
+  }
+  return out
+}
 function editedOptions(){
   if(!draft)throw Error('Load project options before applying')
   const out=ownCopy(draft)
@@ -2648,6 +2660,7 @@ function editedOptions(){
   out.agents=normalizeMap(out.agents,'agent')
   out.workTypes=normalizeMap(out.workTypes,'work type')
   if(out.ignoredProjectDirectories!==undefined)out.ignoredProjectDirectories=normalizeIgnoredDirectories(out.ignoredProjectDirectories)
+  if(out.providerPriority!==undefined)out.providerPriority=normalizeProviderPriority(out.providerPriority)
   for(const [name,plan] of Object.entries(out.agents))if(!Object.hasOwn(out.plans,plan))throw Error(`Agent ${name} uses a plan that is not listed`)
   for(const [name,plan] of Object.entries(out.workTypes))if(!Object.hasOwn(out.plans,plan))throw Error(`Work type ${name} uses a plan that is not listed`)
   if(out.sharedRateLimits!==undefined){
@@ -3165,7 +3178,7 @@ function renderCategories(){
 }
 function renderBoard(){
   if(typeof document.createElement!=='function'||!draft)return
-  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects')}
+  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects'),providerPriority:document.querySelector('#provider-priority')}
    if(Object.values(mounts).some(node=>!node||typeof node.replaceChildren!=='function'))return
    variantRefreshers=[]
   const inPool=pooled(), inProbe=probed()
@@ -3341,6 +3354,12 @@ function renderBoard(){
   mounts.ignoredProjects.replaceChildren(h('div',{class:'plan settings-card'},
     h('label',{class:'field wide',for:'ignored-projects-input'},h('span',{text:'Ignored project directories'}),ignoredInput),
     h('p',{class:'hint',id:'ignored-projects-hint',text:'Local UI only: hides matching project directories currently listed here, and their descendants, from the usage report, including Sessions. Usage is still recorded and history is kept. Remove an entry to show it again. Budgets, routing and error counts are unchanged. One absolute path per line; Windows paths ignore case, other paths match case. An empty list ignores nothing.'})))
+  const preferredProviders=Array.isArray(draft.providerPriority)?draft.providerPriority:[]
+  const priorityInput=h('textarea',{id:'provider-priority-input',rows:'4',spellcheck:'false',placeholder:'openai\nclaude-agent','aria-describedby':'provider-priority-hint',value:preferredProviders.join('\n')})
+  priorityInput.addEventListener('input',()=>{draft.providerPriority=normalizeProviderPriority(priorityInput.value.split(/\r?\n/))})
+  mounts.providerPriority.replaceChildren(h('div',{class:'plan settings-card'},
+    h('label',{class:'field wide',for:'provider-priority-input'},h('span',{text:'Preferred providers'}),priorityInput),
+    h('p',{class:'hint',id:'provider-priority-hint',text:'Provider IDs tried first inside each category, most preferred first. Plan slot and category order stay unchanged, so a later category never jumps an earlier one. One provider per line; blank lines and repeats are dropped. An empty list changes nothing.'})))
   paintAccess()
 }
 function poolProbeNote(){

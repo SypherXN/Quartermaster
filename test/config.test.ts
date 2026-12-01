@@ -19,6 +19,20 @@ test("ignored directories are validated, default empty, and preserve the typed p
   }
 })
 
+test("provider priority defaults empty, trims entries, drops duplicates, and keeps order", () => {
+  assert.deepEqual(parseConfig({}).providerPriority, [])
+  assert.deepEqual(
+    parseConfig({ providerPriority: ["  openai  ", "claude-agent", "openai", "opencode-go"] }).providerPriority,
+    ["openai", "claude-agent", "opencode-go"],
+  )
+  assert.deepEqual(parseConfig({ providerPriority: [] }).providerPriority, [])
+  for (const value of ["openai", [1], [""], ["   "], [null], ["openai", {}]]) {
+    assert.throws(() => parseConfig({ providerPriority: value }), /providerPriority/)
+  }
+  assert.throws(() => parseConfig({ providerPriority: ["openai", 1] }), /providerPriority\[1\]/)
+  assert.throws(() => parseConfig({ providerPriority: ["openai", "   "] }), /providerPriority\[1\]/)
+})
+
 test("directory matching is boundary-aware, cross-platform, and reversible", () => {
   const ignored = ["C:\\Work\\Ignored\\", "\\\\SERVER\\Share\\Folder", "/home/Me/project/"]
   for (const path of ["c:/work/IGNORED", "C:/work//ignored/child/", "//server/share/folder/child", "/home/Me/project/child"]) {
@@ -219,7 +233,7 @@ test("allows no bindings and accepts custom durations", () => {
     plans: {}, categories: {}, agents: {}, workTypes: {}, usageSources: {}, quotaExemptModels: [], exclusiveModels: [], sharedRateLimits: [],
     probeRateLimits: [], probeIntervalMs: 300_000, probeMaxBackoffMs: 1_800_000,
     providerCooldownMs: 300_000, localHealthTimeoutMs: 2_000, localEndpoints: {}, fetchApiPrices: true,
-    ignoredProjectDirectories: [],
+    ignoredProjectDirectories: [], providerPriority: [],
   })
   assert.equal(parseConfig({ providerCooldownMs: 30, localHealthTimeoutMs: 50 }).providerCooldownMs, 30)
 })

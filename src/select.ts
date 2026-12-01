@@ -49,11 +49,11 @@ export type PlanResolution =
     }
 
 export function resolvePlan(
-  config: Pick<QuartermasterConfig, "plans" | "agents" | "workTypes"> & Partial<Pick<QuartermasterConfig, "categories">>,
+  config: Pick<QuartermasterConfig, "plans" | "agents" | "workTypes"> & Partial<Pick<QuartermasterConfig, "categories" | "providerPriority">>,
   agentID: string,
   options: { workType?: string; explicitModel?: ModelRef; order?: PlanOrder } = {},
 ): PlanResolution {
-  const plan = (planID: string) => expandPlan(config.plans[planID], config.categories ?? {}, options.order)
+  const plan = (planID: string) => expandPlan(config.plans[planID], config.categories ?? {}, options.order, config.providerPriority ?? [])
   if (options.explicitModel) {
     return { status: "explicit-model", model: options.explicitModel, reason: { code: "explicit-user-model" } }
   }
@@ -159,7 +159,7 @@ export function selectModel(
 
 /** Plan order only. Callers supply eligibility; this does not read pins or sessions. */
 export function selectNamedPlan(
-  config: Pick<QuartermasterConfig, "plans"> & Partial<Pick<QuartermasterConfig, "categories">>,
+  config: Pick<QuartermasterConfig, "plans"> & Partial<Pick<QuartermasterConfig, "categories" | "providerPriority">>,
   planID: string,
   registry: readonly ModelRef[],
   eligibility: ReadonlyMap<string, ModelEligibility>,
@@ -170,11 +170,11 @@ export function selectNamedPlan(
   if (!Object.hasOwn(config.plans, planID)) {
     return { status: "no-plan", reason: { code: "unknown-plan" }, skipped: [] }
   }
-  return selectModel(expandPlan(config.plans[planID], config.categories ?? {}, order), registry, eligibility, now, busy)
+  return selectModel(expandPlan(config.plans[planID], config.categories ?? {}, order, config.providerPriority ?? []), registry, eligibility, now, busy)
 }
 
 export function selectAgentModel(
-  config: Pick<QuartermasterConfig, "plans" | "agents"> & Partial<Pick<QuartermasterConfig, "categories">>,
+  config: Pick<QuartermasterConfig, "plans" | "agents"> & Partial<Pick<QuartermasterConfig, "categories" | "providerPriority">>,
   agentID: string,
   registry: readonly ModelRef[],
   eligibility: ReadonlyMap<string, ModelEligibility>,
@@ -195,7 +195,7 @@ export function selectAgentModel(
     const index = members.findIndex((member) => exactModelKey(member) === activeKey)
     return index <= 0 ? members : [members[index], ...members.slice(0, index), ...members.slice(index + 1)]
   }
-  const plan = expandPlan(config.plans[planID], categories, stickyOrder)
+  const plan = expandPlan(config.plans[planID], categories, stickyOrder, config.providerPriority ?? [])
 
   const candidates = pin
     ? [pin, ...plan.filter((candidate) => modelKey(candidate) !== modelKey(pin))]
@@ -204,7 +204,7 @@ export function selectAgentModel(
   if (selection.status !== "selected") return selection
   if (pin && modelKey(selection.model) === modelKey(pin)) return { ...selection, reason: { code: "manual-pin" } }
   if (activeKey === undefined || exactModelKey(selection.model) !== activeKey) return selection
-  const plain = expandPlan(config.plans[planID], categories, baseOrder)
+  const plain = expandPlan(config.plans[planID], categories, baseOrder, config.providerPriority ?? [])
   const plainIndex = plain.findIndex((candidate) => exactModelKey(candidate) === activeKey)
   const stickyIndex = plan.findIndex((candidate) => exactModelKey(candidate) === activeKey)
   return plainIndex >= 0 && stickyIndex >= 0 && stickyIndex < plainIndex

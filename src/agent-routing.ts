@@ -632,7 +632,7 @@ export async function registerAgentRouting(
     // agent, plan and hour must produce the same evidence.
     const order = planOrderFor({ sessionID, agentID, planID }, now)
     const entries = planID !== undefined && Object.hasOwn(config.plans, planID) ? config.plans[planID] : undefined
-    const plan = entries === undefined ? undefined : expandPlan(entries, config.categories, order)
+    const plan = entries === undefined ? undefined : expandPlan(entries, config.categories, order, config.providerPriority)
     const mode = !agentID ? "unknown" : !bound ? "unbound" : ownershipRead !== "ok" ? "unknown"
       : ownership?.agent === agentID && ownership.mode === "manual" ? "manual" : "automatic"
     // Read the sticky record without refreshing it; diagnostics are not activity, and
@@ -873,6 +873,7 @@ export async function registerAgentRouting(
         config.plans[config.agents[agentID] ?? ""] ?? [],
         config.categories,
         planOrderFor({ sessionID: event.sessionID, agentID, planID: config.agents[agentID] }),
+        config.providerPriority,
       )
       if (!current || !plan?.some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return
       if (!sameSessionModel(modelRef(event.model), current)) return

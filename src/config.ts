@@ -1,3 +1,5 @@
+import { prioritizeProviders } from "./decision.ts"
+
 export interface ModelRef {
   providerID: string
   modelID: string
@@ -111,6 +113,11 @@ export interface QuartermasterConfig {
   fetchApiPrices: boolean
   /** Directory exclusions for the local dashboard view only; never deletes history. */
   ignoredProjectDirectories: string[]
+  /**
+   * Provider IDs that must be tried first within each category, most preferred
+   * first. Plan slot and category order are never changed.
+   */
+  providerPriority: string[]
 }
 
 const DEFAULTS = {
@@ -264,17 +271,23 @@ function plansFrom(value: unknown, categories: Record<string, CategoryDef>): Rec
 
 /**
  * Flatten category references in place. `order` decides a category's member
- * order for this call; the default keeps the order the file lists.
+ * order for this call; the default keeps the order the file lists. A non-empty
+ * `providerPriority` reorders each category's members, never the plan slots.
  */
 export function expandPlan(
   plan: readonly PlanEntry[],
   categories: Readonly<Record<string, CategoryDef>>,
   order: PlanOrder = (category) => category.models,
+  providerPriority: readonly string[] = [],
 ): ModelRef[] {
   const seen = new Set<string>()
   const models: ModelRef[] = []
   for (const entry of plan) {
-    const members = "category" in entry ? order(categories[entry.category]) : [entry]
+    // Priority applies inside each category, after its pick strategy, so a
+    // category never moves relative to its plan slot.
+    const members = "category" in entry
+      ? prioritizeProviders(order(categories[entry.category]), providerPriority)
+      : [entry]
     for (const model of members) {
       const key = modelKey(model)
       if (seen.has(key)) continue
@@ -287,10 +300,12 @@ export function expandPlan(
 
 /** Static expansion of every plan, in the order the file lists its categories. */
 export function expandPlans(
-  config: Pick<QuartermasterConfig, "plans" | "categories">,
+  config: Pick<QuartermasterConfig, "plans" | "categories"> & Partial<Pick<QuartermasterConfig, "providerPriority">>,
   order?: PlanOrder,
 ): Record<string, ModelRef[]> {
-  return Object.fromEntries(Object.entries(config.plans).map(([id, plan]) => [id, expandPlan(plan, config.categories, order)]))
+  return Object.fromEntries(Object.entries(config.plans).map(([id, plan]) => [
+    id, expandPlan(plan, config.categories, order, config.providerPriority ?? []),
+  ]))
 }
 
 function stringMap(value: unknown, path: string): Record<string, string> {
@@ -610,12 +625,29 @@ export function isIgnoredProjectDirectory(directory: string, ignored: readonly s
   })
 }
 
+/** Preferred provider IDs: trimmed, first occurrence kept, order preserved. */
+function providerPriorityList(value: unknown): string[] {
+  if (!Array.isArray(value)) throw new Error("providerPriority: expected an array of provider IDs")
+  const seen = new Set<string>()
+  const out: string[] = []
+  value.forEach((entry, index) => {
+    if (typeof entry !== "string" || !entry.trim()) {
+      throw new Error(`providerPriority[${index}]: expected a non-empty provider ID`)
+    }
+    const id = entry.trim()
+    if (seen.has(id)) return
+    seen.add(id)
+    out.push(id)
+  })
+  return out
+}
+
 export function parseConfig(input: unknown = {}): QuartermasterConfig {
   const options = record(input, "options")
   const fields = new Set([
     "plans", "categories", "agents", "workTypes", "usageSources", "quotaExemptModels", "exclusiveModels", "sharedRateLimits", "providerCooldownMs",
     "localHealthTimeoutMs", "localEndpoints", "budgets", "tokenRates", "modules", "probeRateLimits", "probeIntervalMs",
-    "probeMaxBackoffMs", "fetchApiPrices", "ignoredProjectDirectories",
+    "probeMaxBackoffMs", "fetchApiPrices", "ignoredProjectDirectories", "providerPriority",
   ])
   for (const key of Object.keys(options)) {
     if (!fields.has(key)) throw new Error(`options.${key}: unknown field`)
@@ -671,5 +703,6 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
     localEndpoints: local,
     fetchApiPrices,
     ignoredProjectDirectories: options.ignoredProjectDirectories === undefined ? [] : ignoredDirectories(options.ignoredProjectDirectories),
+    providerPriority: options.providerPriority === undefined ? [] : providerPriorityList(options.providerPriority),
   }
 }

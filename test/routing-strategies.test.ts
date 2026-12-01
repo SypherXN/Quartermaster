@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { registerAgentRouting } from "../src/agent-routing.ts"
-import { parseConfig } from "../src/config.ts"
+import { expandPlans, parseConfig } from "../src/config.ts"
 import { orderCategoryByWeightedPace } from "../src/decision.ts"
 import { quotaFreshHeadroom } from "../src/eligibility.ts"
 import { QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY } from "../src/quota-estimates.ts"
@@ -549,4 +549,85 @@ test("an earlier plan slot still beats a weighted sticky recovery", () => {
   const selected = selectAgentModel(config, "reviewer", [first, second], open, 100, undefined, undefined, order,
     { model: second, lastActiveAt: 0 })
   assert.equal(chosen(selected), "provider-a", "the earlier category outranks the sticky fallback")
+})
+
+test("provider priority reorders models within each category", () => {
+  const open = new Map<string, ModelEligibility>([
+    [modelKey(first), { status: "available" }],
+    [modelKey(second), { status: "available" }],
+    [modelKey(third), { status: "available" }],
+  ])
+  const config = parseConfig({
+    categories: { fast: { models: ["provider-a/m", "provider-b/m", "provider-c/m"] } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    providerPriority: ["provider-c", "provider-b"],
+  })
+  assert.deepEqual(
+    expandPlans(config).review.map((model) => `${model.providerID}/${model.modelID}`),
+    ["provider-c/m", "provider-b/m", "provider-a/m"],
+    "two preferred providers inside one category follow the list order",
+  )
+  assert.equal(chosen(selectAgentModel(config, "reviewer", [first, second, third], open, 100)), "provider-c")
+
+  const plain = parseConfig({
+    categories: { fast: { models: ["provider-a/m", "provider-b/m"] } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+  })
+  assert.deepEqual(
+    expandPlans(plain).review.map((model) => `${model.providerID}/${model.modelID}`),
+    ["provider-a/m", "provider-b/m"],
+    "an empty list leaves the category order untouched",
+  )
+
+  const limitedPreferred = new Map<string, ModelEligibility>([
+    [modelKey(first), { status: "available" }],
+    [modelKey(third), { status: "limited" }],
+  ])
+  const onlyThird = parseConfig({
+    categories: { fast: { models: ["provider-a/m", "provider-c/m"] } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    providerPriority: ["provider-c"],
+  })
+  assert.equal(chosen(selectAgentModel(onlyThird, "reviewer", [first, third], limitedPreferred, 100)), "provider-a",
+    "an ineligible preferred model falls through to the next model")
+})
+
+test("provider priority never moves a later category ahead of an earlier one", () => {
+  const config = parseConfig({
+    categories: { hard: { models: ["provider-a/m"] }, general: { models: ["provider-b/m", "provider-c/m"] } },
+    plans: { review: ["@hard", "@general"] },
+    agents: { reviewer: "review" },
+    providerPriority: ["provider-c"],
+  })
+  const preview = expandPlans(config).review.map((model) => `${model.providerID}/${model.modelID}`)
+  assert.deepEqual(preview, ["provider-a/m", "provider-c/m", "provider-b/m"],
+    "the priority provider moves first inside its category but not across the slot boundary")
+  const open = new Map<string, ModelEligibility>([
+    [modelKey(first), { status: "available" }],
+    [modelKey(second), { status: "available" }],
+    [modelKey(third), { status: "available" }],
+  ])
+  assert.equal(chosen(selectAgentModel(config, "reviewer", [first, second, third], open, 100)), "provider-a",
+    "the earlier category still precedes the later priority provider")
+})
+
+test("the routing preview matches live selection order with provider priority", () => {
+  const config = parseConfig({
+    categories: { first: { models: ["provider-b/m"] }, later: { models: ["provider-c/m", "provider-a/m"] } },
+    plans: { review: ["@first", "@later"] },
+    agents: { reviewer: "review" },
+    providerPriority: ["provider-c", "provider-b"],
+  })
+  const preview = expandPlans(config).review.map((model) => `${model.providerID}/${model.modelID}`)
+  assert.deepEqual(preview, ["provider-b/m", "provider-c/m", "provider-a/m"])
+  const open = new Map<string, ModelEligibility>([
+    [modelKey(first), { status: "available" }],
+    [modelKey(second), { status: "available" }],
+    [modelKey(third), { status: "available" }],
+  ])
+  assert.equal(chosen(selectAgentModel(config, "reviewer", [first, second, third], open, 100)), "provider-b",
+    "live selection follows the preview, slot order first")
 })

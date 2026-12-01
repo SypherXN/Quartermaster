@@ -75,8 +75,9 @@ async function pageHarness(initial) {
   runInContext(script, context)
   const editor = () => findNode(nodes.get("#ignored-projects"), (entry) => entry.attributes?.id === "ignored-projects-input")
   const hint = () => findNode(nodes.get("#ignored-projects"), (entry) => entry.attributes?.id === "ignored-projects-hint")
+  const priorityEditor = () => findNode(nodes.get("#provider-priority"), (entry) => entry.attributes?.id === "provider-priority-input")
   return {
-    page, context, nodes, editor, hint,
+    page, context, nodes, editor, hint, priorityEditor,
     click: (selector) => nodes.get(selector)?.handlers.click?.(),
     load: () => runInContext("saved=JSON.parse(initial);revision=1;canWrite=true;show(saved)", context),
     type: (text) => {
@@ -225,4 +226,26 @@ test("invalid paths fail closed before any request", async () => {
     assert.deepEqual(harness.requests(), [], `no save for ${JSON.stringify(value)}`)
     assert.match(harness.field("#options-status").textContent, /Ignored project director/, `${JSON.stringify(value)} is rejected`)
   }
+})
+
+test("preferred providers render in Settings and round-trip through Load and Apply", async () => {
+  const page = await readPage()
+  const settings = page.slice(page.indexOf('id="panel-settings"'), page.indexOf('id="budget-readings"'))
+  assert.match(settings, /id="provider-priority"/, "the editor sits in the settings panel")
+
+  const harness = await pageHarness({ ...baseOptions, providerPriority: ["claude-agent", "openai"] })
+  harness.load()
+  assert.equal(harness.priorityEditor().value, "claude-agent\nopenai")
+  assert.equal(harness.priorityEditor().getAttribute("aria-describedby"), "provider-priority-hint")
+
+  const field = harness.priorityEditor()
+  field.value = "  openai  \n\nclaude-agent \r\n openai "
+  field.handlers.input()
+  assert.deepEqual(harness.requests(), [], "typing alone must not call the gateway")
+  assert.deepEqual(harness.draft().providerPriority, ["openai", "claude-agent"], "typed entries are trimmed and deduplicated")
+
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.deepEqual(harness.body().options.providerPriority, ["openai", "claude-agent"])
 })

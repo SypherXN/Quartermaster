@@ -195,6 +195,14 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
 - **Durations:** positive integer milliseconds. `providerCooldownMs` defaults
   to 300000; `localHealthTimeoutMs` to 2000; `probeIntervalMs` to 300000;
   `probeMaxBackoffMs` to 1800000.
+- **Preferred providers:** `providerPriority` lists provider IDs, most preferred
+  first (default `[]`). It applies inside each category after that category's
+  `pick.by` strategy: models on a listed provider move ahead of the category's
+  other models, in the order the list names those providers, so two preferred
+  providers follow the list. Plan slot order is unchanged, so a later category
+  never jumps an earlier one. Use it to spend banked quota deliberately. It
+  never changes eligibility or cooldowns, and a listed model still falls
+  through to the next model when ineligible. An empty list changes nothing.
 - **Shared rate limits:** `sharedRateLimits` lists groups of fully qualified
   model IDs that share one limit bucket. A temporary rate limit or confirmed
   quota error on any member cools the whole group for `providerCooldownMs`.

@@ -43,6 +43,27 @@ export function orderCategory(category: CategoryDef, clock: QuotaLookup): readon
     .map(({ model }) => model)
 }
 
+/**
+ * Stable partition for a list of models: entries whose provider appears in
+ * `providerPriority` come first, ranked by their provider's place in that list;
+ * everything else keeps its existing order. Models on one preferred provider
+ * keep their relative order. An empty list returns the input order unchanged.
+ * `expandPlan` applies it per category, so plan slot order never changes.
+ */
+export function prioritizeProviders(models: readonly ModelRef[], providerPriority: readonly string[]): ModelRef[] {
+  if (providerPriority.length === 0) return models.slice()
+  const rank = new Map(providerPriority.map((providerID, index) => [providerID, index]))
+  const preferred: Array<{ model: ModelRef; rank: number; index: number }> = []
+  const rest: ModelRef[] = []
+  models.forEach((model, index) => {
+    const place = rank.get(model.providerID)
+    if (place === undefined) rest.push(model)
+    else preferred.push({ model, rank: place, index })
+  })
+  preferred.sort((left, right) => left.rank - right.rank || left.index - right.index)
+  return [...preferred.map((entry) => entry.model), ...rest]
+}
+
 /** A PlanOrder backed by whatever quota the caller can see right now. */
 export function categoryOrder(clock: QuotaLookup): PlanOrder {
   return (category) => orderCategory(category, clock)
