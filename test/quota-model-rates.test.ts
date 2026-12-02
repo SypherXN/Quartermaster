@@ -193,6 +193,70 @@ test("a model without a frozen API price shows tokens only", () => {
   assert.ok(Math.abs(result.pooledDollars - 1) < 1e-9)
 })
 
+test("a record whose frozen price omits cache spend does not price its model", () => {
+  // Cache-heavy records are the norm here, and a catalog row with cacheReadKnown
+  // false prices the input tokens but silently drops the cache dollars. Counting
+  // that partial price would understate the denominator and inflate the index.
+  const cacheUnknown = (input = 1) => ({
+    recordedAt: T0, source: "catalog" as const,
+    prices: [{ tierSize: null, input, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadKnown: false }],
+  })
+  const points = [point(T0, 10), point(T0 + 30 * MIN, 11), point(T0 + 60 * MIN, 12)]
+  const records = [
+    record("priced", "alpha", "model-a", T0 + 10 * MIN),
+    record("cache-unknown", "beta", "model-b", T0 + 40 * MIN, {
+      apiPrice: cacheUnknown(),
+      counts: { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 4_000_000, cacheWrite: 0 },
+    }),
+  ]
+  const result = estimate(points, records)
+  const row = result.models.find((model) => model.model === "beta/model-b")
+  assert.ok(row)
+  assert.equal(result.coverageProven, true, "the interval is attributed, so coverage is not the reason")
+  assert.equal(row.dollars, null)
+  assert.equal(row.pointsPerDollar, null)
+  assert.equal(row.index, null)
+  assert.equal(row.pricedRecords, 0)
+  assert.equal(row.unpricedRecords, 1)
+  assert.match(row.suppressedReason ?? "", /No frozen API price/)
+  assert.match(row.suppressedReason ?? "", /cache spend included/)
+  // Token counts still land, cache included: the row is useful without a rate.
+  assert.equal(row.points, 1)
+  assert.equal(row.tokens.cacheRead, 4_000_000)
+  assert.equal(row.nonCacheTokens, 1_000_000)
+  assert.ok(row.pointsPerMillionNonCacheTokens !== null)
+  // Its omitted dollars stay out of the pooled ratio too.
+  assert.equal(result.pooledPoints, 1)
+  assert.ok(Math.abs(result.pooledDollars - 1) < 1e-9)
+})
+
+test("a window of mostly mixed-model points is not proven coverage", () => {
+  // Nineteen of twenty intervals hold two models each, so their points cannot be
+  // split; only one interval is clean. Coverage must read 95% unproven rather
+  // than 0%, or an index built on the remaining 5% would look trustworthy.
+  const points: QuotaRatePoint[] = []
+  const records: TokenTelemetryRecord[] = []
+  for (let index = 0; index <= 20; index += 1) points.push(point(T0 + index * 30 * MIN, 10 + index))
+  for (let index = 1; index <= 19; index += 1) {
+    const mid = T0 + (index - 0.5) * 30 * MIN
+    records.push(record(`a${index}`, "alpha", "model-a", mid))
+    records.push(record(`b${index}`, "beta", "model-b", mid))
+  }
+  records.push(record("clean", "alpha", "model-a", T0 + 19.5 * 30 * MIN))
+  const result = estimate(points, records)
+  assert.equal(result.intervals, 20)
+  assert.equal(result.mixedIntervalsExcluded, 19)
+  assert.equal(result.mixedPointsExcluded, 19, "the excluded points are still reported as mixed")
+  assert.equal(result.eligiblePoints, 1)
+  assert.ok(Math.abs(result.unseenShare - 0.95) < 1e-9)
+  assert.equal(result.coverageProven, false)
+  const alpha = result.models.find((model) => model.model === "alpha/model-a")
+  assert.ok(alpha)
+  assert.equal(alpha.index, null)
+  assert.match(alpha.suppressedReason ?? "", /Coverage unproven/)
+  assert.match(alpha.suppressedReason ?? "", /95% of quota points could not be attributed/)
+})
+
 test("the model gate needs 20 points over 3 days", () => {
   const build = (count: number, dayOf: (index: number) => number) => {
     const points: QuotaRatePoint[] = []

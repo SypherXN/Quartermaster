@@ -25,9 +25,18 @@ const sessionKey = (sessionID) => createHash("sha256").update(sessionID).digest(
 // exposes.
 const chatBucket = "openchamber-chats"
 const slash = (value) => value.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase()
+// A host project id is a git-style sha1 of its directory. The one other id the
+// host defines is the documented global project (`ProjectID.global` in
+// @opencode/schema), which is the literal "global".
+const hostProjectID = (id) => id === "global" || /^[0-9a-f]{40}$/.test(id)
+
 async function projectView(upstream, upstreamJSON) {
   const listed = await upstreamJSON(new URL("/api/project", upstream))
-  const rows = Array.isArray(listed) ? listed : Array.isArray(listed?.data) ? listed.data : []
+  // An unexpected 200 body is "no inventory", never "an empty inventory": the
+  // prune route deletes every project its own view leaves out, so folding a bad
+  // payload into [] there would delete all real history.
+  const listedRows = Array.isArray(listed) ? listed : Array.isArray(listed?.data) ? listed.data : undefined
+  const rows = listedRows ?? []
   const tempRoot = slash(tmpdir())
   const entries = []
   for (const row of rows) {
@@ -45,7 +54,7 @@ async function projectView(upstream, upstreamJSON) {
   // Every project the host no longer lists keeps its history under an id nothing
   // can name (deleted checkouts, retired chat directories); one row beats thousands.
   entries.push({ id: "unlisted-projects", name: "Unlisted projects", fallback: true })
-  return { entries, rows }
+  return { entries, rows, listed: listedRows !== undefined }
 }
 
 // User exclusions affect only report input, never the destructive retention view.
@@ -59,6 +68,25 @@ function ignoredProjectView({ entries, rows }, ignored) {
 // sandbox, plus the buckets the page shows.
 function retainedProjects(entries) {
   return entries.filter((entry) => entry.exclude !== true && entry.fallback !== true).map((entry) => entry.id)
+}
+
+// Why a prune must not trust the inventory, or undefined when it may. The
+// dashboard renders whatever it gets; only a deletion has to be sure the host
+// answered with its whole project list.
+function inventoryProblem({ rows, listed }) {
+  if (!listed) return "the host's project list was not an array"
+  if (!rows.length) return "the host's project list was empty"
+  if (rows.some((row) => !row || typeof row.id !== "string" || !row.id)) return "a project entry had no id"
+  if (rows.filter((row) => typeof row.canonical === "string" && row.canonical.trim()).length * 2 < rows.length)
+    return "fewer than half the entries named a directory"
+  if (rows.some((row) => !hostProjectID(row.id))) return "an id was not a host project id"
+  return undefined
+}
+
+// One stderr line per refusal, naming the reason only: no ids and no paths.
+function pruneRefused(res, reason, message, extra = {}) {
+  console.error(`[quartermaster] prune-unlisted refused (${reason}): ${message}`)
+  return send(res, 409, { error: `Refusing to prune: ${message} Nothing was deleted.`, reason, ...extra })
 }
 
 function optionsBody(loaded) {
@@ -97,8 +125,11 @@ async function readLimited(response) {
 const ERROR_BODY_BYTES = 2_048
 
 // A failed upstream response, reduced to one short message. Never throws: a body
-// that cannot be read or parsed just means there is nothing extra to say.
+// that cannot be read or parsed just means there is nothing extra to say. Only a
+// parsed message field is ever used, so a raw body is never echoed; a rejected
+// credential (401) says its piece from the status line alone, without the body.
 async function errorBodyMessage(response) {
+  if (response.status === 401) return ""
   try {
     const reader = response.body?.getReader()
     if (!reader) return ""
@@ -112,7 +143,7 @@ async function errorBodyMessage(response) {
     }
     await reader.cancel().catch(() => {})
     const text = Buffer.concat(chunks).subarray(0, ERROR_BODY_BYTES).toString()
-    let message = text
+    let message = ""
     try {
       const body = JSON.parse(text)
       const found = body?.error?.message ?? body?.message ?? body?.error
@@ -122,7 +153,7 @@ async function errorBodyMessage(response) {
       const found = /"message"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(text)?.[1]
       if (found) message = found.replace(/\\(["\\/])/g, "$1").replace(/\\[nrt]/g, " ")
     }
-    return redactDetail(message)
+    return message ? redactDetail(message) : ""
   } catch {
     return ""
   }
@@ -132,6 +163,8 @@ async function errorBodyMessage(response) {
 // bounded length.
 export function redactDetail(message) {
   return String(message)
+    .replace(/\bauthorization\s*:\s*(?:bearer\s+)?\S+/gi, "authorization: [redacted]")
+    .replace(/\bbearer\s+\S+/gi, "bearer [redacted]")
     .replace(/\/\/[^\s/@]+@/g, "//[redacted]@")
     .replace(/\b[^\s/@:]+:[^\s/@]+@/g, "[redacted]@")
     .replace(/[\r\n]+/g, " ")
@@ -718,6 +751,34 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (!Array.isArray(sources)) throw new Error("Configuration provenance is unavailable")
     return sources
   }
+  // The projects the ledger itself knows, read through the report RPC with no
+  // host view: without a view its project rows keep the raw host ids. A stored
+  // row names a project whether or not the host still lists it, which is what a
+  // prune is deciding to drop. Undefined when the report cannot say.
+  async function knownProjectIDs() {
+    const report = await rpc("report", { limit: 1, offset: 0 })
+    const items = report?.projects?.items
+    if (report?.status !== "ok" || !Array.isArray(items)) return undefined
+    return new Set(items.map((item) => item?.projectID).filter((id) => typeof id === "string" && id))
+  }
+  // A second confirmation for a prune that would drop most of what is stored. It
+  // never stands alone: the RPC still gets its own `confirm: "delete-unlisted"`.
+  async function dropMostConfirmed(req) {
+    const chunks = []
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      // An oversized body confirms nothing; drain it so the socket stays usable.
+      if (size > 100_000) { req.resume(); return false }
+      chunks.push(chunk)
+    }
+    if (!chunks.length) return false
+    try {
+      return JSON.parse(Buffer.concat(chunks).toString())?.dropMost === true
+    } catch {
+      return false
+    }
+  }
 
   let server
   let lastAvailability
@@ -796,8 +857,26 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     // storage half, and it is only run when asked.
     if (req.method === "POST" && req.url === "/api/prune-unlisted") {
       try {
-        const { entries } = await projectView(upstream, upstreamJSON)
-        const result = await rpc("pruneUnlisted", { confirm: "delete-unlisted", projects: retainedProjects(entries) })
+        const dropMost = await dropMostConfirmed(req)
+        const view = await projectView(upstream, upstreamJSON)
+        const problem = inventoryProblem(view)
+        if (problem) return pruneRefused(res, "untrusted-inventory", `the project inventory could not be trusted (${problem}).`)
+        const projects = retainedProjects(view.entries)
+        const known = await knownProjectIDs()
+        if (!known) {
+          return pruneRefused(res, "unreadable-ledger",
+            "the stored project list could not be read, so a stale inventory could not be detected.")
+        }
+        const keep = new Set(projects)
+        const dropped = [...known].filter((id) => !keep.has(id)).length
+        // More than half gone is either a real cleanup or an inventory that lost
+        // entries somewhere; only a second confirmation may tell them apart.
+        if (!dropMost && dropped * 2 > known.size) {
+          return pruneRefused(res, "stale-inventory",
+            `${dropped} of ${known.size} known projects would be deleted. ` +
+            `Send {"confirm":"delete-unlisted","dropMost":true} to accept.`, { known: known.size, dropped })
+        }
+        const result = await rpc("pruneUnlisted", { confirm: "delete-unlisted", projects })
         return send(res, 200, { ok: true, ...result })
       } catch (error) {
         return send(res, 502, { error: error instanceof Error ? error.message : "prune failed" })
@@ -871,7 +950,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         // The plugin cannot see the host's project list, so the view is built here:
         // chat directories fold into one row, the reviewer's isolation sandbox is left out.
         const [view, loaded] = await Promise.all([
-          projectView(upstream, upstreamJSON).catch(() => ({ entries: [], rows: [] })),
+          projectView(upstream, upstreamJSON).catch(() => ({ entries: [], rows: [], listed: false })),
           // The request already resolved this project; one location read is enough.
           readProjectQuartermasterOptions(directory, readConfigurationSources).catch(() => null),
         ])

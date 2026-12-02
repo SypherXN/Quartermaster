@@ -18,12 +18,15 @@ test("dashboard ignores are reversible; read failures fail open; pruning never a
   let configReads = 0
   let reportInput
   let pruneInput
+  // Host project ids are 40 lowercase hex chars; anything else is not a project
+  // the host could have listed, so the prune guard refuses it.
+  const hexID = (value) => value.toString(16).padStart(40, "0")
   const rows = [
-    { id: "ignored", canonical: "c:\\WORK\\ignored\\child" },
-    { id: "sibling", canonical: "C:/work/ignored-other" },
-    { id: "reviewer", canonical: "C:/work/permission-reviewer-isolation/sandbox" },
-    { id: "temp", canonical: join(tmpdir(), "sandbox") },
-    { id: "chat", canonical: "C:/openchamber/chats/thread" },
+    { id: hexID(1), canonical: "c:\\WORK\\ignored\\child" },
+    { id: hexID(2), canonical: "C:/work/ignored-other" },
+    { id: hexID(3), canonical: "C:/work/permission-reviewer-isolation/sandbox" },
+    { id: hexID(4), canonical: join(tmpdir(), "sandbox") },
+    { id: hexID(5), canonical: "C:/openchamber/chats/thread" },
   ]
   const upstream = createServer(async (req, res) => {
     const path = new URL(req.url, "http://127.0.0.1").pathname
@@ -42,7 +45,10 @@ test("dashboard ignores are reversible; read failures fail open; pruning never a
     if (path.endsWith("/pruneUnlisted")) pruneInput = input
     const output = path.endsWith("/status")
       ? { apiVersion: 1, plans: {}, agents: {}, workTypes: {}, sources: {} }
-      : { apiVersion: 1, status: "ok", totals: {}, costs: {} }
+      // The ledger knows all five projects; the two sandboxes are what a prune drops.
+      : path.endsWith("/report")
+        ? { apiVersion: 1, status: "ok", totals: {}, costs: {}, projects: { items: rows.map(({ id }) => ({ projectID: id })) } }
+        : { apiVersion: 1, status: "ok", totals: {}, costs: {} }
     res.end(JSON.stringify({ output }))
   })
   await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
@@ -55,25 +61,26 @@ test("dashboard ignores are reversible; read failures fail open; pruning never a
     assert.equal((await fetch(`${origin}/api/dashboard`)).status, 200)
     return new Map(reportInput.projects.map((entry) => [entry.id, entry]))
   }
+  const [ignored, sibling, reviewer, temp, chat] = rows.map(({ id }) => id)
   let view = await dashboard()
-  assert.equal(view.get("ignored").exclude, true)
-  assert.equal(view.get("sibling").exclude, undefined)
-  assert.equal(view.get("reviewer").exclude, true)
-  assert.equal(view.get("temp").exclude, true)
-  assert.equal(view.get("chat").bucket, "openchamber-chats")
+  assert.equal(view.get(ignored).exclude, true)
+  assert.equal(view.get(sibling).exclude, undefined)
+  assert.equal(view.get(reviewer).exclude, true)
+  assert.equal(view.get(temp).exclude, true)
+  assert.equal(view.get(chat).bucket, "openchamber-chats")
   const reads = configReads
   assert.equal((await fetch(`${origin}/api/prune-unlisted`, { method: "POST" })).status, 200)
   assert.equal(configReads, reads, "pruning must not read user exclusions")
-  assert.ok(pruneInput.projects.includes("ignored"))
-  assert.ok(pruneInput.projects.includes("sibling"))
-  assert.ok(!pruneInput.projects.includes("reviewer"))
-  assert.ok(!pruneInput.projects.includes("temp"))
+  assert.ok(pruneInput.projects.includes(ignored))
+  assert.ok(pruneInput.projects.includes(sibling))
+  assert.ok(!pruneInput.projects.includes(reviewer))
+  assert.ok(!pruneInput.projects.includes(temp))
   assert.ok(!pruneInput.projects.includes("unlisted-projects"))
   assert.deepEqual(JSON.parse(await readFile(settings, "utf8")), { ignoredProjectDirectories: ["C:/work/ignored"] })
   failConfig = true
   view = await dashboard()
-  assert.equal(view.get("ignored").exclude, undefined)
-  assert.equal(view.get("reviewer").exclude, true)
+  assert.equal(view.get(ignored).exclude, undefined)
+  assert.equal(view.get(reviewer).exclude, true)
   failConfig = false
   const loaded = await (await fetch(`${origin}/api/options`)).json()
   assert.equal((await fetch(`${origin}/api/options`, {
@@ -84,5 +91,5 @@ test("dashboard ignores are reversible; read failures fail open; pruning never a
     method: "POST", body: JSON.stringify({ revision: loaded.revision, options: { ignoredProjectDirectories: [] } }),
   })).status, 200)
   view = await dashboard()
-  assert.equal(view.get("ignored").exclude, undefined)
+  assert.equal(view.get(ignored).exclude, undefined)
 })

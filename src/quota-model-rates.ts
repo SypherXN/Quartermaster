@@ -272,6 +272,8 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
   let mixedIntervalsExcluded = 0
   let mixedPointsExcluded = 0
   let vetoedIntervals = 0
+  /** Points of vetoed intervals; unproven for coverage, like mixed points. */
+  let vetoedPoints = 0
   let cutIntervals = 0
   let pooledPoints = 0
   let pooledDollars = 0
@@ -305,6 +307,7 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
     }
     if (window.some(unusable)) {
       vetoedIntervals += 1
+      vetoedPoints += delta
       continue
     }
     // The guard window is for classification only: a record booked just before the
@@ -351,7 +354,10 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
     let priced = true
     for (const record of owned) {
       const cost = frozenApiCost(record)
-      if (cost === undefined || cost.pricedRecords < 1) {
+      // A frozen price that omits cache spend understates this record's dollars,
+      // so the record does not price the interval: adding it would shrink the
+      // denominator and inflate the rate.
+      if (cost === undefined || cost.pricedRecords < 1 || cost.cacheUnpricedRecords > 0) {
         priced = false
         accumulator.unpricedRecords += 1
       } else {
@@ -381,7 +387,14 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
     }
   }
 
-  const unseenShare = eligiblePoints > 0 ? unseenPoints / eligiblePoints : 0
+  // Unproven means "could not be attributed to exactly one model": unseen usage,
+  // mixed-model intervals and vetoed intervals all fail that test. The share is
+  // over every countable point so a window made mostly of mixed intervals cannot
+  // look proven on the strength of a small clean remainder.
+  const consideredPoints = eligiblePoints + mixedPointsExcluded + vetoedPoints
+  const unseenShare = consideredPoints > 0
+    ? (unseenPoints + mixedPointsExcluded + vetoedPoints) / consideredPoints
+    : 0
   const coverageProven = unseenShare <= QUOTA_MODEL_RATES_UNSEEN_SHARE
   const pooledRate = rate(pooledPoints, pooledDollars)
   const share = windowShare(input.windowName)
@@ -419,9 +432,9 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
       const cyclesVary = indices.length > 1 &&
         Math.max(...indices) / Math.min(...indices) > QUOTA_MODEL_RATES_CYCLE_RATIO
       const suppressedReason = !coverageProven
-        ? `Coverage unproven: ${Math.round(unseenShare * 100)}% of eligible quota points had no usage records (limit ${Math.round(QUOTA_MODEL_RATES_UNSEEN_SHARE * 100)}%).`
+        ? `Coverage unproven: ${Math.round(unseenShare * 100)}% of quota points could not be attributed to a single model (limit ${Math.round(QUOTA_MODEL_RATES_UNSEEN_SHARE * 100)}%).`
         : dollars === null
-          ? "No frozen API price for some of its records; token counts only."
+          ? "No frozen API price for some of its records (cache spend included); token counts only."
           : pointsPerDollar === null || pooledRate === null
             ? "No priced intervals to compare against."
             : model.points < QUOTA_MODEL_RATES_MIN_POINTS || days < QUOTA_MODEL_RATES_MIN_DAYS

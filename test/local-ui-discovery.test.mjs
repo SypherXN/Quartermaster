@@ -62,3 +62,36 @@ test("UI exposes upstream HTTP status without response bodies or credentials", a
   assert.equal(response.status, 409)
   assert.deepEqual(await response.json(), { error: "OpenCode /api/location returned HTTP 401 (no credentials supplied)" })
 })
+
+test("UI keeps one sanitised upstream message for a failure but never a 401 body", async (t) => {
+  const bodies = {
+    500: JSON.stringify({ error: { message: "slow read for http://opencode:hunter2@127.0.0.1:4096/x\nauthorization: Bearer secret" } }),
+    401: JSON.stringify({ error: { message: "private 401 detail must not escape" } }),
+  }
+  let status = 500
+  const host = createServer((_req, res) => {
+    res.writeHead(status, { "content-type": "application/json" }).end(bodies[status])
+  })
+  const url = await listen(host)
+  t.after(() => new Promise((done) => host.close(done)))
+  const ui = createLocalUiServer({ projectDirectory: process.cwd(), port: 0,
+    resolveEndpoint: async () => ({ url }), rediscover: async () => undefined })
+  const origin = await listen(ui)
+  t.after(() => new Promise((done) => ui.close(done)))
+  async function options() {
+    return fetch(`${origin}/api/options`, { headers: { origin, "sec-fetch-site": "same-origin" } })
+  }
+
+  const failed = await options()
+  assert.equal(failed.status, 409)
+  assert.deepEqual(await failed.json(), {
+    error: "OpenCode /api/location returned HTTP 500: slow read for http://[redacted]@127.0.0.1:4096/x authorization: [redacted]",
+  })
+
+  status = 401
+  const rejected = await options()
+  assert.equal(rejected.status, 409)
+  assert.deepEqual(await rejected.json(), {
+    error: "OpenCode /api/location returned HTTP 401 (no credentials supplied)",
+  })
+})
