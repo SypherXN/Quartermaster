@@ -71,6 +71,13 @@ test("normalizes candidates, variants, bindings, and defaults", () => {
   assert.deepEqual(config.localEndpoints, { ollama: "http://127.0.0.1:11434/" })
 })
 
+test("accepts an antigravity usage source", () => {
+  assert.deepEqual(
+    parseConfig({ usageSources: { "google-agy-acp": "antigravity" } }).usageSources,
+    { "google-agy-acp": "antigravity" },
+  )
+})
+
 test("keeps a category reference in the plan and expands it on demand", () => {
   const config = parseConfig({
     categories: {

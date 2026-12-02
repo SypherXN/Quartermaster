@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { ModelRef } from "../src/config.ts"
 import {
-  buildQuotaEligibility, moduleUsageDecision, quotaFreshHeadroom, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaFreshHeadroom, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
 } from "../src/eligibility.ts"
 import { QuotaEstimates } from "../src/quota-estimates.ts"
 import { modelKey, selectModel } from "../src/select.ts"
@@ -314,7 +314,15 @@ function readingAt(at: number, sources: Partial<Record<UsageSourceID, UsageSourc
   const empty = freshSourceAt(at, [])
   return {
     status: "ok",
-    snapshot: { updatedAt: at, sources: { go: sources.go ?? empty, codex: sources.codex ?? empty, cursor: sources.cursor ?? empty } },
+    snapshot: {
+      updatedAt: at,
+      sources: {
+        go: sources.go ?? empty,
+        codex: sources.codex ?? empty,
+        cursor: sources.cursor ?? empty,
+        ...(sources.antigravity ? { antigravity: sources.antigravity } : {}),
+      },
+    },
   }
 }
 
@@ -449,4 +457,120 @@ test("the evidence strategies drop malformed numeric windows instead of ranking 
   })
   assert.equal(quotaFreshHeadroom(sources, mixed, at)(model), 80)
   assert.equal(quotaProtectedPaces(sources, mixed, new QuotaEstimates(), at)(model), 80 / 60)
+})
+
+test("window families isolate independent buckets on multi-family sources", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "google-agy-acp": "antigravity" }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }
+  const claude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }
+  const gpt: ModelRef = { providerID: "google-agy-acp", modelID: "gpt-5.4" }
+  const unmatched: ModelRef = { providerID: "google-agy-acp", modelID: "llama-4-maverick" }
+  const acpRegistry = [gemini, claude, gpt, unmatched]
+
+  const acpReading = (over: { gemini5h?: number; geminiWeekly?: number; claude5h?: number; claudeWeekly?: number }): UsageReadResult => {
+    const windows: UsageWindow[] = [
+      { name: "gemini_5h", usedPercent: over.gemini5h ?? 1.28, state: (over.gemini5h ?? 0) >= 100 ? "rate-limited" : "ok", resetsAt: at + 4 * 60 * MINUTE },
+      { name: "gemini_weekly", usedPercent: over.geminiWeekly ?? 1.07, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      { name: "claude_gpt_5h", usedPercent: over.claude5h ?? 6.66, state: (over.claude5h ?? 0) >= 100 ? "rate-limited" : "ok", resetsAt: at + 2 * 60 * MINUTE },
+      { name: "claude_gpt_weekly", usedPercent: over.claudeWeekly ?? 3.33, state: "ok", resetsAt: at + 5 * 24 * 60 * MINUTE },
+    ]
+    const empty = freshSourceAt(at, [])
+    return {
+      status: "ok",
+      snapshot: {
+        updatedAt: at,
+        sources: { go: empty, codex: empty, cursor: empty, antigravity: freshSourceAt(at, windows) },
+      },
+    }
+  }
+
+  // Claude/GPT 5h at 100%, Gemini near 0: Gemini is available with full headroom, Claude/GPT and unmatched are limited.
+  const claudeFull = acpReading({ gemini5h: 1.28, geminiWeekly: 1.07, claude5h: 100, claudeWeekly: 50 })
+  const claudeFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], claudeFull)
+  assert.equal(claudeFullEligibility.get(modelKey(gemini))?.status, "available")
+  assert.equal(claudeFullEligibility.get(modelKey(claude))?.status, "limited")
+  assert.equal(claudeFullEligibility.get(modelKey(gpt))?.status, "limited")
+  assert.equal(claudeFullEligibility.get(modelKey(unmatched))?.status, "limited")
+  assert.deepEqual(moduleUsageDecision(gemini, sources, [], claudeFull), { quota: "available" })
+  assert.deepEqual(moduleUsageDecision(claude, sources, [], claudeFull), { quota: "limited", skip: "limited" })
+
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gemini), 100 - 1.28)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(claude), 0)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gpt), 0)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(unmatched), 0)
+  assert.equal(quotaClocks(sources, claudeFull)(gemini)?.resetsAt, at + 4 * 60 * MINUTE)
+  assert.equal(quotaClocks(sources, claudeFull)(claude)?.resetsAt, at + 2 * 60 * MINUTE)
+
+  // Mirror case: Gemini 5h at 100% blocks only Gemini (and unmatched fallback).
+  const geminiFull = acpReading({ gemini5h: 100, geminiWeekly: 20, claude5h: 6.66, claudeWeekly: 3.33 })
+  const geminiFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], geminiFull)
+  assert.equal(geminiFullEligibility.get(modelKey(gemini))?.status, "limited")
+  assert.equal(geminiFullEligibility.get(modelKey(claude))?.status, "available")
+  assert.equal(geminiFullEligibility.get(modelKey(gpt))?.status, "available")
+  assert.equal(geminiFullEligibility.get(modelKey(unmatched))?.status, "limited")
+  assert.equal(quotaFreshHeadroom(sources, geminiFull, at)(claude), 100 - 6.66)
+
+  // Unmatched model falls back to all windows (min across them).
+  const mixed = acpReading({ gemini5h: 10, geminiWeekly: 5, claude5h: 40, claudeWeekly: 20 })
+  assert.equal(quotaFreshHeadroom(sources, mixed, at)(gemini), 90)
+  assert.equal(quotaFreshHeadroom(sources, mixed, at)(claude), 60)
+  assert.equal(quotaFreshHeadroom(sources, mixed, at)(unmatched), 60)
+
+  // Window protection on one family does not penalize the other family.
+  const riskyClaude = acpReading({ gemini5h: 10, geminiWeekly: 10, claude5h: 80, claudeWeekly: 10 })
+  const estimates = historyFor("antigravity", riskyClaude.snapshot.sources.antigravity!.windows[2], [
+    { at: at - 15 * MINUTE, percent: 65 },
+    { at, percent: 80 },
+  ])
+  const protectedPace = quotaProtectedPaces(sources, riskyClaude, estimates, at)
+  assert.equal(protectedPace(gemini), quotaPaces(sources, riskyClaude, at)(gemini))
+  assert.ok((protectedPace(claude) ?? 0) < (quotaPaces(sources, riskyClaude, at)(claude) ?? 0))
+})
+
+test("window families are case-insensitive and leave non-family sources unchanged", () => {
+  const at = 1_000 * MINUTE
+  const openaiModel: ModelRef = { providerID: "openai", modelID: "GPT-5.4" }
+  const openaiSources = { openai: "codex" }
+
+  // primary_5h at 100% + secondary_7d at 20%: gpt-* matches neither primary nor secondary -> falls back to all windows.
+  const codexReading = readingAt(at, {
+    codex: freshSourceAt(at, [
+      { name: "primary_5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 60 * MINUTE },
+      { name: "secondary_7d", usedPercent: 20, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+    ]),
+  })
+  assert.equal(buildQuotaEligibility([openaiModel], openaiSources, [], codexReading).get(modelKey(openaiModel))?.status, "limited")
+  assert.equal(quotaFreshHeadroom(openaiSources, codexReading, at)(openaiModel), 0)
+
+  // Case-insensitive matching on family and model ID, and secondary does not match gpt-*.
+  const mixedCase: ModelRef = { providerID: "google-agy-acp", modelID: "GEMINI-4-NEON" }
+  const caseReading = readingAt(at, {
+    codex: freshSourceAt(at, [
+      { name: "Gemini_5H", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "CLAUDE_GPT_14D", usedPercent: 100, state: "rate-limited", resetsAt: at + 14 * 24 * 60 * MINUTE },
+    ]),
+  })
+  assert.equal(
+    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading)
+      .get(modelKey(mixedCase))?.status,
+    "available",
+  )
+  assert.equal(
+    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading)
+      .get(modelKey(openaiModel))?.status,
+    "limited",
+  )
+
+  // Go rolling/weekly/monthly have 0 families -> behave exactly as before.
+  const goModel: ModelRef = { providerID: "opencode-go", modelID: "weekly-model" }
+  const goReading = readingAt(at, {
+    go: freshSourceAt(at, [
+      { name: "rolling", usedPercent: 100, state: "rate-limited", resetsAt: at + 60 * MINUTE },
+      { name: "weekly", usedPercent: 5, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      { name: "monthly", usedPercent: 10, state: "ok", resetsAt: at + 30 * 24 * 60 * MINUTE },
+    ]),
+  })
+  assert.equal(buildQuotaEligibility([goModel], { "opencode-go": "go" }, [], goReading).get(modelKey(goModel))?.status, "limited")
+  assert.equal(quotaFreshHeadroom({ "opencode-go": "go" }, goReading, at)(goModel), 0)
 })

@@ -644,7 +644,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     const endpoint = recoveredEndpoint ?? (resolveEndpoint ? await resolveEndpoint() : {
       url: upstream.origin, auth: { type: "basic", username: "opencode", password: token },
     })
-    if (!endpoint) throw new Error("No healthy OpenCode service is available")
+    if (!endpoint) throw new Error("No OpenCode credential is available: the host supplied none that verified and no OpenCode background service is registered")
     try {
       return await upstreamRequest(endpoint, url, { method, body, timeoutMs })
     } catch (error) {
@@ -970,7 +970,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         if (!sources || typeof sources !== "object" || Array.isArray(sources)) throw new Error("status")
         const status = Object.entries(sources).map(([providerID, source]) => {
           if (!source || typeof source !== "object" ||
-            (source.sourceID !== undefined && !["go", "codex", "cursor", "claude-agent"].includes(source.sourceID)) ||
+            (source.sourceID !== undefined && !["go", "codex", "cursor", "claude-agent", "antigravity"].includes(source.sourceID)) ||
             (source.authenticated !== undefined && typeof source.authenticated !== "boolean") || typeof source.stale !== "boolean" ||
             !["available", "limited", "unknown"].includes(source.availability) ||
             !(source.checkedAt === undefined || source.checkedAt === null || Number.isFinite(source.checkedAt)) ||
@@ -1270,6 +1270,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const child = spawn(process.execPath, process.argv.slice(1), {
       cwd: process.cwd(),
       detached: true,
+      windowsHide: true,
       stdio: "ignore",
       env: { ...process.env, QUARTERMASTER_GATEWAY_CHILD: "1" },
     })

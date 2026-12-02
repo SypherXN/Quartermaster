@@ -449,7 +449,7 @@ details.plan[open]>summary{margin-bottom:18px}
   <div class="sidebar-foot"><span class="badge neutral"><span class="local-dot"></span>Local workspace</span><p>Deliberate routing.<br>A little more headroom.</p></div>
 </aside>
 <div class="workspace">
-<header class="topbar"><span>Workspace <span class="muted">/</span> <strong id="breadcrumb">Overview</strong></span><span id="project-label" class="mono muted">NOT CONNECTED</span></header>
+<header class="topbar"><span>Workspace <span class="muted">/</span> <strong id="breadcrumb">Overview</strong></span><span id="project-label" class="mono muted">—</span></header>
 <main class="content" id="main" tabindex="-1">
 <section data-page="overview" class="fade-in" aria-labelledby="overview-heading">
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">01</span>Workspace ledger</div><h1 id="overview-heading">Workspace ledger.</h1><p>Your model inventory, routing plans, and available headroom.<br>A clear record of what keeps the work moving.</p></div><button id="refresh-dashboard" class="primary head-action" type="button">↻ &nbsp; Refresh workspace</button></div>
@@ -519,6 +519,7 @@ details.plan[open]>summary{margin-bottom:18px}
   <div id="ignored-projects"></div>
   <div id="provider-priority"></div>
   <div id="plan-allowances"></div>
+  <div id="usage-sources"></div>
   <div id="budget-readings" class="settings-card"></div>
    </div>
    </div>
@@ -563,9 +564,10 @@ details.plan[open]>summary{margin-bottom:18px}
 </section>
 <section data-page="quota" hidden class="fade-in" aria-labelledby="quota-heading">
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">06</span>Provider quota</div><h1 id="quota-heading">Quota.</h1><p>Provider windows from the latest snapshot. A missing percent or reset stays unknown.</p></div><button id="refresh-quota" type="button" class="head-action">↻ &nbsp; Refresh quota</button></div>
-  <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button></div>
+  <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button><button type="button" class="tab" role="tab" id="quota-tab-efficiency" aria-selected="false" aria-controls="quota-panel-efficiency" tabindex="-1"><span class="register-index" aria-hidden="true">03</span>Efficiency</button></div>
   <div class="tab-panel" id="quota-panel-usage" role="tabpanel" aria-labelledby="quota-tab-usage" tabindex="0"><div id="quota-providers" class="usage-grid"></div><p id="quota-status" class="status-line" role="status" aria-live="polite">Quota loads with this page.</p></div>
   <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div id="quota-estimates" class="usage-grid"></div></div>
+  <div class="tab-panel" id="quota-panel-efficiency" role="tabpanel" aria-labelledby="quota-tab-efficiency" tabindex="-1" hidden><div id="quota-efficiency" class="usage-grid"></div></div>
 </section>
 <footer class="footer"><span>QUARTERMASTER <span aria-hidden="true">/</span> MODEL SUPPLY OFFICE</span><span>Local data. Explicit actions. No background inference.</span></footer>
 </main></div></div>
@@ -585,7 +587,7 @@ function mirrorStatus(node){
 }
 function lockOptions(locked){if(optionsFields)optionsFields.disabled=locked;if(poolFields)poolFields.disabled=locked;if(categoryFields)categoryFields.disabled=locked;paintAccess()}
 let revision, saved, draft, settingsPath=''
-let canWrite=false
+let canWrite=false, settingsRead=false
 function ownCopy(value){
   if(Array.isArray(value))return value.map(item=>ownCopy(item))
   if(!value||typeof value!=='object')return value
@@ -631,6 +633,10 @@ function costText(costs){const values=costs?.currencies;return Array.isArray(val
 function hostCostText(costs){const host=costs?.hostReported;if(!host||!known(host.amount))return null;const missing=known(host.missingRecords)&&host.missingRecords>0?` · ${number(host.missingRecords)} step${host.missingRecords===1?'':'s'} unpriced` : '';return `${number(host.amount)} ${host.currency||'USD'}${missing}`}
 function providerDimensions(){return (currentReport?.dimensions?.items||[]).filter(item=>item.dimension==='provider')}
 function telemetryIssue(){return dashboardData&&!currentReport?`Telemetry unavailable.${typeof dashboardData.reportError==='string'&&dashboardData.reportError?` ${dashboardData.reportError}`:''}`:''}
+function paintProjectLabel(){
+ const projectID=dashboardData?.projectID??currentReport?.projectID
+ const project=document.querySelector('#project-label');if(project)project.textContent=projectID?`PROJECT / ${projectID}`:settingsRead?'CONNECTED':'—'
+}
 function paintOverview(){
  const report=currentReport, snapshot=dashboardData||report, totals=report?.totals, plans=snapshot?.plans??report?.plans
  const providers=catalogData?.providers
@@ -639,8 +645,7 @@ function paintOverview(){
  const rows=[...providerDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0)), max=Math.max(0,...rows.map(item=>item.observedTokens||0))
   const providerLabel=item=>{const name=item.value||'Unattributed';if(item.unknownCacheRecords>0||item.cacheHitRate===null||!known(item.cacheHitRate))return name;return `${name} · ${Math.round(item.cacheHitRate*100)}% cache hit`}
   mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
- const projectID=snapshot?.projectID??report?.projectID
- const project=document.querySelector('#project-label');if(project)project.textContent=projectID?`PROJECT / ${projectID}`:'NOT CONNECTED'
+  paintProjectLabel()
    paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsCompaction();paintPlugins()
  }
     // Model rows carry value "provider/model"; agents and plugins are already folded in.
@@ -1556,8 +1561,8 @@ function estimateFresh(source,now=Date.now()){
   return source?.stale!==true&&source?.authenticated!==false&&observedAt!==undefined&&observedAt<=now&&now-observedAt<=5*60000
 }
 // On-demand quota efficiency by model. Nothing here runs on a dashboard refresh:
-// each provider card holds a collapsed section, and expanding it fetches one
-// analysis per quota window. The estimator is pure server code; this only renders it.
+// the Efficiency tab holds one expanded card per provider, and showing it fetches
+// one analysis per quota window. The estimator is pure server code; this only renders it.
 const MODEL_RATES_TTL_MS=60000
 const modelRatesCache=new Map()
 let modelRatesGeneration=0
@@ -1684,41 +1689,38 @@ async function modelRatesWindow(sourceID,windowName){
 }
 async function loadModelRates(source,body){
   const generation=modelRatesGeneration
- const windows=(source.windows||[]).filter(window=>typeof window.name==='string'&&window.name)
+  const windows=orderedWindows((source.windows||[]).filter(window=>typeof window.name==='string'&&window.name),window=>window.name,()=>source.sourceID)
  if(!windows.length){body.replaceChildren(h('p',{class:'hint',text:'No quota window to analyse.'}));return}
  body.replaceChildren(h('p',{class:'hint',text:'Reading archived quota observations…'}))
  const entries=await Promise.all(windows.map(window=>modelRatesWindow(source.sourceID,window.name)))
   if(generation!==modelRatesGeneration||body.isConnected===false)return
  body.replaceChildren(...entries.map((entry,index)=>modelRatesBlock(windows[index],entry)))
 }
-// Open state survives the ~30 s repaint: in-memory, keyed by provider + usage source
-// (the section is one per source; its window blocks have no separate open state).
-const modelRatesOpen=new Set()
-function modelRatesOpenKey(source){return JSON.stringify([source.providerID,source.sourceID])}
+// The Efficiency tab is the only caller, so a repaint there re-renders from the
+// TTL cache and only a new generation (or an expired cache) asks the gateway again.
 function modelRatesSection(source){
- const openKey=modelRatesOpenKey(source)
- const details=h('details',{class:'wh-details model-rates'})
- details.append(h('summary',{},h('strong',{text:'Quota efficiency by model'}),h('span',{class:'hint',text:' · compares the plan against API pricing'})))
- const body=h('div',{class:'model-rates-body'},h('p',{class:'hint',text:'Expand to compute from archived quota observations and frozen API prices.'}))
- details.append(body)
- let loading=false
- const load=async()=>{
-  if(loading)return
-  loading=true
-  try{await loadModelRates(source,body)}finally{loading=false}
- }
- details.addEventListener('toggle',()=>{
-  if(details.open){modelRatesOpen.add(openKey);void load()}
-  else modelRatesOpen.delete(openKey)
- })
- if(modelRatesOpen.has(openKey)){details.open=true;void load()}
- return details
+ const body=h('div',{class:'model-rates-body'})
+ void loadModelRates(source,body)
+ return h('div',{class:'model-rates'},
+  h('p',{class:'hint'},h('strong',{text:'Quota efficiency by model'}),h('span',{class:'hint',text:' · compares the plan against API pricing'})),
+  body)
 }
+function quotaEfficiencyCard(source){
+ const id=source.providerID
+ const provider=catalogData?.providers.find(item=>item.id===id)
+ return h('section',{class:'panel'},
+  h('div',{class:'panel-head'},h('div',{},h('h2',{text:provider?.name||id}),h('p',{class:'mono',text:id}))),
+  modelRatesSection(source))
+}
+function paintQuotaEfficiency(){
+ const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID&&item.sourceID&&item.windows?.length)
+ mount('#quota-efficiency',...(sources.length?sources.map(quotaEfficiencyCard):[h('p',{class:'hint',text:'No provider windows to analyse yet.'})]))
+}
+// The visible quota view; paintUsage repaints the Efficiency pane only while it shows.
+let quotaView='usage'
 function paintUsage(){
  const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID)
  const cards=[]
- const liveRateKeys=new Set(sources.filter(item=>item.sourceID&&item.windows?.length).map(modelRatesOpenKey))
- for(const key of [...modelRatesOpen])if(!liveRateKeys.has(key))modelRatesOpen.delete(key)
  for(const source of sources){
   const id=source.providerID
   const provider=catalogData?.providers.find(item=>item.id===id)
@@ -1726,7 +1728,7 @@ function paintUsage(){
   const quota=h('div',{class:'quota'})
   if(source.reason)quota.append(h('p',{class:'hint',text:source.reason}))
   if(!source.windows?.length)quota.append(h('p',{class:'hint',text:'No quota window is available. A provider reset time is unknown.'}))
-  for(const window of source.windows||[]){
+  for(const window of orderedWindows(source.windows,undefined,()=>source.sourceID)){
    const windowNode=h('div',{class:'quota-window'},h('div',{class:'bar-label'},h('strong',{text:windowLabel(window.label)||'Quota window'}),h('span',{class:'mono',text:known(window.percent)?`${number(window.percent)}% used`:'Usage unknown'})))
    if(known(window.percent)){
     const fill=h('div',{class:'bar-fill'});fill.setAttribute('style',`width:${Math.max(0,Math.min(100,window.percent))}%`)
@@ -1744,12 +1746,12 @@ function paintUsage(){
    if(source.sourceID)quota.append(h('p',{class:'time',text:`Usage source · ${source.sourceID}`}))
    if(source.observedAt)quota.append(h('p',{class:'time',text:`Quota observed · ${timeText(source.observedAt)}${source.stale?' · STALE — cached reading; workspace refresh may return the same observation':''}`}))
    card.append(quota)
-   if(source.sourceID&&source.windows?.length)card.append(modelRatesSection(source))
   cards.push(card)
  }
  mount('#quota-providers',...(cards.length?cards:[empty('No quota snapshot yet.','Open this page through the local gateway, or refresh quota. Missing windows stay unknown.')]))
 
  paintUsageEstimates()
+ if(quotaView==='efficiency')paintQuotaEfficiency()
 }
 
 // Per-window saved estimates. One kind=windows fetch per sourceID+windowName per cache window (HISTORY_TTL_MS),
@@ -1769,8 +1771,51 @@ function historyKey(sourceID,windowName){return JSON.stringify([sourceID,windowN
 // Providers name their windows differently; the page shows one scheme. This label is display
 // text only: the raw name stays the key for history requests, expand state and fixed-budget
 // matching, and two raw names may share a label without becoming one row.
-const WINDOW_LABELS=new Map([['primary_5h','5h'],['secondary_5h','5h'],['5h','5h'],['rolling','5h rolling'],['secondary_7d','weekly'],['primary_7d','weekly'],['7d','weekly'],['weekly','weekly'],['monthly','monthly'],['30d','monthly'],['daily','daily'],['1d','daily']])
-function windowLabel(name){return typeof name==='string'?WINDOW_LABELS.get(name.toLowerCase())??name:name}
+const WINDOW_LABELS=new Map([['primary_5h','5h'],['secondary_5h','5h'],['rolling','5h rolling'],['secondary_7d','weekly'],['primary_7d','weekly']])
+// Standard durations. A bare duration is its own label; a family-prefixed name (gemini_5h,
+// claude_gpt_weekly) keeps its family and appends the standard duration.
+const WINDOW_DURATIONS=new Map([['5h','5h'],['7d','weekly'],['weekly','weekly'],['30d','monthly'],['monthly','monthly'],['1d','daily'],['daily','daily']])
+function windowLabel(name){
+ if(typeof name!=='string')return name
+ const lower=name.toLowerCase()
+ const standard=WINDOW_LABELS.get(lower)??WINDOW_DURATIONS.get(lower)
+ if(standard!==undefined)return standard
+ const cut=lower.lastIndexOf('_')
+ if(cut<1)return name
+ const duration=WINDOW_DURATIONS.get(lower.slice(cut+1))
+ return duration===undefined?name:`${name.slice(0,cut).replace(/_/g,'/')} · ${duration}`
+}
+// Shortest window first: 5h and rolling, daily, weekly, monthly, then anything unrecognised.
+const WINDOW_ORDER=new Map([['5h',0],['5h rolling',0],['daily',1],['weekly',2],['monthly',3]])
+const WINDOW_UNRANKED=WINDOW_ORDER.size
+function windowRank(name){
+ const label=windowLabel(name)
+ if(typeof label!=='string')return WINDOW_UNRANKED
+ const cut=label.lastIndexOf(' · ')
+ return WINDOW_ORDER.get((cut<0?label:label.slice(cut+3)).toLowerCase())??WINDOW_UNRANKED
+}
+function windowFamily(name){
+ const label=windowLabel(name)
+ const cut=typeof label==='string'?label.lastIndexOf(' · '):-1
+ return cut<0?'':label.slice(0,cut).toLowerCase()
+}
+// One order for every Quota surface: shortest first, then family, then the raw name, so the
+// list never depends on the order a source sent its windows. Providers keep their own order.
+function windowOrder(left,right){
+ const rank=windowRank(left)-windowRank(right)
+ if(rank)return rank
+ const family=windowFamily(left),other=windowFamily(right)
+ if(family!==other)return family<other?-1:1
+ return left<right?-1:left>right?1:0
+}
+function orderedWindows(windows,keyOf=window=>window?.label||window?.name,sourceOf=()=>undefined){
+ const group=window=>{
+  if(sourceOf(window)!=='antigravity')return 2
+  const family=windowFamily(keyOf(window))
+  return family==='gemini'?0:family==='claude/gpt'?1:2
+ }
+ return [...(windows||[])].sort((left,right)=>group(left)-group(right)||windowOrder(keyOf(left),keyOf(right)))
+}
 function apiValueStale(window,source){
  // Backend proves currency-dollar freshness by exact clock equality with the quota observation;
  // anything unequal — older or future — is suppressed, never presented as current.
@@ -2264,7 +2309,7 @@ function providerTiles(){
  return [...tiles.values()].filter(tile=>tile.windows.size)
 }
 function windowTileNode(tile){
- const cards=[...tile.windows.values()]
+ const cards=orderedWindows(tile.windows.values(),card=>card.windowName||card.window.label,card=>card.sourceID)
  const fresh=cards.map(card=>estimateFresh(card.source))
  const badge=fresh.every(Boolean)?{tone:'neutral',text:'Fresh quota'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
  const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
@@ -2718,8 +2763,6 @@ function renderDashboard(data){
   const hasUsage=Array.isArray(data.usage)||!!data.availability||!!data.sources||!!report?.availability||Array.isArray(listed)
   usageData=hasUsage?attachCooldowns(usage||[], listed):null
   paintOverview();paintUsage()
-   const label=document.querySelector('#project-label'), projectID=typeof data.projectID==='string'?data.projectID:report?.projectID
-  if(label)label.textContent=projectID?`PROJECT / ${projectID}`:'NOT CONNECTED'
   const reportTime=epoch(report?.generatedAt),when=data.reportReused===true&&reportTime!==undefined?reportTime:(epoch(data.generatedAt)??reportTime) /* a memoised report is older than its envelope: stamp the sentence with the time its totals are from */
     setDashboardStatus(`Workspace snapshot ${timeText(when)}. ${telemetryIssue()||'Telemetry shown from the report timestamp.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`)
   const quotaStatus=data.availability?.status||report?.availability?.status
@@ -2865,6 +2908,24 @@ function parseAllowanceLines(text){
   }
   return out
 }
+const usageSourceIDs=['go','codex','cursor','claude-agent','antigravity']
+let usageSourcesDraftText=null
+function parseUsageSourceLines(text,strict){
+  const out={}
+  for(const [index,raw] of String(text).split(/\r?\n/).entries()){
+    const line=raw.trim()
+    if(!line)continue
+    const at=line.indexOf(':')
+    const provider=at<0?'':line.slice(0,at).trim(), source=at<0?'':line.slice(at+1).trim()
+    if(!provider||!source||/\s/.test(provider)){
+      if(strict)throw Error(`Usage sources: line ${index+1} needs provider: source.`)
+      continue
+    }
+    if(strict&&!usageSourceIDs.includes(source))throw Error(`Usage sources: line ${index+1} has an unknown source "${source}"; use go, codex, cursor, claude-agent or antigravity.`)
+    out[provider]=source
+  }
+  return out
+}
 function normalizeProviderPriority(value){
   if(!Array.isArray(value))throw Error('Preferred providers must be a list')
   const seen=new Set(),out=[]
@@ -2880,6 +2941,7 @@ function editedOptions(){
   if(!draft)throw Error('Load project options before applying')
   const out=ownCopy(draft)
   if(allowanceDraftText!==null)out.planAllowances=parseAllowanceLines(allowanceDraftText)
+  if(usageSourcesDraftText!==null)out.usageSources=parseUsageSourceLines(usageSourcesDraftText,true)
   out.plans=normalizePlans(out.plans)
   out.categories=normalizeCategories(out.categories)
   out.agents=normalizeMap(out.agents,'agent')
@@ -2904,7 +2966,7 @@ function editedOptions(){
   }
   return out
 }
-function show(options){draft=ownCopy(options);allowanceDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
+function show(options){draft=ownCopy(options);allowanceDraftText=null;usageSourcesDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
 function setPlanModels(plan,models){if(!draft?.plans)throw Error('Load project options before applying');draft.plans[plan]=models.slice();renderBoard()}
 function moveItem(list,index,delta){const target=index+delta;if(target<0||target>=list.length)return;list.splice(target,0,list.splice(index,1)[0]);renderBoard()}
 function moveKey(object,key,delta){
@@ -3403,7 +3465,7 @@ function renderCategories(){
 }
 function renderBoard(){
   if(typeof document.createElement!=='function'||!draft)return
-  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects'),providerPriority:document.querySelector('#provider-priority'),planAllowances:document.querySelector('#plan-allowances')}
+  const mounts={pools:document.querySelector('#shared-pools'),probes:document.querySelector('#probes'),plans:document.querySelector('#plans'),categories:document.querySelector('#categories'),modules:document.querySelector('#modules'),agents:document.querySelector('#agents'),limits:document.querySelector('#limits'),ignoredProjects:document.querySelector('#ignored-projects'),providerPriority:document.querySelector('#provider-priority'),planAllowances:document.querySelector('#plan-allowances'),usageSources:document.querySelector('#usage-sources')}
    if(Object.values(mounts).some(node=>!node||typeof node.replaceChildren!=='function'))return
    variantRefreshers=[]
   const inPool=pooled(), inProbe=probed()
@@ -3600,6 +3662,13 @@ function renderBoard(){
     h('p',{class:'hint',id:'go-allowance-tier-hint',text:'Optional. Select your tier to use public catalog allowances in Quota efficiency. Disabled uses no catalog allowances.'}),
     h('label',{class:'field wide',for:'plan-allowances-input'},h('span',{text:'Monthly dollar allowances'}),allowanceInput),
     h('p',{class:'hint',id:'plan-allowances-hint',text:'Display only, for the Quota efficiency pane: one "provider/model: dollars" per line gives each model its own monthly allowance. Manual allowances override catalog values. Routing ignores this list.'})))
+  const configuredSources=draft.usageSources&&typeof draft.usageSources==='object'&&!Array.isArray(draft.usageSources)?draft.usageSources:{}
+  const sourceLines=Object.entries(configuredSources).map(([provider,source])=>`${provider}: ${source}`)
+  const usageSourcesInput=h('textarea',{id:'usage-sources-input',rows:'4',spellcheck:'false',placeholder:'openai: codex','aria-describedby':'usage-sources-hint',value:usageSourcesDraftText??sourceLines.join('\n')})
+  usageSourcesInput.addEventListener('input',()=>{usageSourcesDraftText=usageSourcesInput.value;draft.usageSources=parseUsageSourceLines(usageSourcesInput.value)})
+  mounts.usageSources.replaceChildren(h('div',{class:'plan settings-card'},
+    h('label',{class:'field wide',for:'usage-sources-input'},h('span',{text:'Usage sources'}),usageSourcesInput),
+    h('p',{class:'hint',id:'usage-sources-hint',text:'Maps a provider ID to the quota source it reports under, for example openai: codex. One provider: source per line; blank lines are dropped and a repeated provider keeps its last line. Source is one of go, codex, cursor, claude-agent or antigravity; an unknown source is reported before Apply saves. An empty list maps no provider, which is a valid change.'})))
   paintAccess()
 }
 function poolProbeNote(){
@@ -4052,6 +4121,8 @@ async function loadOptions(){
     canWrite=body.writable===true
     settingsPath=typeof body.path==='string'?body.path:''
     show(saved)
+    settingsRead=true
+    paintProjectLabel()
     optionsStatus.textContent=loadedMessage()
   }catch(error){
     revision=undefined
@@ -4158,15 +4229,17 @@ function selectUsageView(name){
   }
 }
 for(const view of usageViews){const tab=document.getElementById(`tab-${view}`);if(tab)tab.addEventListener('click',()=>selectUsageView(view))}
-const quotaViews=['usage','estimates']
+const quotaViews=['usage','estimates','efficiency']
 function selectQuotaView(name){
+  quotaView=name
   for(const [index,view] of quotaViews.entries()){
     const panel=document.getElementById(`quota-panel-${view}`),tab=document.getElementById(`quota-tab-${view}`)
     if(panel){panel.hidden=view!==name;panel.tabIndex=view===name?0:-1}
     if(tab){tab.setAttribute('aria-selected',String(view===name));tab.tabIndex=view===name?0:-1}
   }
-  // The saved-window rows only ask the gateway once their tiles are showing.
+  // These panes only ask the gateway once they are showing; leaving them asks for nothing.
   if(name==='estimates')paintUsageEstimates()
+  if(name==='efficiency')paintQuotaEfficiency()
 }
 for(const [index,view] of quotaViews.entries()){
   const tab=document.getElementById(`quota-tab-${view}`)

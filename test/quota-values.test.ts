@@ -704,6 +704,61 @@ test("uses catalog route ids for quota aliases while ordinary reports keep upstr
   assert.equal(quotaPricesFromModels(targetDrift).has("claude-agent/opus"), false)
 })
 
+test("google-agy-acp Claude models copy opencode target prices only when source name matches and target exists", () => {
+  const targets = [
+    catalogModel("opencode", "claude-opus-5-5", "Claude Opus 5.5", [catalogRow(5, 25)]),
+    catalogModel("opencode", "claude-sonnet-5-5", "Claude Sonnet 5.5", [catalogRow(3, 15)]),
+  ]
+  const acpModels = [
+    catalogModel("google-agy-acp", "claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    catalogModel("google-agy-acp", "claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    catalogModel("google-agy-acp", "claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    catalogModel("google-agy-acp", "claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+    catalogModel("google-agy-acp", "claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    catalogModel("google-agy-acp", "claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+  ]
+  const quota = quotaPricesFromModels([...targets, ...acpModels])
+  for (const tier of ["low", "medium", "high"]) {
+    assert.equal(quota.get(`google-agy-acp/claude-opus-5-5-${tier}`)?.[0].input, 5)
+    assert.equal(quota.get(`google-agy-acp/claude-sonnet-5-5-${tier}`)?.[0].input, 3)
+  }
+
+  const wrongName = quotaPricesFromModels([
+    ...targets,
+    ...acpModels.map((model) => ({ ...model, name: `${model.name} Renamed` })),
+  ])
+  for (const model of acpModels) {
+    assert.equal(wrongName.has(`google-agy-acp/${model.modelID}`), false)
+  }
+
+  const missingTarget = quotaPricesFromModels(acpModels)
+  for (const model of acpModels) {
+    assert.equal(missingTarget.has(`google-agy-acp/${model.modelID}`), false)
+  }
+})
+
+test("google-agy-acp Gemini models copy the catalog's opencode list prices by base model and skip unpriced ones", () => {
+  const targets = [
+    catalogModel("opencode", "gemini-4-neon", "Gemini 4 Neon", [catalogRow(3, 15, 0.15, 0)]),
+    catalogModel("opencode", "gemini-4-hydrogen", "Gemini 4 Hydrogen", [catalogRow(1.5, 7.5, 0.075, 0)]),
+  ]
+  const ids = ["neon-medium", "neon-high", "neon-xhigh", "hydrogen-low", "hydrogen-medium"]
+  const acpModels = ids.map((id) => catalogModel("google-agy-acp", `gemini-4-${id}`, id))
+  const unpriced = [
+    catalogModel("google-agy-acp", "gemini-4-carbon-high", "carbon"),
+    catalogModel("google-agy-acp", "orchestrator", "Orchestrator"),
+  ]
+  const quota = quotaPricesFromModels([...targets, ...acpModels, ...unpriced])
+  for (const id of ids) {
+    const rows = quota.get(`google-agy-acp/gemini-4-${id}`)
+    assert.equal(rows?.[0].input, id.startsWith("neon") ? 3 : 1.5)
+    assert.equal(rows?.[0].cacheWrite, 0)
+  }
+  for (const model of unpriced) assert.equal(quota.has(`google-agy-acp/${model.modelID}`), false)
+  const missingTarget = quotaPricesFromModels(acpModels)
+  for (const model of acpModels) assert.equal(missingTarget.has(`google-agy-acp/${model.modelID}`), false)
+})
+
 test("prices every token component and selects short/long context tiers from the derived table", async () => {
   const models = routeCatalog()
   const quota = quotaPricesFromModels(models)

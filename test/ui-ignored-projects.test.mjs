@@ -76,8 +76,9 @@ async function pageHarness(initial) {
   const editor = () => findNode(nodes.get("#ignored-projects"), (entry) => entry.attributes?.id === "ignored-projects-input")
   const hint = () => findNode(nodes.get("#ignored-projects"), (entry) => entry.attributes?.id === "ignored-projects-hint")
   const priorityEditor = () => findNode(nodes.get("#provider-priority"), (entry) => entry.attributes?.id === "provider-priority-input")
+  const usageSourcesEditor = () => findNode(nodes.get("#usage-sources"), (entry) => entry.attributes?.id === "usage-sources-input")
   return {
-    page, context, nodes, editor, hint, priorityEditor,
+    page, context, nodes, editor, hint, priorityEditor, usageSourcesEditor,
     click: (selector) => nodes.get(selector)?.handlers.click?.(),
     load: () => runInContext("saved=JSON.parse(initial);revision=1;canWrite=true;show(saved)", context),
     type: (text) => {
@@ -303,4 +304,74 @@ test("preferred providers render in Settings and round-trip through Load and App
   harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
   await pending
   assert.deepEqual(harness.body().options.providerPriority, ["openai", "claude-agent"])
+})
+
+test("usage sources render from the loaded draft with an untouched round-trip", async () => {
+  const page = await readPage()
+  const settings = page.slice(page.indexOf('id="panel-settings"'), page.indexOf('id="budget-readings"'))
+  assert.match(settings, /id="usage-sources"/, "the editor sits in the settings panel")
+
+  const empty = await pageHarness(baseOptions)
+  empty.load()
+  assert.equal(empty.usageSourcesEditor().value, "")
+
+  const loaded = { openai: "codex", "google-agy-acp": "antigravity" }
+  const harness = await pageHarness({ ...baseOptions, usageSources: loaded })
+  harness.load()
+  assert.equal(harness.usageSourcesEditor().value, "openai: codex\ngoogle-agy-acp: antigravity")
+  assert.equal(harness.usageSourcesEditor().getAttribute("aria-describedby"), "usage-sources-hint")
+  const hint = findNode(harness.nodes.get("#usage-sources"), entry => entry.attributes?.id === "usage-sources-hint")
+  assert.match(hint.textContent, /openai: codex/)
+  assert.match(hint.textContent, /An empty list maps no provider, which is a valid change/)
+
+  assert.deepEqual(harness.requests(), [], "an untouched load makes no save")
+  assert.deepEqual(harness.draft().usageSources, loaded, "an untouched load leaves the loaded mapping unchanged")
+})
+
+test("usage sources parse typed lines, drop blanks and keep the last repeat", async () => {
+  const harness = await pageHarness({ ...baseOptions, usageSources: { openai: "codex" } })
+  harness.load()
+  const field = harness.usageSourcesEditor()
+  field.value = "  openai: codex \n\n google-agy-acp: antigravity \r\n openai: go "
+  field.handlers.input()
+  assert.deepEqual(harness.requests(), [], "typing alone must not call the gateway")
+  assert.deepEqual(harness.draft().usageSources, { openai: "go", "google-agy-acp": "antigravity" })
+
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.deepEqual(harness.body().options.usageSources, { openai: "go", "google-agy-acp": "antigravity" })
+})
+
+test("an unknown usage source is reported before Apply sends nothing", async () => {
+  const harness = await pageHarness(baseOptions)
+  harness.load()
+  const field = harness.usageSourcesEditor()
+  field.value = "openai: codex\nopenai-extra: quux"
+  field.handlers.input()
+  harness.click("#apply-options")
+  assert.deepEqual(harness.requests(), [], "an unknown source blocks the save")
+  assert.match(harness.field("#options-status").textContent, /line 2/)
+  assert.match(harness.field("#options-status").textContent, /unknown source "quux"/)
+  assert.match(harness.field("#options-status").textContent, /antigravity/)
+
+  field.value = "openai: codex\nopenai-extra: cursor"
+  field.handlers.input()
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.deepEqual(harness.body().options.usageSources, { openai: "codex", "openai-extra": "cursor" })
+})
+
+test("an empty usage sources editor applies no mappings", async () => {
+  const harness = await pageHarness({ ...baseOptions, usageSources: { openai: "codex" } })
+  harness.load()
+  const field = harness.usageSourcesEditor()
+  field.value = ""
+  field.handlers.input()
+  assert.deepEqual(harness.draft().usageSources, {})
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.deepEqual(harness.body().options.usageSources, {})
 })

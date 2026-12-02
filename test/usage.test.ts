@@ -74,6 +74,30 @@ test("Claude quota is additive, validated, and blocks only on fresh limits", () 
   assert.equal(normalize().status, "unavailable")
 })
 
+test("Antigravity quota is additive and optional", () => {
+  const data = snapshot()
+  const config = parseConfig({ usageSources: { "google-agy-acp": "antigravity" } })
+  const antigravity = {
+    ...source("limited"),
+    windows: [
+      { name: "gemini_5h", usedPercent: 100, state: "rate-limited", resetsAt: resetAt },
+      { name: "gemini_weekly", usedPercent: 40, state: "ok", resetsAt: null },
+    ],
+  }
+  const result = normalizeUsageSnapshot({ ...data, sources: { ...data.sources, antigravity } }, Date.parse(time))
+  assert.equal(result.status, "ok")
+  if (result.status !== "ok") return
+  assert.equal(result.snapshot.sources.antigravity?.availability, "limited")
+  assert.deepEqual(result.snapshot.sources.antigravity?.windows.map((window) => window.name), ["gemini_5h", "gemini_weekly"])
+  const model = { providerID: "google-agy-acp", modelID: "test-model" }
+  assert.equal([...buildQuotaEligibility([model], config.usageSources, [], result).values()][0].status, "limited")
+  const legacy = normalizeUsageSnapshot(data, Date.parse(time))
+  assert.equal(legacy.status, "ok")
+  if (legacy.status === "ok") assert.equal(legacy.snapshot.sources.antigravity, undefined)
+  antigravity.windows[0].state = "broken"
+  assert.equal(normalizeUsageSnapshot({ ...data, sources: { ...data.sources, antigravity } }, Date.parse(time)).status, "unavailable")
+})
+
 test("stale, unauthenticated, and errored sources cannot remain limited", () => {
   const data = snapshot()
   data.sources.go.stale = true

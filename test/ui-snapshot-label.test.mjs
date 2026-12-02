@@ -5,7 +5,7 @@ import { createContext, runInContext } from "node:vm"
 
 // The 30 s poll can be answered from the plugin's report memo, so the envelope
 // time can be newer than the totals it carries. The sentence must not claim it.
-async function harness() {
+async function harness(plans = false) {
   const page = await readFile(new URL("../web/index.html", import.meta.url), "utf8")
   const script = page.match(/<script>([\s\S]*?)<\/script>/)[1]
   const nodes = new Map()
@@ -23,14 +23,39 @@ async function harness() {
     visibilityState: "hidden", addEventListener() {},
   }
   const urls = []
-  const context = createContext({ document, fetch: (url) => { urls.push(String(url)); return new Promise(() => {}) }, addEventListener() {},
+  let respondOptions
+  const context = createContext({ document, fetch: (url) => { urls.push(String(url)); return new Promise((resolve) => { if (url === "/api/options") respondOptions = resolve }) }, addEventListener() {},
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, setInterval() {}, clearInterval() {},
-    location: { hash: "" }, window: { location: { hash: "" }, addEventListener() {} } })
+    location: { hash: "", protocol: plans ? "http:" : "file:" }, window: { location: { hash: plans ? "#plans" : "" }, addEventListener() {} } })
   runInContext(script, context)
-  return { context, nodes, urls }
+  return { context, nodes, urls, respondOptions: (response) => respondOptions(response), page }
 }
 
 const reportAt = (generatedAt) => ({ apiVersion: 1, status: "ok", totals: {}, costs: {}, projectID: "fixture", generatedAt })
+
+test("Plans settings success shows connected until a workspace project is known", async () => {
+  const { context, nodes, urls, respondOptions, page } = await harness(true)
+  assert.match(page, /id="project-label" class="mono muted">—</)
+  const label = () => nodes.get("#project-label").textContent
+  assert.equal(label(), "—")
+  assert.ok(!urls.some(url => url.startsWith("/api/dashboard")))
+  respondOptions({ ok: true, json: async () => ({ revision: 1, options: {}, writable: false }) })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(label(), "CONNECTED")
+  assert.ok(!urls.some(url => url.startsWith("/api/dashboard")))
+  runInContext(`renderDashboard(${JSON.stringify({ projectID: "fixture", report: reportAt(Date.now()) })})`, context)
+  assert.equal(label(), "PROJECT / fixture")
+  runInContext("paintProjectLabel()", context)
+  assert.equal(label(), "PROJECT / fixture")
+})
+
+test("late settings success cannot replace a workspace project", async () => {
+  const { context, nodes, respondOptions } = await harness(true)
+  runInContext(`renderDashboard(${JSON.stringify({ projectID: "fixture", report: reportAt(Date.now()) })})`, context)
+  respondOptions({ ok: true, json: async () => ({ revision: 1, options: {}, writable: false }) })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(nodes.get("#project-label").textContent, "PROJECT / fixture")
+})
 
 test("the snapshot sentence shows the report's own time when a memoised report is reused", async () => {
   const { context, nodes } = await harness()

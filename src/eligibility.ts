@@ -2,7 +2,7 @@ import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
 import { QUOTA_BLOCK_PERCENT, freshObservationAt, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
-import type { UsageReadResult, UsageSource, UsageSourceID } from "./usage.ts"
+import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
 export { QUOTA_BLOCK_PERCENT }
 
@@ -17,11 +17,50 @@ const PACE_HORIZON_MINUTES = 7 * 24 * 60
 
 export type ModuleQuota = "unknown" | "available" | "limited"
 
-/** A fresh source blocks a model when it is already limited or any window is full. */
-function quotaExhausted(source: UsageSource | undefined): boolean {
+const WINDOW_FAMILY_SUFFIX = /_(?:5h|7d|daily|weekly|monthly|30d|1d|\d+h|\d+d)$/i
+
+/** Derive a window's family by stripping a trailing duration suffix, if any. */
+function windowFamily(name: string): string | undefined {
+  if (typeof name !== "string") return undefined
+  const match = WINDOW_FAMILY_SUFFIX.exec(name)
+  if (!match) return undefined
+  const family = name.slice(0, match.index).toLowerCase()
+  return family.length > 0 ? family : undefined
+}
+
+/**
+ * Filter a source's windows to the families matching `modelID` when the source
+ * has two or more distinct window families and at least one matches; otherwise
+ * return all windows.
+ */
+function modelWindows(source: UsageSource, modelID: string): readonly UsageWindow[] {
+  const families = new Set<string>()
+  const windowFamilies = source.windows.map((window) => {
+    const family = windowFamily(window.name)
+    if (family !== undefined) families.add(family)
+    return family
+  })
+  if (families.size < 2) return source.windows
+
+  const modelTokens = new Set(modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
+  const matched = new Set<string>()
+  for (const family of families) {
+    if (family.split("_").some((token) => token.length > 0 && modelTokens.has(token))) {
+      matched.add(family)
+    }
+  }
+  if (matched.size === 0) return source.windows
+  return source.windows.filter((_, index) => {
+    const family = windowFamilies[index]
+    return family !== undefined && matched.has(family)
+  })
+}
+
+/** A fresh source blocks a model when it is already limited or any matching window is full. */
+function quotaExhausted(source: UsageSource | undefined, modelID: string): boolean {
   if (!source || source.stale) return false
   if (source.availability === "limited") return true
-  return source.windows.some((window) =>
+  return modelWindows(source, modelID).some((window) =>
     window.state === "rate-limited" ||
     (typeof window.usedPercent === "number" && window.usedPercent >= QUOTA_BLOCK_PERCENT))
 }
@@ -60,7 +99,7 @@ export function buildQuotaEligibility(
     const source = sourceID === undefined || usage?.status !== "ok"
       ? undefined
       : usage.snapshot.sources[sourceID]
-    const status = quotaExhausted(source) ? "limited" : "available"
+    const status = quotaExhausted(source, model.modelID) ? "limited" : "available"
     result.set(modelKey(model), { status })
   }
 
@@ -81,7 +120,7 @@ export function quotaClocks(
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
     if (!source || source.stale) return undefined
     let clock: QuotaClock | undefined
-    for (const window of source.windows) {
+    for (const window of modelWindows(source, model.modelID)) {
       if (typeof window.resetsAt !== "number") continue
       if (
         clock === undefined ||
@@ -98,10 +137,10 @@ export function quotaClocks(
   }
 }
 
-/** The tightest sustainable pace among a source's future windows, if any. */
-function sourcePace(source: UsageSource, now: number): number | undefined {
+/** The tightest sustainable pace among a model's future windows, if any. */
+function sourcePace(windows: readonly UsageWindow[], now: number): number | undefined {
   let pace: number | undefined
-  for (const window of source.windows) {
+  for (const window of windows) {
     if (typeof window.resetsAt !== "number" || typeof window.usedPercent !== "number") continue
     const minutes = Math.min((window.resetsAt - now) / 60_000, PACE_HORIZON_MINUTES)
     if (minutes <= 0) continue
@@ -116,9 +155,9 @@ function sourcePace(source: UsageSource, now: number): number | undefined {
  * dropped instead of propagating NaN, Infinity or an out-of-range percentage.
  * `quotaPaces` keeps its previous permissive read so old strategies do not move.
  */
-function strictPace(source: UsageSource, now: number): number | undefined {
+function strictPace(windows: readonly UsageWindow[], now: number): number | undefined {
   let pace: number | undefined
-  for (const window of source.windows) {
+  for (const window of windows) {
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
@@ -139,9 +178,9 @@ function strictPace(source: UsageSource, now: number): number | undefined {
  * 5-hour block outbid a monthly allowance by roughly a hundredfold. Malformed
  * windows are dropped instead of propagating NaN or an out-of-range percentage.
  */
-function strictHeadroom(source: UsageSource, now: number): number | undefined {
+function strictHeadroom(windows: readonly UsageWindow[], now: number): number | undefined {
   let headroom: number | undefined
-  for (const window of source.windows) {
+  for (const window of windows) {
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
@@ -177,10 +216,10 @@ function requiredMonthlyPercent(remainingHours: number): number {
  * line, 0 when it is on schedule, `undefined` when it has no usable monthly
  * window. Malformed and already-reset windows are skipped like `strictHeadroom`.
  */
-function strictMonthlyDeficit(source: UsageSource, now: number): number | undefined {
+function strictMonthlyDeficit(windows: readonly UsageWindow[], now: number): number | undefined {
   let seen = false
   let deficit = 0
-  for (const window of source.windows) {
+  for (const window of windows) {
     if (typeof window.name !== "string" || !MONTHLY_WINDOW_NAME.test(window.name)) continue
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
@@ -216,7 +255,7 @@ export function quotaPaces(
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
     if (!source || source.stale) return undefined
-    return sourcePace(source, now)
+    return sourcePace(modelWindows(source, model.modelID), now)
   }
 }
 
@@ -234,7 +273,7 @@ export function quotaFreshHeadroom(
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
     if (!source || freshObservationAt(source, now) === undefined) return undefined
-    return strictHeadroom(source, now)
+    return strictHeadroom(modelWindows(source, model.modelID), now)
   }
 }
 
@@ -254,7 +293,7 @@ export function quotaMonthlyDeficit(
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
     if (!source || freshObservationAt(source, now) === undefined) return undefined
-    return strictMonthlyDeficit(source, now) ?? 0
+    return strictMonthlyDeficit(modelWindows(source, model.modelID), now) ?? 0
   }
 }
 
@@ -310,10 +349,11 @@ export function quotaProtectedPaces(
     const sourceID = usageSources[model.providerID] as UsageSourceID
     const source = usage.snapshot.sources[sourceID]
     if (!source || freshObservationAt(source, now) === undefined) return undefined
-    const pace = strictPace(source, now)
+    const windows = modelWindows(source, model.modelID)
+    const pace = strictPace(windows, now)
     if (pace === undefined) return undefined
     let factor = 1
-    for (const window of source.windows) {
+    for (const window of windows) {
       const protection = windowProtection(sourceID, window, estimates, now)
       if (protection !== undefined && protection < factor) factor = protection
     }
@@ -334,7 +374,7 @@ export function moduleUsageDecision(
   if (usage?.status !== "ok") return { quota: "unknown", skip: "usage-unavailable" }
   const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
   if (!source || source.stale || source.availability === "unknown") return { quota: "unknown", skip: "usage-unavailable" }
-  if (quotaExhausted(source)) return { quota: "limited", skip: "limited" }
+  if (quotaExhausted(source, model.modelID)) return { quota: "limited", skip: "limited" }
   if (source.availability !== "available") return { quota: "unknown", skip: "usage-unavailable" }
   return { quota: "available" }
 }

@@ -101,6 +101,40 @@ const QUOTA_PRICE_EQUIVALENTS: readonly QuotaPriceEquivalent[] = [
     sourceProvider: "claude-agent", sourceModel: "haiku", sourceName: "Haiku 5.5",
     targetProvider: "opencode", targetModel: "claude-haiku-5-5", targetName: "Claude Haiku 5.5",
   },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-opus-5-5-low", sourceName: "Claude Opus 5.5 (Low)",
+    targetProvider: "opencode", targetModel: "claude-opus-5-5", targetName: "Claude Opus 5.5",
+  },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-opus-5-5-medium", sourceName: "Claude Opus 5.5 (Medium)",
+    targetProvider: "opencode", targetModel: "claude-opus-5-5", targetName: "Claude Opus 5.5",
+  },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-opus-5-5-high", sourceName: "Claude Opus 5.5 (High)",
+    targetProvider: "opencode", targetModel: "claude-opus-5-5", targetName: "Claude Opus 5.5",
+  },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-sonnet-5-5-low", sourceName: "Claude Sonnet 5.5 (Low)",
+    targetProvider: "opencode", targetModel: "claude-sonnet-5-5", targetName: "Claude Sonnet 5.5",
+  },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-sonnet-5-5-medium", sourceName: "Claude Sonnet 5.5 (Medium)",
+    targetProvider: "opencode", targetModel: "claude-sonnet-5-5", targetName: "Claude Sonnet 5.5",
+  },
+  {
+    sourceProvider: "google-agy-acp", sourceModel: "claude-sonnet-5-5-high", sourceName: "Claude Sonnet 5.5 (High)",
+    targetProvider: "opencode", targetModel: "claude-sonnet-5-5", targetName: "Claude Sonnet 5.5",
+  },
+  // Gemini API list prices (flat, no long-context tier; official docs, 2026-12-01):
+  // neon 3/15/0.15, hydrogen 1.5/7.5/0.075 per 1M tokens, no cache write. Effort
+  // suffixes map to the base model. Carbon and Orchestrator are intentionally unpriced.
+  // The host catalog carries these list prices as opencode/gemini-4-*, not under a
+  // google provider, so that is the alias target.
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-neon-medium", targetProvider: "opencode", targetModel: "gemini-4-neon" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-neon-high", targetProvider: "opencode", targetModel: "gemini-4-neon" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-neon-xhigh", targetProvider: "opencode", targetModel: "gemini-4-neon" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-hydrogen-low", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-hydrogen-medium", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
 ]
 
 const ROLLING_CLAUDE_FAMILIES: ReadonlyMap<string, string> = new Map([
@@ -118,7 +152,7 @@ const hasPositivePrice = (rows: readonly CatalogPrice[] | undefined): rows is re
  * explicit IDs and the static aliases keep their exact-name guards, and the
  * static equivalents are fallback only when family metadata is unavailable.
  *
- * ponytail: six verified equivalents, no fuzzy family/name matching. A catalog
+ * ponytail: nineteen verified equivalents, no fuzzy family/name matching. A catalog
  * rename or retarget simply leaves the subscription model unpriced.
  */
 export function quotaPricesFromModels(

@@ -258,7 +258,7 @@ test("checkout local UI startup skips, disables, and reports the loopback URL", 
   }
   assert.deepEqual(calls, [{ projectDirectory: "C:\\work" }])
   assert.match(notes.join("\n"), /http:\/\/127\.0\.0\.1:4188\//)
-  assert.equal(notes.length, 1)
+  assert.equal(notes.filter((note) => /local UI at /.test(note)).length, 1)
 })
 
 test("checkout UI keeps the receiving host when its credential verifies", async (t) => {
@@ -316,4 +316,112 @@ test("checkout UI uses the registered service when the receiving host rejects th
     url: `http://127.0.0.1:${service.address().port}`,
     auth: { type: "basic", username: "opencode", password: "service-password" },
   })
+})
+
+test("checkout UI forwards no unverified guess and never reads an OpenChamber origin", async (t) => {
+  const host = createServer((_req, res) => void res.writeHead(401).end())
+  host.listen(0, "127.0.0.1")
+  await once(host, "listening")
+  t.after(() => new Promise((done) => host.close(done)))
+  let proxyHits = 0
+  const proxy = createServer((_req, res) => {
+    proxyHits += 1
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ pid: 3 }))
+  })
+  proxy.listen(0, "127.0.0.1")
+  await once(proxy, "listening")
+  t.after(() => new Promise((done) => proxy.close(done)))
+  let received: { hostEndpoint?: unknown } | undefined
+  const lines: string[] = []
+  const { info, warn } = console
+  console.info = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  console.warn = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  try {
+    await startCheckoutLocalUi("C:\\work", {
+      argv: ["opencode", "serve", "--port", String(host.address().port), "--hostname", "127.0.0.1"],
+      env: {
+        OPENCODE_PASSWORD: "secret-guess-one",
+        OPENCHAMBER_UI_PASSWORD: "secret-guess-two",
+        OPENCHAMBER_URL: `http://127.0.0.1:${proxy.address().port}`,
+        OPENCHAMBER_PORT: String(proxy.address().port),
+      },
+      discover: async () => undefined,
+      load: async () => ({ ensureLocalUi: async (options) => { received = options; return "running" } }),
+    })
+  } finally {
+    console.info = info
+    console.warn = warn
+  }
+  assert.ok(received)
+  assert.equal("hostEndpoint" in received, false)
+  assert.equal(proxyHits, 0)
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /local UI host credential: none verified/)
+  assert.match(lines[0], /OPENCODE_PASSWORD, OPENCHAMBER_UI_PASSWORD rejected \(HTTP 401\)/)
+  assert.match(lines[0], /registered service: not registered/)
+  assert.doesNotMatch(lines[0], /secret-guess/)
+})
+
+test("checkout UI logs one secret-free line naming the verified branch", async (t) => {
+  const host = createServer((req, res) => {
+    if (req.headers.authorization !== `Basic ${Buffer.from("opencode:fake-host-password").toString("base64")}`)
+      return void res.writeHead(401).end()
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ pid: 1 }))
+  })
+  host.listen(0, "127.0.0.1")
+  await once(host, "listening")
+  t.after(() => new Promise((done) => host.close(done)))
+  const lines: string[] = []
+  const { info, warn } = console
+  console.info = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  console.warn = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  try {
+    await startCheckoutLocalUi("C:\\work", {
+      argv: ["opencode", "serve", "--port", String(host.address().port)],
+      env: { OPENCODE_SERVER_PASSWORD: "fake-host-password" },
+      discover: async () => undefined,
+      load: async () => ({ ensureLocalUi: async () => "running" }),
+    })
+  } finally {
+    console.info = info
+    console.warn = warn
+  }
+  assert.deepEqual(lines, ["[quartermaster] local UI host credential: verified from environment variable OPENCODE_SERVER_PASSWORD"])
+})
+
+test("checkout UI never presents the registered service credential to a non-loopback address", async () => {
+  const lines: string[] = []
+  const warn = console.warn
+  console.warn = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  let received: { hostEndpoint?: unknown } | undefined
+  try {
+    await startCheckoutLocalUi("C:\\work", {
+      argv: ["opencode", "serve", "--port", "1"],
+      env: {},
+      discover: async () => ({ url: "http://192.0.2.1:9", auth: { type: "basic", username: "opencode", password: "service-password" } }) as never,
+      load: async () => ({ ensureLocalUi: async (options) => { received = options; return "running" } }),
+    })
+  } finally {
+    console.warn = warn
+  }
+  assert.equal("hostEndpoint" in (received ?? {}), false)
+  assert.match(lines[0], /registered service: rejected \(not a loopback address\)/)
+  assert.doesNotMatch(lines[0], /service-password/)
+})
+
+test("checkout UI notes a process without a loopback serve endpoint", async () => {
+  const lines: string[] = []
+  const info = console.info
+  console.info = (...args: unknown[]) => { lines.push(args.join(" ")) }
+  try {
+    await startCheckoutLocalUi("C:\\work", {
+      argv: ["opencode", "serve", "--stdio"],
+      env: {},
+      load: async () => ({ ensureLocalUi: async () => "running" }),
+    })
+  } finally {
+    console.info = info
+  }
+  assert.equal(lines.length, 1)
+  assert.match(lines[0], /no loopback serve endpoint/)
 })

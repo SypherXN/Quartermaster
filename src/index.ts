@@ -37,75 +37,97 @@ type LocalUiStarter = {
 
 type HostEndpoint = { url: string; auth?: { type: "basic"; username: string; password: string } }
 
+// Why a probe did not accept: an HTTP status, an unusable response, or no
+// answer at all. Never a URL with credentials, never a header or body.
+type HostProbe = { ok: true } | { ok: false; why: string }
+
+const loopbackHost = (url: string) => {
+  try {
+    const parsed = new URL(url)
+    return (parsed.protocol === "http:" || parsed.protocol === "https:")
+      && ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname)
+      && !parsed.username && !parsed.password
+  } catch {
+    return false
+  }
+}
+
 // The receiving server's password only exists in the environment it was
-// launched with, so the value here is a guess until the server confirms it.
-// Verify before handing it to the UI: an unchecked guess fails later, in the
-// page, as an unexplained 401. Only variable names are reported, never values.
+// launched with, so a value found there is a guess until the server confirms
+// it. Only a credential the server accepts is handed to the UI; an unverified
+// guess is never forwarded (it only surfaces later, in the page, as an
+// unexplained 401). With nothing verified this returns undefined and the
+// gateway discovers the registered service on every request instead, so it
+// connects as soon as one exists. Exactly one secret-free line records the
+// branch taken: variable names and status codes only, never values.
 async function verifiedHostEndpoint(
   own: { url: string },
   env: NodeJS.ProcessEnv,
   discover: () => Promise<HostEndpoint | undefined>,
-): Promise<HostEndpoint> {
+): Promise<HostEndpoint | undefined> {
   // OpenChamber injects its managed password under a version-dependent name, so
-  // match by name instead of trusting one spelling. Values are never reported.
-  const passwords = [...new Set([
-    env.OPENCODE_PASSWORD,
-    env.OPENCODE_SERVER_PASSWORD,
-    ...Object.entries(env)
-      .filter(([name]) => /PASSWORD$/i.test(name) && /OPENCODE|OPENCHAMBER/i.test(name))
-      .map(([, value]) => value),
-  ].filter((value): value is string => typeof value === "string" && value.trim() !== ""))]
-
-  for (const password of passwords) {
-    const endpoint: HostEndpoint = { ...own, auth: { type: "basic", username: "opencode", password } }
-    if (await hostAccepts(endpoint.url, endpoint.auth)) return endpoint
+  // match by name instead of trusting one spelling.
+  const candidates = new Map<string, string>()
+  for (const [name, value] of [
+    ["OPENCODE_PASSWORD", env.OPENCODE_PASSWORD],
+    ["OPENCODE_SERVER_PASSWORD", env.OPENCODE_SERVER_PASSWORD],
+    ...Object.entries(env).filter(([name]) => /PASSWORD$/i.test(name) && /OPENCODE|OPENCHAMBER/i.test(name)),
+  ] as Array<[string, string | undefined]>) {
+    if (typeof value === "string" && value.trim() !== "" && !candidates.has(value)) candidates.set(value, name)
   }
 
-  // OpenChamber proxies its own host under its origin and adds the credential
-  // itself, so it answers /api/info from localhost with nothing attached. That
-  // is the same host this session runs on, which is what the page should read.
-  const port = env.OPENCHAMBER_PORT?.trim()
-  const proxies = [...new Set([
-    env.OPENCHAMBER_URL?.trim(),
-    /^\d+$/.test(port ?? "") ? `http://127.0.0.1:${port}` : undefined,
-    "http://127.0.0.1:57123", // ponytail: OpenChamber's default port; env values above win
-  ].filter((url): url is string => typeof url === "string" && url !== ""))]
-  for (const url of proxies) {
-    if (await hostAccepts(url, undefined)) {
-      console.warn(`[quartermaster] receiving host credentials unavailable; local UI reads the host through ${url} instead`)
-      return { url }
+  let rejected = "none set"
+  if (candidates.size > 0) {
+    const names: string[] = []
+    const reasons = new Set<string>()
+    for (const [password, name] of candidates) {
+      const endpoint: HostEndpoint = { ...own, auth: { type: "basic", username: "opencode", password } }
+      const probe = await probeHost(endpoint.url, endpoint.auth)
+      if (probe.ok) {
+        console.info(`[quartermaster] local UI host credential: verified from environment variable ${name}`)
+        return endpoint
+      }
+      names.push(name)
+      reasons.add(probe.why)
     }
+    rejected = `${names.join(", ")} rejected (${[...reasons].join(", ")})`
   }
 
-  // No usable credential: the receiving process answers 401 to everything, so
-  // reading it would only produce a permanently disconnected page. The
-  // registered service carries its own credential, so prefer a working page.
+  // The registered service carries its own credential, read by the SDK from
+  // its registration file, so no secret has to cross this plugin.
+  let service = "not registered"
   try {
     const discovered = await discover()
-    if (discovered && await hostAccepts(discovered.url, discovered.auth)) {
-      console.warn("[quartermaster] receiving host credentials unavailable; local UI reads the registered OpenCode service instead")
-      return { url: discovered.url, ...(discovered.auth ? { auth: discovered.auth } : {}) }
+    if (discovered) {
+      const probe = await probeHost(discovered.url, discovered.auth)
+      if (probe.ok) {
+        console.info(`[quartermaster] local UI host credential: verified through the registered OpenCode service (environment: ${rejected})`)
+        return { url: discovered.url, ...(discovered.auth ? { auth: discovered.auth } : {}) }
+      }
+      service = `rejected (${probe.why})`
     }
   } catch {
-    // Discovery is best effort; the receiving endpoint below is the last resort.
+    service = "discovery failed"
   }
 
-  console.warn(`[quartermaster] host credentials unverified (${passwords.length ? "environment values rejected" : "no environment values"}); the page may report 401`)
-  const fallback = passwords[0]
-  return { ...own, ...(fallback ? { auth: { type: "basic" as const, username: "opencode", password: fallback } } : {}) }
+  console.warn(`[quartermaster] local UI host credential: none verified (environment: ${rejected}; registered service: ${service}); the gateway will look for a registered OpenCode service on each request and reports a disconnected page until one accepts it`)
+  return undefined
 }
 
-async function hostAccepts(url: string, auth: HostEndpoint["auth"]): Promise<boolean> {
+async function probeHost(url: string, auth: HostEndpoint["auth"]): Promise<HostProbe> {
+  // A credential is only ever presented to a loopback origin.
+  if (!loopbackHost(url)) return { ok: false, why: "not a loopback address" }
   try {
     const response = await fetch(new URL("/api/info", url), {
       headers: { ...Service.headers({ url, auth }), accept: "application/json" },
       signal: AbortSignal.timeout(1_500),
+      redirect: "error",
     })
-    if (!response.ok) return false
+    if (!response.ok) return { ok: false, why: `HTTP ${response.status}` }
     const info = await response.json() as { pid?: unknown }
-    return typeof info?.pid === "number"
+    return typeof info?.pid === "number" ? { ok: true } : { ok: false, why: "no pid in /api/info" }
   } catch {
-    return false
+    return { ok: false, why: "no usable response" }
   }
 }
 
@@ -137,6 +159,7 @@ export async function startCheckoutLocalUi(directory: string | undefined, option
     const hostEndpoint = own
       ? await verifiedHostEndpoint(own, env, options.discover ?? (() => Service.discover() as Promise<HostEndpoint | undefined>))
       : undefined
+    if (!own) console.info("[quartermaster] local UI host credential: this process has no loopback serve endpoint (for example --stdio); the gateway will discover the registered OpenCode service on each request")
     const status = await loaded.ensureLocalUi({
       projectDirectory: directory,
       ...(hostEndpoint ? { hostEndpoint } : {}),

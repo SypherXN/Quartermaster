@@ -422,11 +422,12 @@ test("dashboard marks quota reused from the last snapshot as cached and fresh qu
   assert.equal(reused.availability.cached, true, "an empty host list reuses the old sources and flags them cached")
   assert.equal(reused.availability.sources.demo.windows[0].usedPercent, 30, "the old observation is still shown")
 
-  statusSources = { demo: { sourceID: "codex", authenticated: true, checkedAt: 456, stale: false,
+  statusSources = { demo: { sourceID: "antigravity", authenticated: true, checkedAt: 456, stale: false,
     availability: "available", windows: [{ name: "5 hours", usedPercent: 40, state: "ok", resetsAt: 789 }] } }
   const refreshed = await dashboard()
   assert.equal(refreshed.availability.cached, false, "a fresh host list clears the cached flag")
   assert.equal(refreshed.availability.sources.demo.windows[0].usedPercent, 40)
+  assert.equal(refreshed.availability.sources.demo.sourceID, "antigravity", "an additive source ID is accepted")
 })
 
 test("provider catalog rejects malformed or cross-project model envelopes", async (t) => {

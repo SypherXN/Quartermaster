@@ -134,9 +134,10 @@ async function renderHarness({ historyFetch, estimates = false, modelRatesFetch,
     static now() { return clock.now }
   }
   const dom = createDom()
-  // The static page ships with Usage selected and the Estimates panel hidden.
+  // The static page ships with Usage selected, the Estimates and Efficiency panels hidden.
   dom.querySelector("#quota-panel-estimates").hidden = !estimates
   dom.querySelector("#quota-panel-usage").hidden = estimates
+  dom.querySelector("#quota-panel-efficiency").hidden = true
 
   const requests = []
   const context = createContext({
@@ -1173,25 +1174,41 @@ test("row expansion, chart keyboard readout and accessible labels survive a repa
 
 test("quota tabs, the Usage pane and routing annotations are unchanged", async () => {
   const page = await readPage()
-  assert.equal((page.match(/id="quota-tab-/g) || []).length, 2, "exactly two quota tabs")
+  const tabIDs = [...page.matchAll(/id="quota-tab-([a-z]+)"/g)].map(match => match[1])
+  assert.deepEqual(tabIDs, ["usage", "estimates", "efficiency"], "three quota tabs in order")
   assert.match(page, /id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"/)
   assert.match(page, /id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"/)
-  assert.match(page, /id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden/)
+  assert.match(page, /id="quota-tab-efficiency" aria-selected="false" aria-controls="quota-panel-efficiency" tabindex="-1"/)
+  assert.match(page, /id="quota-panel-efficiency" role="tabpanel" aria-labelledby="quota-tab-efficiency" tabindex="-1" hidden/)
+  const strip = page.match(/<div class="tab-strip" role="tablist" aria-label="Quota views">[\s\S]*?<\/div>/)?.[0] ?? ""
+  assert.equal((strip.match(/aria-selected="true"/g) || []).length, 1, "exactly one quota tab is selected")
 
   const h = await renderHarness()
   h.selectView("usage")
-  assert.equal(h.nodes.get("#quota-panel-estimates").hidden, true)
   assert.equal(h.nodes.get("#quota-panel-usage").hidden, false)
+  assert.equal(h.nodes.get("#quota-panel-estimates").hidden, true)
+  assert.equal(h.nodes.get("#quota-panel-efficiency").hidden, true)
   const usageTab = h.nodes.get("#quota-tab-usage")
   const estimatesTab = h.nodes.get("#quota-tab-estimates")
-  assert.ok(usageTab && estimatesTab, "both tabs are wired at init")
+  const efficiencyTab = h.nodes.get("#quota-tab-efficiency")
+  assert.ok(usageTab && estimatesTab && efficiencyTab, "every tab is wired at init")
+  efficiencyTab.handlers.click()
+  assert.equal(efficiencyTab.attributes["aria-selected"], "true")
+  assert.equal(usageTab.attributes["aria-selected"], "false")
+  assert.equal(estimatesTab.attributes["aria-selected"], "false")
+  assert.equal(h.nodes.get("#quota-panel-efficiency").hidden, false)
+  assert.equal(h.nodes.get("#quota-panel-usage").hidden, true)
+  assert.equal(h.nodes.get("#quota-panel-estimates").hidden, true)
+  assert.equal(efficiencyTab.tabIndex, 0)
+  usageTab.handlers.click()
+  assert.equal(h.nodes.get("#quota-panel-efficiency").hidden, true, "leaving Efficiency hides it again")
+  assert.equal(h.nodes.get("#quota-panel-usage").hidden, false)
+  assert.equal(usageTab.attributes["aria-selected"], "true")
   estimatesTab.handlers.click()
   assert.equal(estimatesTab.attributes["aria-selected"], "true")
-  assert.equal(usageTab.attributes["aria-selected"], "false")
   assert.equal(h.nodes.get("#quota-panel-estimates").hidden, false)
   assert.equal(h.nodes.get("#quota-panel-usage").hidden, true)
   assert.equal(estimatesTab.tabIndex, 0)
-  assert.equal(usageTab.tabIndex, -1)
   estimatesTab.handlers.keydown({ key: "ArrowLeft", preventDefault() {} })
   assert.equal(usageTab.attributes["aria-selected"], "true")
   assert.equal(h.nodes.get("#quota-panel-usage").hidden, false)
@@ -1516,7 +1533,9 @@ test("window labels use one naming scheme while the raw name stays the key", asy
     ["primary_5h", "5h"], ["secondary_5h", "5h"], ["5h", "5h"], ["rolling", "5h rolling"],
     ["secondary_7d", "weekly"], ["primary_7d", "weekly"], ["7d", "weekly"], ["weekly", "weekly"],
     ["monthly", "monthly"], ["30d", "monthly"], ["daily", "daily"], ["1d", "daily"],
-    ["Requests", "Requests"],
+    ["gemini_5h", "gemini · 5h"], ["gemini_weekly", "gemini · weekly"], ["gemini_monthly", "gemini · monthly"],
+    ["claude_gpt_5h", "claude/gpt · 5h"], ["claude_gpt_weekly", "claude/gpt · weekly"],
+    ["Requests", "Requests"], ["custom_window", "custom_window"],
   ]
   h.renderSources({ "fixture/prov": sourceFixture(h.clock, {
     windows: cases.map(([name], index) => quotaWindow(h.clock, name, { percent: 10 + index })),
@@ -1542,6 +1561,79 @@ test("window labels use one naming scheme while the raw name stays the key", asy
   assert.match(textOf(summaryOf(rolling)), /5h rolling/, "the collapsed row shows the label")
 })
 
+test("every Quota surface lists a provider's windows shortest first, whatever order they arrive in", async () => {
+  const h = await renderHarness({
+    estimates: true,
+    historyFetch: async () => okPage([]),
+    modelRatesFetch: async url => modelRatesPage(ratesAnalysis({
+      windowName: new URL(url, "http://local").searchParams.get("windowName"),
+    })),
+  })
+  const arrival = ["monthly", "gemini_weekly", "daily", "gemini_5h", "weekly", "rolling"]
+  const names = { monthly: "Monthly", weekly: "Weekly", daily: "Daily", rolling: "Rolling" }
+  h.renderSources({ "fixture/prov": sourceFixture(h.clock, {
+    windows: arrival.map((name, index) => ({ ...quotaWindow(h.clock, names[name] ?? name, { percent: 10 + index }), name })),
+  }) })
+  await settle()
+
+  // Shortest first; 5h and rolling rank together, then family, then the raw name. Nothing puts
+  // a weekly window above a 5h one, including the family-prefixed gemini pair.
+  const expected = ["rolling", "gemini_5h", "daily", "weekly", "gemini_weekly", "monthly"]
+  const expectedLabels = ["5h rolling", "gemini · 5h", "daily", "weekly", "gemini · weekly", "monthly"]
+  // The Estimates row keys on the window's own label, which is the raw name for this fixture.
+  const expectedRaw = expected.map(name => names[name] ?? name)
+  const labelIn = node => descendants(node).find(child => child.tag === "strong")?.textContent
+  const labelsIn = node => descendants(node).filter(child => hasClass(child, "quota-window")).map(labelIn)
+  const rowsIn = node => descendants(node).filter(child => hasClass(child, "wh-row"))
+
+  assert.deepEqual(labelsIn(h.nodes.get("#quota-providers")), expectedLabels, "Usage cards list shortest first")
+  const tile = tileFor(h, "fixture/prov")
+  assert.deepEqual(rowsIn(tile).map(node => node.attributes["data-window"]), expectedRaw, "Estimates rows are ordered by window length and keep their raw name")
+  assert.deepEqual(rowsIn(tile).map(labelOf), expectedLabels, "and show the standard label")
+
+  h.selectView("efficiency")
+  await settle()
+  assert.deepEqual(
+    rateRequests(h).map(request => new URL(request.url, "http://local").searchParams.get("windowName")),
+    expected,
+    "Efficiency asks for the windows in the same order",
+  )
+  assert.deepEqual(labelsIn(efficiencyPane(h)), expectedLabels, "Efficiency cards list shortest first")
+
+  assert.equal(new Set(rowsIn(tile).map(node => node.attributes["data-window"])).size, arrival.length, "no two raw names collapse into one row")
+  assert.equal(h.windowsRequests().length, arrival.length, "one history read per raw name")
+})
+
+test("Antigravity groups Gemini before Claude/GPT on every Quota surface", async () => {
+  const h = await renderHarness({
+    estimates: true,
+    historyFetch: async () => okPage([]),
+    modelRatesFetch: async url => modelRatesPage(ratesAnalysis({
+      windowName: new URL(url, "http://local").searchParams.get("windowName"),
+    })),
+  })
+  const arrival = ["claude_gpt_weekly", "gemini_weekly", "claude_gpt_5h", "gemini_5h"]
+  const expected = ["gemini_5h", "gemini_weekly", "claude_gpt_5h", "claude_gpt_weekly"]
+  const labels = ["gemini · 5h", "gemini · weekly", "claude/gpt · 5h", "claude/gpt · weekly"]
+  h.renderSources({ "google-agy-acp": sourceFixture(h.clock, {
+    sourceID: "antigravity",
+    windows: arrival.map((name, index) => ({ ...quotaWindow(h.clock, name, { percent: 10 + index }), name })),
+  }) })
+  await settle()
+  const labelsIn = node => descendants(node).filter(child => hasClass(child, "quota-window"))
+    .map(child => descendants(child).find(item => item.tag === "strong")?.textContent)
+  const rowsIn = node => descendants(node).filter(child => hasClass(child, "wh-row"))
+  assert.deepEqual(labelsIn(h.nodes.get("#quota-providers")), labels)
+  const rows = rowsIn(tileFor(h, "google-agy-acp"))
+  assert.deepEqual(rows.map(row => row.attributes["data-window"]), expected)
+  assert.deepEqual(rows.map(labelOf), labels)
+  assert.deepEqual(h.windowsRequests().map(request => new URL(request.url, "http://local").searchParams.get("windowName")).sort(), [...arrival].sort())
+  h.selectView("efficiency")
+  await settle()
+  assert.deepEqual(rateRequests(h).map(request => new URL(request.url, "http://local").searchParams.get("windowName")), expected)
+  assert.deepEqual(labelsIn(efficiencyPane(h)), labels)
+})
+
 test("5h and rolling on one provider read differently and expand independently", async () => {
   const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([]) })
   const windows = [quotaWindow(h.clock, "5h", { percent: 30 }), quotaWindow(h.clock, "rolling", { percent: 12 })]
@@ -1562,15 +1654,14 @@ test("5h and rolling on one provider read differently and expand independently",
 })
 
 // --- Quota efficiency by model -------------------------------------------------
-// The section lives on the Quota Usage pane, stays collapsed, and computes only
-// when expanded. These checks assert what the pane shows, not helper names.
+// The pane is its own Quota tab: one expanded card per provider, computed only
+// while that tab is showing. These checks assert what the pane shows, not helper names.
 
-const modelRateSection = (h) => descendants(h.nodes.get("#quota-providers")).find(node => hasClass(node, "model-rates"))
-const openModelRateSection = (section) => {
-  section.open = true
-  section.handlers.toggle?.()
-}
+const efficiencyPane = (h) => h.nodes.get("#quota-efficiency")
+const modelRateSections = (h) => descendants(efficiencyPane(h)).filter(node => hasClass(node, "model-rates"))
+const modelRateSection = (h) => modelRateSections(h)[0]
 const modelRatesPage = (analysis) => ({ ok: true, status: 200, json: async () => ({ status: "ok", analysis }) })
+const rateRequests = (h) => h.requests.filter(request => request.url.includes("kind=model-rates"))
 const ratesAnalysis = (over = {}) => ({
   sourceID: "src-a", windowName: "weekly", guardMs: 120000,
   intervals: 42, attributedIntervals: 40, unseenIntervals: 2,
@@ -1593,28 +1684,33 @@ const ratesAnalysis = (over = {}) => ({
   ...over,
 })
 
-test("the quota efficiency section stays collapsed until expanded, then shows the index", async () => {
+test("the Efficiency tab asks for nothing while Usage shows, then renders expanded cards", async () => {
   const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
   const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
   h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
   await settle()
 
-  const section = modelRateSection(h)
-  assert.ok(section, "the usage card carries the collapsed section")
-  assert.equal(section.open, false, "it starts collapsed")
-  assert.equal(h.requests.filter(request => request.url.includes("kind=model-rates")).length, 0, "nothing is computed before expanding")
-  assert.match(textOf(section), /Quota efficiency by model/)
+  assert.equal(rateRequests(h).length, 0, "nothing is computed before the tab is shown")
+  assert.equal(modelRateSections(h).length, 0, "the Usage pane carries no efficiency table")
+  assert.doesNotMatch(h.text("#quota-providers"), /Quota efficiency by model/)
+  assert.doesNotMatch(h.text("#quota-providers"), /Quota pts/)
 
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
 
-  const requests = h.requests.filter(request => request.url.includes("kind=model-rates"))
+  const requests = rateRequests(h)
   assert.equal(requests.length, 1, "one analysis for the one window")
   const query = new URL(requests[0].url, "http://local").searchParams
+  assert.equal(query.get("kind"), "model-rates")
   assert.equal(query.get("sourceID"), "src-a")
   assert.equal(query.get("windowName"), "weekly")
 
+  const section = modelRateSection(h)
+  assert.ok(section, "the pane carries the provider card")
+  assert.equal(descendants(section).some(node => node.tag === "details"), false, "the block is rendered expanded, not as a disclosure")
+  assert.equal(descendants(section).some(node => node.tag === "summary"), false, "no summary to open")
   const text = textOf(section)
+  assert.match(text, /Quota efficiency by model/)
   assert.match(text, /Pooled 4[.,]?16 quota points per \$1 API-equivalent over 42 eligible intervals/)
   assert.match(text, /1[.,]?6× API-equivalent ± 0[.,]?18/)
   assert.match(text, /30 pts/)
@@ -1627,10 +1723,7 @@ test("the quota efficiency section stays collapsed until expanded, then shows th
   assert.doesNotMatch(text, /undefined/)
 })
 
-const allModelRateSections = (h) => descendants(h.nodes.get("#quota-providers")).filter(node => hasClass(node, "model-rates"))
-const rateRequests = (h) => h.requests.filter(request => request.url.includes("kind=model-rates"))
-
-test("an expanded quota efficiency section survives a repaint without refetching", async () => {
+test("a repaint inside the cache window reuses the analysis, one card per provider", async () => {
   const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
   const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
   const payload = () => ({
@@ -1638,41 +1731,41 @@ test("an expanded quota efficiency section survives a repaint without refetching
     "other/provider": sourceFixture(h.clock, { sourceID: "src-b", windows }),
   })
   h.renderSources(payload())
+  h.selectView("efficiency")
   await settle()
-  openModelRateSection(allModelRateSections(h)[0])
-  await settle()
-  assert.equal(rateRequests(h).length, 1)
+  assert.equal(rateRequests(h).length, 2, "one request per provider window")
+  assert.equal(modelRateSections(h).length, 2, "one card per provider")
 
   h.renderSources(payload())
   await settle()
-  const [first, second] = allModelRateSections(h)
-  assert.equal(first.open, true, "the expanded section is still expanded after the repaint")
-  assert.equal(second.open, false, "a different source stays collapsed")
-  assert.equal(rateRequests(h).length, 1, "the cached analysis is reused, no second fetch")
-  assert.match(textOf(first), /Pooled 4[.,]?16 quota points per \$1/, "the figures are re-rendered from the cache")
+  assert.equal(rateRequests(h).length, 2, "the cached analysis is reused, no second fetch")
+  assert.equal(modelRateSections(h).length, 2, "the repaint keeps both cards")
+  assert.match(textOf(modelRateSections(h)[0]), /Pooled 4[.,]?16 quota points per \$1/, "the figures are re-rendered from the cache")
 
-  first.open = false
-  first.handlers.toggle?.()
+  h.clock.now += 61000
   h.renderSources(payload())
-  assert.equal(allModelRateSections(h)[0].open, false, "a section the user closed stays closed")
+  await settle()
+  assert.equal(rateRequests(h).length, 4, "an expired cache asks again")
 })
 
-test("a vanished quota efficiency key is dropped quietly", async () => {
-  const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis()) })
-  const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
-  const withSource = () => ({ openai: sourceFixture(h.clock, { sourceID: "src-a", windows }) })
-  h.renderSources(withSource())
+test("the Efficiency tab shows one muted line when no provider has windows", async () => {
+  const h = await renderHarness()
+  h.renderSources({
+    "fixture/empty": sourceFixture(h.clock, { windows: [] }),
+    "fixture/nosource": sourceFixture(h.clock, { sourceID: null, windows: [quotaWindow(h.clock)] }),
+  })
+  h.selectView("efficiency")
   await settle()
-  openModelRateSection(modelRateSection(h))
-  await settle()
+  const pane = efficiencyPane(h)
+  assert.equal(pane.children.length, 1, "one line, not a card")
+  assert.ok(hasClass(pane.children[0], "hint"), "the line is muted")
+  assert.equal(textOf(pane), "No provider windows to analyse yet.")
+  assert.equal(rateRequests(h).length, 0, "nothing to analyse means nothing is asked")
 
-  assert.doesNotThrow(() => h.renderSources({}), "the provider is gone")
+  h.renderSources({})
   await settle()
-  assert.equal(allModelRateSections(h).length, 0)
-
-  h.renderSources(withSource())
-  await settle()
-  assert.equal(modelRateSection(h).open, false, "the stale open state was dropped, not resurrected")
+  assert.equal(modelRateSections(h).length, 0, "no stale card survives")
+  assert.equal(textOf(efficiencyPane(h)), "No provider windows to analyse yet.")
 })
 
 test("unproven coverage hides the index but keeps the points and tokens", async () => {
@@ -1688,9 +1781,9 @@ test("unproven coverage hides the index but keeps the points and tokens", async 
   h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
   await settle()
 
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
 
   const text = textOf(section)
   assert.match(text, /Coverage unproven: 20% of eligible quota points had no usage records/)
@@ -1715,9 +1808,9 @@ test("the per-model API price comparison shows beside a gated index and never in
   const windows = [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }]
   h.renderSources({ openai: sourceFixture(h.clock, { windows }) })
   await settle()
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
   const rows = descendants(section).filter(node => node.tag === "tr" && node.parent?.tag === "tbody").map(textOf)
   const gated = rows.find(row => row.includes("openai/gated"))
   const passing = rows.find(row => row.includes("openai/gpt-6-luna"))
@@ -1746,9 +1839,9 @@ test("computed figures in the quota efficiency pane are rounded for display, nev
   })) })
   h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
   await settle()
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
   const text = textOf(section)
   assert.match(text, /7 pts/, "a float artefact renders as the integer it is")
   assert.match(text, /7\.5 pts/, "a real decimal is kept")
@@ -1765,10 +1858,9 @@ test("computed figures in the quota efficiency pane are rounded for display, nev
     coverageProven: false, unseenShare: 0.0371, mixedPointsExcluded: 5.250000000000001,
   })) })
   wild.renderSources({ openai: sourceFixture(wild.clock, { windows: [{ ...quotaWindow(wild.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  wild.selectView("efficiency")
   await settle()
   const wildSection = modelRateSection(wild)
-  openModelRateSection(wildSection)
-  await settle()
   const wildText = textOf(wildSection)
   assert.match(wildText, /Coverage unproven: 3\.7% of eligible quota points had no matching usage records/)
   assert.match(wildText, /5\.3 points excluded as mixed/)
@@ -1777,10 +1869,9 @@ test("computed figures in the quota efficiency pane are rounded for display, nev
   // A share large enough to overflow its percentage is not finite any more: it prints a dash.
   const overflow = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({ coverageProven: false, unseenShare: 1e307 })) })
   overflow.renderSources({ openai: sourceFixture(overflow.clock, { windows: [{ ...quotaWindow(overflow.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
+  overflow.selectView("efficiency")
   await settle()
   const overflowSection = modelRateSection(overflow)
-  openModelRateSection(overflowSection)
-  await settle()
   const overflowText = textOf(overflowSection)
   assert.match(overflowText, /Coverage unproven: —% of eligible quota points/)
   assert.doesNotMatch(overflowText, /NaN|Infinity/)
@@ -1807,12 +1898,12 @@ test("the Allocated $ column shows cap-backed dollars and a dash without a cap",
   const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(analysis) })
   h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Monthly", { percent: 40 }), name: "monthly" }] }) })
   await settle()
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
 
   const headers = descendants(headerCells(section)).filter(node => node.tag === "th").map(node => node.textContent)
-  assert.ok(headers.includes("Allocated $"), headers.join(","))
+  assert.deepEqual(headers, ["Model", "Index", "Quota points", "API-equivalent $", "Allocated $", "Quota pts / $1", "Secondary rate"], "every column is kept in order")
   const rows = bodyCells(section)
   const capped = rows.find(row => textOf(row).includes("opencode-go/deepseek-v4.1-flash"))
   const uncapped = rows.find(row => textOf(row).includes("openai/gpt-6-luna"))
@@ -1832,9 +1923,9 @@ test("a shared window marks the points split as approximate in the caption", asy
   const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(analysis) })
   h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
   await settle()
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
   assert.match(textOf(section), /The split between models sharing a window is approximate, following quota points\./)
 })
 
@@ -1842,9 +1933,9 @@ test("the Allocated $ column is left out when no model in the window has a cap",
   const h = await renderHarness({ modelRatesFetch: async () => modelRatesPage(ratesAnalysis({ models: [uncappedRow()] })) })
   h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock, "Weekly", { percent: 40 }), name: "weekly" }] }) })
   await settle()
-  const section = modelRateSection(h)
-  openModelRateSection(section)
+  h.selectView("efficiency")
   await settle()
+  const section = modelRateSection(h)
   const headers = descendants(headerCells(section)).filter(node => node.tag === "th").map(node => node.textContent)
   assert.equal(headers.includes("Allocated $"), false, "no cap means no column")
   assert.doesNotMatch(textOf(section), /Allocated \$ is a retrospective/)
@@ -1855,7 +1946,7 @@ test("manual and catalog allowance sources are identified per row", async () => 
     allocatedRow(), allocatedRow({ model: "opencode-go/manual", allocatedCapSource: "config" }),
   ] })) })
   h.renderSources({ openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock), name: "monthly" }] }) })
-  openModelRateSection(modelRateSection(h))
+  h.selectView("efficiency")
   await settle()
   const rows = bodyCells(modelRateSection(h))
   assert.match(textOf(rows[0].children[4]), /Go catalog allowance/)
@@ -1872,7 +1963,7 @@ test("saving changed allowances invalidates warm and in-flight efficiency result
   h.eval(`saved=${JSON.stringify(opts)};revision=1;canWrite=true;show(saved)`)
   const source = { openai: sourceFixture(h.clock, { windows: [{ ...quotaWindow(h.clock), name: "monthly" }] }) }
   h.renderSources(source)
-  openModelRateSection(modelRateSection(h))
+  h.selectView("efficiency")
   await settle()
   ctl.pages[0].resolve(modelRatesPage(ratesAnalysis({ models: [allocatedRow()] })))
   await settle()
