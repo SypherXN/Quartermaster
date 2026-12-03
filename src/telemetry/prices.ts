@@ -140,6 +140,7 @@ const QUOTA_PRICE_EQUIVALENTS: readonly QuotaPriceEquivalent[] = [
 const ROLLING_CLAUDE_FAMILIES: ReadonlyMap<string, string> = new Map([
   ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"],
 ])
+const AGY_EFFORT_SUFFIX = /-(?:low|medium|high|xhigh)$/
 
 const hasPositivePrice = (rows: readonly CatalogPrice[] | undefined): rows is readonly CatalogPrice[] =>
   rows !== undefined && rows.some((row) => row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0)
@@ -173,13 +174,20 @@ export function quotaPricesFromModels(
   const staticBlocked = new Set<string>()
   // Fetched API prices (models.dev) outrank the static host-catalog alias fallback.
   for (const model of normalized) {
-    if (model.providerID !== "openai" && model.providerID !== "claude-agent") continue
+    if (model.providerID !== "openai" && model.providerID !== "claude-agent" && model.providerID !== "google-agy-acp") continue
     if (!model.modelID) continue
     const sourceKey = `${model.providerID}/${model.modelID}`
     if (hasPositivePrice(direct.get(sourceKey))) continue
     let rows: readonly CatalogPrice[] | null | undefined
     if (model.providerID === "openai") {
       rows = apiPrices?.openai.get(model.modelID)
+    } else if (model.providerID === "google-agy-acp") {
+      const baseID = model.modelID.replace(AGY_EFFORT_SUFFIX, "")
+      rows = baseID.startsWith("gemini-")
+        ? apiPrices?.google?.get(baseID)
+        : baseID.startsWith("claude-")
+          ? apiPrices?.anthropic?.get(baseID)
+          : undefined
     } else {
       const familyName = ROLLING_CLAUDE_FAMILIES.get(model.modelID)
       const family = familyName === undefined ? undefined : apiPrices?.families?.get(familyName)

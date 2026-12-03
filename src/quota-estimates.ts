@@ -14,6 +14,23 @@ const MIN_SPAN_MS = 15 * 60_000
 const MAX_SAMPLES = 120
 const MAX_SERIES = 32
 
+const WINDOW_FAMILY_SUFFIX = /_(?:daily|weekly|monthly|\d+[hd])$/i
+
+/** Derive a model family from a window name; Codex tier labels are not families. */
+export function windowFamily(name: string): string | undefined {
+  if (typeof name !== "string") return undefined
+  const match = WINDOW_FAMILY_SUFFIX.exec(name)
+  if (!match) return undefined
+  const family = name.slice(0, match.index).toLowerCase()
+  return !family || family === "primary" || family === "secondary" ? undefined : family
+}
+
+/** True when the model ID contains a token of the family (e.g. `gemini` or `claude_gpt`). */
+export function modelMatchesFamily(modelID: string, family: string): boolean {
+  const modelTokens = new Set(modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
+  return family.toLowerCase().split("_").some((token) => token.length > 0 && modelTokens.has(token))
+}
+
 export type QuotaEstimateStatus =
   | "estimated"
   | "insufficient-history"

@@ -1,7 +1,7 @@
 import { setImmediate as yieldToHost } from "node:timers/promises"
 import { freshObservationAt, type QuotaEstimate, type QuotaEstimateStatus, type QuotaEstimates } from "./quota-estimates.ts"
 import {
-  asQuotaApiValue, asQuotaApiValueSnapshot,
+  asQuotaApiValue, asQuotaApiValueSnapshot, quotaValueForWindow,
   MIN_PROOF_DELTA_PERCENT, MIN_PROOF_SPAN_MS, quotaValueFloors, RESET_DROP_PERCENT, VALUE_REASON_BASIS,
   type QuotaApiValue, type QuotaApiValueSnapshot, type QuotaValueRecovery,
 } from "./quota-values.ts"
@@ -288,6 +288,8 @@ export type QuotaMeasuredBetween = (
    * `since`. Only rows from the caller's own `QuotaRecordScan` arrive here.
    */
   scanned?: readonly TokenTelemetryRecord[],
+  /** The window being measured, so a multi-family source counts only its family. */
+  windowName?: string,
 ) => Promise<QuotaHistoryMeasured | undefined>
 
 /**
@@ -484,6 +486,11 @@ function asHead(value: unknown): Head | undefined {
 }
 
 function asProjection(value: unknown, through: number, windowName: string): QuotaApiValue | undefined {
+  return quotaValueForWindow(asRecordedProjection(value, through, windowName), windowName)
+}
+
+/** Closed rows preserve what was recorded, including projections from before family attribution. */
+function asRecordedProjection(value: unknown, through: number, windowName: string): QuotaApiValue | undefined {
   const projection = asQuotaApiValue(value, windowName)
   return projection?.projectionStatus === "estimated" && projection.projectedFullUSD !== null &&
     projection.observedAt <= through ? projection : undefined
@@ -571,7 +578,7 @@ function asWindow(value: unknown): QuotaHistoryWindow | undefined {
   } else if (value.nextPercent >= value.lastPercent) return undefined
   let apiValue = value.apiValue === undefined ? undefined : asQuotaApiValue(value.apiValue, value.windowName)
   if (apiValue && apiValue.observedAt !== value.lastObservedAt) apiValue = undefined
-  const finalEstimate = asProjection(value.finalEstimate, value.lastObservedAt, value.windowName)
+  const finalEstimate = asRecordedProjection(value.finalEstimate, value.lastObservedAt, value.windowName)
   const finalEstimateReason = finalEstimate ? undefined
     : text(value.finalEstimateReason, 160) && !/[\u0000-\u001f\u007f]/.test(value.finalEstimateReason)
       ? value.finalEstimateReason : apiValue?.reason ?? "No estimate recorded"
@@ -800,7 +807,7 @@ export class QuotaHistory {
     // next observation; do not report that old window's measurement as current.
     if (head.lastResetsAt !== null && observedAt < head.lastResetsAt && head.lastResetsAt <= now) return undefined
     if (this.measuredBetween === undefined) {
-      const { measuredUSD, measuredSince, measuredComplete } = head.currentValue ?? {}
+      const { measuredUSD, measuredSince, measuredComplete } = quotaValueForWindow(head.currentValue, windowName) ?? {}
       return measuredUSD === undefined || measuredSince === undefined || measuredComplete === undefined ? undefined
         : { measuredUSD, measuredSince, measuredComplete, observedAt, instanceAnchorAt }
     }
@@ -817,8 +824,8 @@ export class QuotaHistory {
       // The scan is only run on a miss, so a fully cached batch scans nothing.
       const rows = scan === undefined ? undefined : await scan()
       const found = asMeasured(rows === undefined
-        ? await this.measuredBetween(sourceID, since, observedAt)
-        : await this.measuredBetween(sourceID, since, observedAt, rows), observedAt)
+        ? await this.measuredBetween(sourceID, since, observedAt, undefined, windowName)
+        : await this.measuredBetween(sourceID, since, observedAt, rows, windowName), observedAt)
       if (!found || found.since !== since || found.through !== observedAt) return undefined
       // ponytail: a raw range cannot distinguish idle time from rows lost to
       // retention, removeProject or removeUnlisted. Proving coverage would need
@@ -832,7 +839,7 @@ export class QuotaHistory {
   }
 
   private async checkpointOf(head: Head, since: number, at: number, now: number, scan?: () => Promise<readonly TokenTelemetryRecord[]>): Promise<QuotaCurrentCheckpoint> {
-    const current = head.currentValue
+    const current = quotaValueForWindow(head.currentValue, head.windowName)
     let apiValue = current
     if (current && this.measuredBetween !== undefined) {
       // Never fall back to segment carry if the ledger read fails; keep the
@@ -910,9 +917,9 @@ export class QuotaHistory {
       // even if the head write that follows it has not landed yet. A stale head
       // must not let a projection escape from a durably closed window.
       if (await this.storage.get(windowKey(sourceID, windowName, head.lastObservedAt)) !== undefined) return undefined
-      const current = head.currentValue
+      const current = quotaValueForWindow(head.currentValue, windowName)
       // Legacy heads may have carried a projection across a basis change.
-      if (current?.reason === VALUE_REASON_BASIS) return undefined
+      if (head.currentValue?.reason === VALUE_REASON_BASIS) return undefined
       // Independent of live freshness: a stale or unavailable live value does not
       // hide a matched saved one. The UI decides which figure to show.
       if (head.latestEstimate) return savedEstimateFrom(head.latestEstimate, false, windowName)
@@ -1302,28 +1309,32 @@ export class QuotaHistory {
     const pointAt = pointKey(sourceID, windowName, at)
     let checkpointed = false
     try {
-      const raw = await this.storage.get(pointAt)
-      const stored = asPoint(raw)
       const head = this.heads.get(key)
-      let current = head?.currentValue
+      const headValue = quotaValueForWindow(head?.currentValue, windowName)
+      // Upgrade only the head: a legacy point stays frozen at the attribution
+      // it was written with, even if it had no value at all.
+      const replacesLegacy = head?.currentValue !== undefined && headValue === undefined
+      const raw = replacesLegacy ? undefined : await this.storage.get(pointAt)
+      const stored = asPoint(raw)
+      let current = headValue
       if (isRecord(raw) && raw.apiValue === undefined && stored !== undefined &&
         stored.sourceID === sourceID && stored.windowName === windowName && stored.observedAt === at) {
         const enriched = {
           ...stored,
           instanceAnchorAt: stored.instanceAnchorAt ?? head?.instanceAnchorAt ?? at,
-          apiValue: head?.currentValue ?? prepared.apiValue,
+          apiValue: headValue ?? prepared.apiValue,
           ...(prepared.apiValueSnapshots?.length ? { apiValueSnapshots: prepared.apiValueSnapshots } : {}),
         }
         await this.storage.set(pointAt, enriched)
         current = enriched.apiValue
       } else if (stored?.sourceID === sourceID && stored.windowName === windowName && stored.observedAt === at) {
-        current = stored.apiValue ?? current
+        current = quotaValueForWindow(stored.apiValue, windowName) ?? current
       }
       if (head && head.lastObservedAt === at) {
         // A compacted legacy point may be gone: publish an honest seed outcome,
         // not a projection reconstructed from an empty post-restart token buffer.
         current ??= prepared.apiValue
-        if (head.currentValue === undefined) {
+        if (headValue === undefined) {
           const next = { ...head, currentValue: current,
             ...(asProjection(current, at, windowName) ? { latestEstimate: current } : {}) }
           await this.storage.set(key, { version: 1, ...next })
@@ -1415,15 +1426,16 @@ export class QuotaHistory {
     deadlineCrossed: boolean,
   ): Promise<void> {
     const key = windowKey(head.sourceID, head.windowName, head.lastObservedAt)
-    const apiValue = previous?.apiValue
+    const apiValue = quotaValueForWindow(previous?.apiValue, head.windowName)
     const finalEstimate = head.latestEstimate
+    const finalEstimateReason = apiValue?.reason ?? quotaValueForWindow(head.currentValue, head.windowName)?.reason
     // The ledger is authoritative for the window's own span: sum what was
     // actually observed. Any failure just omits the field; the row is still frozen.
     let measured: QuotaHistoryMeasured | undefined
     if (this.measuredBetween !== undefined) {
       try {
         measured = asMeasured(
-          await this.measuredBetween(head.sourceID, head.instanceAnchorAt, head.lastObservedAt),
+          await this.measuredBetween(head.sourceID, head.instanceAnchorAt, head.lastObservedAt, undefined, head.windowName),
           head.lastObservedAt,
         )
       } catch {
@@ -1452,7 +1464,7 @@ export class QuotaHistory {
       instanceAnchorAt: head.instanceAnchorAt,
       ...(apiValue === undefined ? {} : { apiValue }),
       ...(finalEstimate === undefined ? {} : { finalEstimate }),
-      ...(finalEstimate === undefined ? { finalEstimateReason: apiValue?.reason ?? head.currentValue?.reason ?? "No estimate recorded" } : {}),
+      ...(finalEstimate === undefined ? { finalEstimateReason: finalEstimateReason ?? "No estimate recorded" } : {}),
       ...(measured === undefined ? {} : { measured }),
     }
     await this.storage.set(key, row)

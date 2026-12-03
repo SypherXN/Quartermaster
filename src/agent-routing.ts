@@ -11,7 +11,7 @@ import {
   orderCategoryByWeightedPriority,
 } from "./decision.ts"
 import {
-  buildQuotaEligibility, quotaClocks, quotaFreshHeadroom, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  buildQuotaEligibility, quotaClocks, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
 } from "./eligibility.ts"
 import { classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
 import { applyLocalHealth, LocalHealth } from "./local-health.ts"
@@ -202,7 +202,7 @@ export async function registerAgentRouting(
   // It never ingests, prunes or folds, so it cannot disturb the collector.
   const measuredLedger = new TokenLedger(ctx.storage)
   let quotaPrices: PriceTable | undefined
-  const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through, scanned) => {
+  const measuredBetween: QuotaMeasuredBetween = async (sourceID, since, through, scanned, windowName) => {
     // A batched read hands over one wider scan; each window keeps its own start.
     const records = scanned === undefined
       ? await measuredLedger.recordsBetween(since, through)
@@ -217,7 +217,7 @@ export async function registerAgentRouting(
       () => ctx.model.list(), Date.now,
       { fetchApiPrices: config.fetchApiPrices, wait: false, ...(priceFetch === undefined ? {} : { fetch: priceFetch }) },
     )
-    return { ...measureSpend(records, sourceID, config, prices), since, through }
+    return { ...measureSpend(records, sourceID, config, prices, windowName), since, through }
   }
   const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
     (from, through) => measuredLedger.recordsBetween(from, through))
@@ -284,11 +284,14 @@ export async function registerAgentRouting(
         quotaFreshHeadroom(config.usageSources, usage, now),
         quotaMonthlyDeficit(config.usageSources, usage, now),
       )
+      // Distinct quota families on one provider (antigravity's gemini_* and
+      // claude_gpt_*) race independently instead of splitting one provider draw.
+      const groupKey = quotaGroupKey(config.usageSources, usage)
       switch (category.pick?.by) {
         case "weighted-pace":
-          return orderCategoryByWeightedPace(category, weight, seed)
+          return orderCategoryByWeightedPace(category, weight, seed, groupKey)
         case "weighted-priority":
-          return orderCategoryByWeightedPriority(category, weight, seed)
+          return orderCategoryByWeightedPriority(category, weight, seed, groupKey)
         case "window-protection":
           return orderCategoryByProtectedPace(category, quotaProtectedPaces(config.usageSources, usage, estimates, now))
         case "pace":

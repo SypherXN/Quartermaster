@@ -10,6 +10,7 @@ await mkdir(root, { recursive: true })
 const temp = await mkdtemp(join(root, "qm-retry-"))
 const project = join(temp, "project"), home = join(temp, "home"), requests = []
 const exhausted = process.argv.includes("--exhausted")
+const probeQuotaRetry = process.argv.includes("--probe-quota-retry")
 const compaction = process.argv.includes("--compaction")
 const probeCompactionSelection = process.argv.includes("--probe-compaction-selection")
 const recoverCompaction = process.argv.includes("--recover-compaction")
@@ -21,6 +22,8 @@ let previousIdle = -1
 const failureMode = process.argv.find((arg) => arg.startsWith("--failure="))?.slice("--failure=".length) ?? "rate-limit"
 const modes = new Set(["rate-limit", "internal", "transport", "auth", "quota", "missing-model", "context-overflow"])
 assert.ok(exhausted || modes.has(failureMode), `unknown failure mode: ${failureMode}`)
+assert.ok(!probeQuotaRetry || (failureMode === "quota" && !compaction && !exhausted),
+  "quota retry probe requires --failure=quota without --compaction or --exhausted")
 await mkdir(project, { recursive: true })
 await mkdir(home, { recursive: true })
 const server = createServer(async (req, res) => {
@@ -81,28 +84,28 @@ const config = {
     settings: { baseURL: `http://127.0.0.1:${server.address().port}/v1` },
     models: { fallback: { name: "Fallback", modelID: "fallback" } },
   } },
-   plugins: [{ package: resolve(".") }, join(project, "observer")],
+  plugins: probeQuotaRetry ? [join(project, "observer")] : [{ package: resolve(".") }, join(project, "observer")],
 }
 await writeFile(join(project, "opencode.json"), JSON.stringify(config, null, 2))
-await writeFile(join(project, "quartermaster.jsonc"), JSON.stringify({
+if (!probeQuotaRetry) await writeFile(join(project, "quartermaster.jsonc"), JSON.stringify({
   plans: { "retry-test": ["local/primary", "backup/fallback"] },
   agents: { "retry-check": "retry-test" },
 }))
 await mkdir(join(project, "observer"))
 await writeFile(join(project, "observer", "index.ts"), `
-import { Plugin } from "@opencode/plugin"
-export default Plugin.define({ id: "qm-contract-observer", async setup(ctx) {
+${probeQuotaRetry ? "" : 'import { Plugin } from "@opencode/plugin"\n'}export default ${probeQuotaRetry ? "" : "Plugin.define("}{ id: "qm-contract-observer", async setup(ctx) {
   const controller = new AbortController()
   const selectionProbe = ${probeCompactionSelection} ? await ctx.session.hook("compaction", async e => {
     await ctx.session.switchModel({ sessionID: e.sessionID, model: { providerID: "backup", id: "fallback" } })
     console.warn("QM_CONTRACT " + JSON.stringify({ source: "compaction-selection-probe", capturedModel: e.model.id }))
   }) : undefined
   const requestHook = await ctx.session.hook("model.request", e => {
-    console.warn("QM_CONTRACT " + JSON.stringify({ source: "model.request", kind: e.kind }))
+    console.warn("QM_CONTRACT " + JSON.stringify({ source: "model.request", kind: e.kind${probeQuotaRetry ? ", model: e.model.id" : ""} }))
   })
   const hook = await ctx.session.hook("retry", e => {
     console.warn("QM_CONTRACT " + JSON.stringify({ source: "retry",
-      type: e.error.type, status: e.error.status, retry: e.decision.retry }))
+      type: e.error.type, status: e.error.status, retry: e.decision.retry${probeQuotaRetry ? `,
+      model: e.model.id, attempt: e.attempt, eventKeys: Object.keys(e).sort(), decisionKeys: Object.keys(e.decision).sort()` : ""} }))
   })
   let httpHook
   try {
@@ -124,12 +127,19 @@ export default Plugin.define({ id: "qm-contract-observer", async setup(ctx) {
     }
   })().catch(() => {})
   return async () => { controller.abort(); await selectionProbe?.dispose(); await httpHook?.dispose(); await hook.dispose(); await requestHook.dispose(); await task }
-}})
+}}${probeQuotaRetry ? "" : ")"}
 `)
 const env = Object.fromEntries(Object.entries({
   PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, ComSpec: process.env.ComSpec,
   TEMP: home, TMP: home, HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"),
   LOCALAPPDATA: join(home, "AppData", "Local"), XDG_CONFIG_HOME: join(home, ".config"), QM_LOCAL_API_KEY: "fake-only",
+  ...(probeQuotaRetry ? {
+    XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"),
+    XDG_CACHE_HOME: join(home, ".cache"), QUARTERMASTER_LOCAL_UI: "0",
+    OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_CONFIG_DIR: join(home, ".config", "opencode"), OPENCODE_CONFIG: join(project, "opencode.json"),
+  } : {}),
   OPENCODE_SERVER_PASSWORD: "isolated-fixture-only",
 }).filter(([, value]) => value !== undefined))
 let stdout = "", stderr = ""
@@ -152,9 +162,13 @@ async function api(method, path, body) {
 const delay = ms => new Promise(resolveDelay => setTimeout(resolveDelay, ms))
 try {
   const executable = join(homedir(), ".opencode", "bin", process.platform === "win32" ? "opencode.exe" : "opencode")
-  const version = spawnSync(executable, ["--version"], { encoding: "utf8", windowsHide: true })
+  const version = spawnSync(executable, ["--version"], {
+    encoding: "utf8", windowsHide: true, ...(probeQuotaRetry ? { cwd: project, env } : {}),
+  })
   assert.equal(version.status, 0, version.stderr)
-   assert.match(version.stdout, /2\.0\.31/, `expected OpenCode 2.0.31, got ${version.stdout.trim()}`)
+  if (probeQuotaRetry) console.log(`OpenCode host: ${version.stdout.trim()}`)
+  assert.match(version.stdout, probeQuotaRetry ? /\bv?2\.\d+\.\d+\b/ : /2\.0\.31/,
+    `expected ${probeQuotaRetry ? "OpenCode V2" : "OpenCode 2.0.31"}, got ${version.stdout.trim()}`)
   child = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
     cwd: project, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
   })
@@ -170,8 +184,10 @@ try {
   const sessionID = created.id ?? created.data?.id
   await api("POST", `/api/session/${sessionID}/agent`, { agent: "retry-check" })
   await api("POST", `/api/session/${sessionID}/model`, { model: { providerID: "local", id: "primary" } })
-  const diagnostic = await api("POST", "/api/rpc/quartermaster/diagnoseSession", { input: { sessionID } })
-  assert.match(JSON.stringify(diagnostic), /retry-test/, "fixture must load the bound Quartermaster plan")
+  if (!probeQuotaRetry) {
+    const diagnostic = await api("POST", "/api/rpc/quartermaster/diagnoseSession", { input: { sessionID } })
+    assert.match(JSON.stringify(diagnostic), /retry-test/, "fixture must load the bound Quartermaster plan")
+  }
    if (compaction) {
      await api("POST", `/api/session/${sessionID}/prompt`, { text: "Reply with exactly OK." })
      let seeded = false
@@ -195,8 +211,30 @@ try {
      if (info.outcome && info.time?.idle !== undefined && info.time.idle > previousIdle) { outcome = info.outcome; break }
     await delay(200)
   }
-  assert.ok(outcome, "isolated execution must reach a terminal outcome")
-   const code = outcome === "succeeded" ? 0 : 1
+  if (probeQuotaRetry) {
+    // Observe the host's decision before attempting any mutation or model switch.
+    await delay(500)
+    const observations = (stdout + "\n" + stderr).split(/\r?\n/)
+      .flatMap(line => line.match(/QM_CONTRACT (\{.*\})$/)?.[1] ?? []).map(JSON.parse)
+    const models = requests.map(({ model }) => model)
+    console.log(JSON.stringify({ outcome: outcome ?? null, models, observations }, null, 2))
+    assert.ok(observations.some(e => e.source === "http.response" && e.kind === "primary" && e.status === 402),
+      "missing primary HTTP 402; check http.response observations (a title 402 does not count)")
+    const quotaRetries = observations.filter(e =>
+      e.source === "retry" && e.model === "primary" && e.type === "provider.quota" && e.status === 402)
+    assert.ok(quotaRetries.length > 0,
+      "missing primary retry hook with provider.quota/402; check retry hook delivery and error classification above")
+    for (const event of quotaRetries) {
+      assert.equal(event.retry, false, "primary quota retry decision changed; inspect the retry observations above")
+    }
+    assert.equal(outcome, "failed", "quota probe must reach a failed terminal outcome; inspect the session outcome above")
+    assert.ok(models.length > 0 && models.every(model => model === "primary"),
+      "expected only primary provider dispatches and no backup; inspect the model trace above")
+    assert.ok(observations.some(e => e.source === "session.execution.failed" && e.type === "provider.quota" && e.status === 402),
+      "missing terminal provider.quota/402 execution event; check execution failure observations above")
+  } else {
+    assert.ok(outcome, "isolated execution must reach a terminal outcome")
+    const code = outcome === "succeeded" ? 0 : 1
    if (compaction) {
      assert.ok(requests.length > 0, "compaction must dispatch a provider request")
      await delay(500)
@@ -297,8 +335,9 @@ try {
    const observations = (stdout + "\n" + stderr).split(/\r?\n/).filter(line => line.includes("QM_CONTRACT"))
    assert.ok(observations.length > 0, "fixture observer must supply error-contract evidence")
    console.log(observations.join("\n"))
-   passed = true
-   if (!exhausted) console.log(`Quartermaster retry contract passed (${failureMode}): ${requests.map(({ model }) => model).join(" -> ")}.`)
+    if (!exhausted) console.log(`Quartermaster retry contract passed (${failureMode}): ${requests.map(({ model }) => model).join(" -> ")}.`)
+  }
+  passed = true
 } finally {
   if (child?.pid && child.exitCode === null) {
     const closed = new Promise(resolveClose => child.once("close", resolveClose))

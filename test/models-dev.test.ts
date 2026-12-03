@@ -294,3 +294,40 @@ test("wait:false returns the static table without waiting for the network", asyn
   resetModelsDevCache()
   resetPriceCache()
 })
+
+test("google-agy-acp models price from public models.dev google/anthropic rows across effort tiers", () => {
+  const api = modelsDevPricesFromData({
+    google: {
+      models: {
+        "gemini-4-neon": { id: "gemini-4-neon", name: "Gemini 4 Neon", cost: { input: 3, output: 15, cache_read: 0.15 } },
+        "gemini-4-hydrogen": { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", cost: { input: 1.5, output: 7.5, cache_read: 0.075 } },
+        "gemini-4-carbon": { id: "gemini-4-carbon", name: "Gemini 4 Carbon", cost: { input: 4, output: 20, cache_read: 0.2 } },
+      },
+    },
+    anthropic: {
+      models: {
+        "claude-opus-5-5": { id: "claude-opus-5-5", name: "Claude Opus 5.5", cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 } },
+        "claude-sonnet-5-5": { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", cost: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } },
+      },
+    },
+  })
+  const host: CatalogModelLike[] = [
+    { providerID: "opencode", id: "gemini-4-neon", modelID: "gemini-4-neon", name: "Gemini 4 Neon", cost: [{ input: 99, output: 99 }] },
+    { providerID: "google-agy-acp", id: "gemini-4-neon-low", modelID: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+    { providerID: "google-agy-acp", id: "gemini-4-neon-medium", modelID: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+    { providerID: "google-agy-acp", id: "gemini-4-hydrogen-xhigh", modelID: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+    { providerID: "google-agy-acp", id: "gemini-4-carbon-high", modelID: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+    { providerID: "google-agy-acp", id: "claude-opus-5-5-medium", modelID: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+    { providerID: "google-agy-acp", id: "claude-sonnet-5-5-high", modelID: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+    { providerID: "google-agy-acp", id: "gemini-pro-orchestrator-neon", modelID: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+  ]
+  const quota = quotaPricesFromModels(host, api)
+  assert.equal(quota.get("google-agy-acp/gemini-4-neon-low")?.[0].input, 3)
+  assert.equal(quota.get("google-agy-acp/gemini-4-neon-medium")?.[0].input, 3)
+  assert.equal(quota.get("google-agy-acp/gemini-4-hydrogen-xhigh")?.[0].input, 1.5)
+  assert.equal(quota.get("google-agy-acp/gemini-4-carbon-high")?.[0].input, 4)
+  assert.equal(quota.get("google-agy-acp/claude-opus-5-5-medium")?.[0].input, 4)
+  assert.equal(quota.get("google-agy-acp/claude-opus-5-5-medium")?.[0].cacheWrite, 5)
+  assert.equal(quota.get("google-agy-acp/claude-sonnet-5-5-high")?.[0].input, 2)
+  assert.equal(quota.has("google-agy-acp/gemini-pro-orchestrator-neon"), false)
+})

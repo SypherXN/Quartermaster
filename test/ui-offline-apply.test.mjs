@@ -13,7 +13,7 @@ async function applyHarness(initial) {
   const nodes = new Map()
   const node = (key) => ({
     key, children: [], textContent: "", value: "", disabled: false, checked: false, type: "",
-    attributes: {}, handlers: {}, hidden: false, open: false, tabIndex: 0, dataset: {}, style: {},
+    attributes: {}, handlers: {}, listeners: {}, hidden: false, open: false, tabIndex: 0, dataset: {}, style: {},
     classList: { add() {}, remove() {}, toggle() {} },
     setAttribute(name, value) { this.attributes[name] = value },
     getAttribute(name) { return this.attributes[name] ?? null },
@@ -23,7 +23,7 @@ async function applyHarness(initial) {
     closest() { return null },
     append(...kids) { this.children.push(...kids) },
     replaceChildren(...kids) { this.children = kids },
-    addEventListener(type, callback) { this.handlers[type] = callback },
+    addEventListener(type, callback) { (this.listeners[type] ||= []).push(callback); this.handlers[type] = callback },
   })
   const groups = {
     ".apply-changes": ["#apply-options", "#apply-routing", "#apply-pools"],
@@ -146,6 +146,46 @@ test("apply from Routing > Categories posts the whole draft with unrelated edits
   assert.equal(harness.nodes.get("#category-fields")?.disabled, false, "success re-enables the category editor")
   for (const selector of ["#options-status", "#routing-apply-status", "#pool-apply-status"]) {
     assert.match(harness.nodes.get(selector)?.textContent, /^Applied\. The current session is unchanged/)
+  }
+})
+
+test("typing into a plan model entry updates the browser draft and its chain label", async () => {
+  const harness = await applyHarness(initialOptions)
+  harness.load()
+  const find = (root, predicate) => {
+    const found = predicate(root) ? [root] : []
+    for (const child of root.children ?? []) found.push(...find(child, predicate))
+    return found
+  }
+  const plans = harness.nodes.get("#plans")
+  const input = find(plans, (node) => node.type === "text" && node.attributes?.["aria-label"] === "review model 1")[0]
+  assert.ok(input, "plan model input is rendered")
+  input.value = "fixture/new"
+  for (const listener of input.listeners.input) listener()
+  assert.deepEqual(JSON.parse(runInContext("JSON.stringify(draft.plans.review)", harness.context)), ["fixture/new"],
+    "typing commits the plan model to the draft")
+  const chain = find(plans, (node) => node.attributes?.class === "chain")[0]
+  assert.equal(chain.textContent, "fixture/new", "the chain label follows the draft edit")
+})
+
+test("invalid models identify their slot before Apply sends a request or Download creates a draft", async () => {
+  const harness = await applyHarness(initialOptions)
+  for (const [edit, message] of [
+    ['draft.plans.review.push("invalid model")', 'Plan "review", model 2: use providerID/modelID.'],
+    ['draft.plans.review.push("@invalid reference")', 'Plan "review", model 2: a category reference must look like @name.'],
+    ['draft.categories.side.push({id:"invalid/",variant:"hidden variant"})', 'Category "side", model 2: use providerID/modelID.'],
+    ['draft.sharedRateLimits.push(["fixture/c","invalid"])', 'Shared pool 2, model 2: use providerID/modelID.'],
+    ['draft.probeRateLimits.push("invalid")', 'Recovery probe 2: use providerID/modelID.'],
+  ]) {
+    harness.load()
+    runInContext(edit, harness.context)
+    for (const action of ["#download-options", "#apply-options"]) {
+      await harness.click(action)
+      for (const selector of ["#options-status", "#routing-apply-status", "#pool-apply-status"]) {
+        assert.equal(harness.nodes.get(selector)?.textContent, message)
+      }
+      assert.equal(harness.requests(), 0)
+    }
   }
 })
 

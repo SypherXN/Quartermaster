@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { ModelRef } from "../src/config.ts"
 import {
-  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaFreshHeadroom, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit,
+  quotaPaces, quotaProtectedPaces,
 } from "../src/eligibility.ts"
 import { QuotaEstimates } from "../src/quota-estimates.ts"
 import { modelKey, selectModel } from "../src/select.ts"
@@ -475,18 +476,12 @@ test("window families isolate independent buckets on multi-family sources", () =
       { name: "claude_gpt_5h", usedPercent: over.claude5h ?? 6.66, state: (over.claude5h ?? 0) >= 100 ? "rate-limited" : "ok", resetsAt: at + 2 * 60 * MINUTE },
       { name: "claude_gpt_weekly", usedPercent: over.claudeWeekly ?? 3.33, state: "ok", resetsAt: at + 5 * 24 * 60 * MINUTE },
     ]
-    const empty = freshSourceAt(at, [])
-    return {
-      status: "ok",
-      snapshot: {
-        updatedAt: at,
-        sources: { go: empty, codex: empty, cursor: empty, antigravity: freshSourceAt(at, windows) },
-      },
-    }
+    const availability = windows.some((window) => window.state === "rate-limited") ? "limited" : "available"
+    return readingAt(at, { antigravity: freshSourceAt(at, windows, { availability }) })
   }
 
-  // Claude/GPT 5h at 100%, Gemini near 0: Gemini is available with full headroom, Claude/GPT and unmatched are limited.
-  const claudeFull = acpReading({ gemini5h: 1.28, geminiWeekly: 1.07, claude5h: 100, claudeWeekly: 50 })
+  // The aggregate says "limited" when Claude/GPT is full, but Gemini still has room.
+  const claudeFull = acpReading({ gemini5h: 10, geminiWeekly: 1.07, claude5h: 100, claudeWeekly: 50 })
   const claudeFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], claudeFull)
   assert.equal(claudeFullEligibility.get(modelKey(gemini))?.status, "available")
   assert.equal(claudeFullEligibility.get(modelKey(claude))?.status, "limited")
@@ -495,7 +490,7 @@ test("window families isolate independent buckets on multi-family sources", () =
   assert.deepEqual(moduleUsageDecision(gemini, sources, [], claudeFull), { quota: "available" })
   assert.deepEqual(moduleUsageDecision(claude, sources, [], claudeFull), { quota: "limited", skip: "limited" })
 
-  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gemini), 100 - 1.28)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gemini), 90)
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(claude), 0)
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gpt), 0)
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(unmatched), 0)
@@ -526,6 +521,64 @@ test("window families isolate independent buckets on multi-family sources", () =
   const protectedPace = quotaProtectedPaces(sources, riskyClaude, estimates, at)
   assert.equal(protectedPace(gemini), quotaPaces(sources, riskyClaude, at)(gemini))
   assert.ok((protectedPace(claude) ?? 0) < (quotaPaces(sources, riskyClaude, at)(claude) ?? 0))
+
+  const unknownGemini = acpReading({ claude5h: 100 })
+  unknownGemini.snapshot.sources.antigravity!.windows[0].state = "unknown"
+  assert.deepEqual(moduleUsageDecision(gemini, sources, [], unknownGemini), { quota: "unknown", skip: "usage-unavailable" })
+})
+
+test("module routing distinguishes an unreadable sibling from an explicit unknown source", () => {
+  const at = 1_000 * MINUTE
+  const checkedAt = new Date(at).toISOString()
+  const base = { authenticated: true, checkedAt, stale: false, error: null, nextAvailableAt: null, availability: "available" }
+  const empty = { ...base, windows: [] }
+  const raw = {
+    schemaVersion: 1, updatedAt: checkedAt, models: { go: {} },
+    sources: {
+      go: empty, codex: empty, cursor: empty,
+      antigravity: { ...base, windows: [
+        { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: null },
+        { name: "claude_gpt_weekly", usedPercent: 20, state: "ok", resetsAt: null },
+        { name: "claude_gpt_5h", usedPercent: null, state: "unknown", resetsAt: null },
+      ] },
+    },
+  }
+  const reading = normalizeUsageSnapshot(raw, at)
+  assert.equal(reading.status, "ok")
+  assert.equal(reading.snapshot.sources.antigravity?.availability, "unknown")
+  const decide = (modelID: string, snapshot: UsageReadResult = reading) => moduleUsageDecision(
+    { providerID: "google-agy-acp", modelID }, { "google-agy-acp": "antigravity" }, [], snapshot,
+  )
+  assert.deepEqual(decide("gemini-4-neon"), { quota: "available" })
+  const unavailable = { quota: "unknown", skip: "usage-unavailable" }
+  assert.deepEqual(decide("claude-opus-5-5"), unavailable)
+  assert.deepEqual(decide("unmatched-model"), unavailable)
+
+  const antigravity = raw.sources.antigravity
+  const explicitUnknown = normalizeUsageSnapshot({
+    ...raw,
+    sources: { ...raw.sources, antigravity: {
+      ...base, availability: "unknown",
+      windows: antigravity.windows.map((window) => ({ ...window, state: "ok", usedPercent: 10 })),
+    } },
+  }, at)
+  assert.equal(explicitUnknown.status, "ok")
+  assert.equal(explicitUnknown.snapshot.sources.antigravity?.availability, "unknown")
+  assert.deepEqual(decide("gemini-4-neon", explicitUnknown), unavailable)
+})
+
+test("monthly reserve deficits are computed per quota family", () => {
+  const at = 1_000 * MINUTE
+  const resetsAt = at + 168 * 60 * MINUTE
+  const reading = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_monthly", usedPercent: 10, state: "ok", resetsAt },
+      { name: "claude_gpt_monthly", usedPercent: 30, state: "ok", resetsAt },
+    ]),
+  })
+  const deficit = quotaMonthlyDeficit({ "google-agy-acp": "antigravity" }, reading, at)
+  assert.equal(deficit({ providerID: "google-agy-acp", modelID: "gemini-4-neon" }), 40)
+  assert.equal(deficit({ providerID: "google-agy-acp", modelID: "claude-opus-5-5" }), 20)
 })
 
 test("window families are case-insensitive and leave non-family sources unchanged", () => {
@@ -533,7 +586,7 @@ test("window families are case-insensitive and leave non-family sources unchange
   const openaiModel: ModelRef = { providerID: "openai", modelID: "GPT-5.4" }
   const openaiSources = { openai: "codex" }
 
-  // primary_5h at 100% + secondary_7d at 20%: gpt-* matches neither primary nor secondary -> falls back to all windows.
+  // Codex's primary and secondary tier labels aren't families; both windows apply.
   const codexReading = readingAt(at, {
     codex: freshSourceAt(at, [
       { name: "primary_5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 60 * MINUTE },
@@ -543,7 +596,7 @@ test("window families are case-insensitive and leave non-family sources unchange
   assert.equal(buildQuotaEligibility([openaiModel], openaiSources, [], codexReading).get(modelKey(openaiModel))?.status, "limited")
   assert.equal(quotaFreshHeadroom(openaiSources, codexReading, at)(openaiModel), 0)
 
-  // Case-insensitive matching on family and model ID, and secondary does not match gpt-*.
+  // Family matching is case-insensitive for both the window name and the model ID.
   const mixedCase: ModelRef = { providerID: "google-agy-acp", modelID: "GEMINI-4-NEON" }
   const caseReading = readingAt(at, {
     codex: freshSourceAt(at, [
@@ -573,4 +626,42 @@ test("window families are case-insensitive and leave non-family sources unchange
   })
   assert.equal(buildQuotaEligibility([goModel], { "opencode-go": "go" }, [], goReading).get(modelKey(goModel))?.status, "limited")
   assert.equal(quotaFreshHeadroom({ "opencode-go": "go" }, goReading, at)(goModel), 0)
+})
+
+test("quota groups split a multi-family source and leave single-family sources alone", () => {
+  const at = 1_000 * MINUTE
+  const model = (providerID: string, modelID: string): ModelRef => ({ providerID, modelID })
+  const acpUsage = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "gemini_weekly", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "claude_gpt_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  const acpGroup = quotaGroupKey({ "google-agy-acp": "antigravity" }, acpUsage)
+  assert.equal(acpGroup(model("google-agy-acp", "gemini-4-neon-high")), "google-agy-acp:gemini")
+  assert.equal(acpGroup(model("google-agy-acp", "claude-opus-5-5")), "google-agy-acp:claude_gpt")
+  assert.equal(acpGroup(model("google-agy-acp", "gpt-5.4")), "google-agy-acp:claude_gpt")
+  assert.equal(acpGroup(model("google-agy-acp", "llama-4-maverick")), "google-agy-acp")
+
+  // No families, or no usable usage, keeps the plain provider ID.
+  const codexUsage = readingAt(at, {
+    codex: freshSourceAt(at, [
+      { name: "primary_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "secondary_7d", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  const codexGroup = quotaGroupKey({ openai: "codex" }, codexUsage)
+  assert.equal(codexGroup(model("openai", "gpt-5.4")), "openai")
+  assert.equal(codexGroup(model("openai", "primary-model")), "openai")
+  const goUsage = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]),
+  })
+  assert.equal(quotaGroupKey({ "opencode-go": "go" }, goUsage)(model("opencode-go", "paid-one")), "opencode-go")
+  assert.equal(
+    quotaGroupKey({ "claude-agent": "claude-agent" }, acpUsage)(model("claude-agent", "claude-opus-5-5")),
+    "claude-agent",
+    "an absent source falls back to the provider ID",
+  )
+  assert.equal(quotaGroupKey({ "google-agy-acp": "antigravity" }, undefined)(model("google-agy-acp", "gemini-4")), "google-agy-acp")
 })

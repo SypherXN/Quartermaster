@@ -1,8 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { registerAgentRouting } from "../src/agent-routing.ts"
-import { expandPlans, parseConfig } from "../src/config.ts"
-import { orderCategoryByWeightedPace } from "../src/decision.ts"
+import { expandPlans, parseConfig, type ModelRef } from "../src/config.ts"
+import {
+  orderCategoryByWeightedPace, orderCategoryByWeightedPriority, prioritizeProviders,
+} from "../src/decision.ts"
 import { quotaFreshHeadroom } from "../src/eligibility.ts"
 import { QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY } from "../src/quota-estimates.ts"
 import { modelKey, selectAgentModel, type ModelEligibility } from "../src/select.ts"
@@ -27,6 +29,7 @@ function reading(at: number, sources: Partial<Record<UsageSourceID, UsageSource>
         go: sources.go ?? empty,
         codex: sources.codex ?? empty,
         cursor: sources.cursor ?? empty,
+        ...(sources.antigravity ? { antigravity: sources.antigravity } : {}),
       },
     },
   }
@@ -593,6 +596,97 @@ test("provider priority reorders models within each category", () => {
   })
   assert.equal(chosen(selectAgentModel(onlyThird, "reviewer", [first, third], limitedPreferred, 100)), "provider-a",
     "an ineligible preferred model falls through to the next model")
+})
+
+test("weighted races let distinct quota families on one provider compete independently", () => {
+  const geminiID = "gemini-4-neon-high"
+  const claudeID = "claude-opus-5-5"
+  const weight = (model: { modelID: string }) => model.modelID === claudeID ? 100 : 1
+  const groupKey = (model: { modelID: string }) =>
+    model.modelID === claudeID ? "google-agy-acp:claude_gpt" : "google-agy-acp:gemini"
+
+  const paceConfig = parseConfig({
+    categories: { fast: { models: [`google-agy-acp/${geminiID}`, `google-agy-acp/${claudeID}`], pick: { by: "weighted-pace" } } },
+  })
+  const pace = paceConfig.categories.fast
+  // Without a group key the declared first family always holds the single provider draw.
+  for (let seed = 0; seed < 50; seed++) {
+    assert.equal(orderCategoryByWeightedPace(pace, weight, String(seed))[0].modelID, geminiID)
+  }
+  const paceWins = Array.from({ length: 50 }, (_, seed) =>
+    orderCategoryByWeightedPace(pace, weight, String(seed), groupKey)[0].modelID)
+  assert.ok(paceWins.filter((id) => id === claudeID).length > 25,
+    "the larger claude_gpt weight can win its own group ahead of the earlier gemini entry")
+
+  const priorityConfig = parseConfig({
+    categories: { fast: { models: [`google-agy-acp/${geminiID}`, `google-agy-acp/${claudeID}`], pick: { by: "weighted-priority" } } },
+  })
+  const priority = priorityConfig.categories.fast
+  for (let seed = 0; seed < 50; seed++) {
+    assert.equal(orderCategoryByWeightedPriority(priority, weight, String(seed))[0].modelID, geminiID)
+  }
+  const priorityWins = Array.from({ length: 50 }, (_, seed) =>
+    orderCategoryByWeightedPriority(priority, weight, String(seed), groupKey)[0].modelID)
+  assert.ok(priorityWins.filter((id) => id === claudeID).length > 25,
+    "weighted-priority also races the families separately")
+})
+
+test("the router gives Antigravity's Gemini and Claude/GPT quota buckets separate draws", async (t) => {
+  const at = 5_000 * MIN
+  t.mock.method(Date, "now", () => at)
+  const providerID = "google-agy-acp"
+  const models = ["gemini-4-neon-high", "claude-opus-5-5", "gemini-4-neon-low"].map((modelID) => ({ providerID, modelID }))
+  const usage = reading(at, {
+    antigravity: providerSource(at, [
+      { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+      { name: "claude_gpt_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+    ]),
+  })
+  for (const by of ["weighted-pace", "weighted-priority"]) {
+    const config = parseConfig({
+      categories: { fast: { models: models.map((model) => `${providerID}/${model.modelID}`), pick: { by } } },
+      plans: { review: ["@fast"] },
+      agents: { reviewer: "review" },
+      usageSources: { [providerID]: "antigravity" },
+    })
+    const h = await harness(config, models, { usage })
+    try {
+      const winners = new Set<string | undefined>()
+      for (let index = 0; index < 24; index++) {
+        const id = `session-${index}`
+        h.sessions[id] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+        winners.add((await h.routing.diagnoseSession(id))?.recommendation.selected?.modelID)
+      }
+      assert.deepEqual(winners, new Set(models.slice(0, 2).map((model) => model.modelID)),
+        `${by}: both families win, but the second Gemini shares the first Gemini's draw`)
+    } finally {
+      await h.routing.dispose()
+    }
+  }
+})
+
+test("provider priority understands providerID:family entries", () => {
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }
+  const claude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }
+  const gpt: ModelRef = { providerID: "google-agy-acp", modelID: "gpt-5.4" }
+  const ids = (models: readonly ModelRef[]) => models.map((model) => model.modelID)
+  const all = [gemini, claude, gpt]
+
+  assert.deepEqual(ids(prioritizeProviders(all, ["google-agy-acp:claude_gpt"])),
+    ["claude-opus-5-5", "gpt-5.4", "gemini-4-neon-high"],
+    "a family entry moves only that family; gpt-* belongs to claude_gpt")
+  assert.deepEqual(ids(prioritizeProviders(all, ["google-agy-acp:gemini", "google-agy-acp:claude_gpt"])),
+    ["gemini-4-neon-high", "claude-opus-5-5", "gpt-5.4"],
+    "family entries rank in list order")
+  assert.deepEqual(ids(prioritizeProviders([claude, gemini], ["google-agy-acp:gemini", "google-agy-acp"])),
+    ["gemini-4-neon-high", "claude-opus-5-5"],
+    "a family entry takes precedence over the bare provider entry")
+  assert.deepEqual(ids(prioritizeProviders([gemini, claude, first], ["google-agy-acp", "provider-a", "google-agy-acp:gemini"])),
+    [claude.modelID, first.modelID, gemini.modelID],
+    "a later family entry moves its model down to the family entry's position")
+  assert.deepEqual(ids(prioritizeProviders(all, ["google-agy-acp"])),
+    ["gemini-4-neon-high", "claude-opus-5-5", "gpt-5.4"],
+    "a bare provider entry behaves exactly as before")
 })
 
 test("provider priority never moves a later category ahead of an earlier one", () => {

@@ -148,7 +148,7 @@ p+p{margin-top:8px}
 .tab{display:inline-flex;align-items:center;padding:9px 15px;background:transparent;border:1px solid var(--line);border-radius:var(--radius);box-shadow:none;color:var(--muted);font:11px/1.5 var(--mono);letter-spacing:1.4px;text-transform:uppercase}
 .tab:hover:not(:disabled){background:var(--accent-soft);color:var(--ink)}
 .tab[aria-selected=true]{background:var(--surface);color:var(--ink);border-color:var(--accent);border-top:3px solid var(--green);padding-top:7px;font-weight:700;box-shadow:3px 3px 0 var(--green-soft)}
-.tab-panel{min-width:0}#quota-providers,#quota-estimates{margin-top:24px}
+.tab-panel{min-width:0}#quota-providers,#quota-estimates,#quota-efficiency{margin-top:24px}
 .plan{margin:12px 0;padding:20px;border:1px solid var(--line);border-left:4px solid #657653;border-radius:0;background:var(--surface)}
 .plan>strong{font-size:17px}
 .plan>span{color:var(--muted);font-size:12px}
@@ -2798,21 +2798,21 @@ function writeModel(plan,index,id,variant){draft.plans[plan][index]=variant?{id,
 function chainLabel(models){const text=chainText(models);return text||'This chain is empty.'}
 function pooled(){const ids=new Set();for(const group of draft.sharedRateLimits||[]){if(!Array.isArray(group))continue;for(const model of group){const id=modelBits(model).id;if(id)ids.add(id)}}return ids}
 function probed(){const ids=new Set();for(const model of draft.probeRateLimits||[]){const id=modelBits(model).id;if(id)ids.add(id)}return ids}
-function normalizeModel(model){
+function normalizeModel(model,slot){
   const {id,variant}=typeof model==='string'?{id:model,variant:''}:modelBits(model)
   const modelID=String(id).trim(), effort=String(variant).trim()
   const split=modelID.indexOf('/')
-  if(split<=0||split===modelID.length-1||/\s/.test(modelID))throw Error('Each model must be providerID/modelID')
+  if(split<=0||split===modelID.length-1||/\s/.test(modelID))throw Error(`${slot}: use providerID/modelID.`)
   return effort?{id:modelID,variant:effort}:modelID
 }
-function normalizePlanModel(model){
+function normalizePlanModel(model,slot){
   const raw=typeof model==='string'?model:modelBits(model).id
   if(typeof raw==='string'&&raw.trim().startsWith('@')){
     const name=raw.trim().slice(1)
-    if(!name||/\s/.test(name))throw Error('A category reference must look like @name')
+    if(!name||/\s/.test(name))throw Error(`${slot}: a category reference must look like @name.`)
     return `@${name}`
   }
-  return normalizeModel(model)
+  return normalizeModel(model,slot)
 }
 function categoryModels(value){return Array.isArray(value)?value:Array.isArray(value?.models)?value.models:[]}
 function categoryPick(value){const pick=Array.isArray(value)?null:value?.pick;return pick&&typeof pick==='object'&&!Array.isArray(pick)?pick:{}}
@@ -2855,7 +2855,7 @@ function normalizeCategories(categories){
     const value=categories[name]
     const raw=Array.isArray(value)?value:Array.isArray(value?.models)?value.models:null
     if(!raw||!raw.length)throw Error(`Category ${name} needs a model`)
-    const models=raw.map(normalizeModel)
+    const models=raw.map((model,index)=>normalizeModel(model,`Category "${name}", model ${index+1}`))
     if(Array.isArray(value)){out[name]=models;continue}
     if(!value||typeof value!=='object')throw Error(`Category ${name} must be a list of models or an object with models`)
     const pick=normalizeCategoryPick(name,value.pick,models)
@@ -2869,7 +2869,7 @@ function normalizePlans(plans){
   for(const name of Object.keys(plans)){
     const models=plans[name]
     if(!Array.isArray(models)||!models.length)throw Error(`Plan ${name} needs a model`)
-    out[name]=models.map(normalizePlanModel)
+    out[name]=models.map((model,index)=>normalizePlanModel(model,`Plan "${name}", model ${index+1}`))
   }
   return out
 }
@@ -2952,9 +2952,12 @@ function editedOptions(){
   for(const [name,plan] of Object.entries(out.workTypes))if(!Object.hasOwn(out.plans,plan))throw Error(`Work type ${name} uses a plan that is not listed`)
   if(out.sharedRateLimits!==undefined){
     if(!Array.isArray(out.sharedRateLimits))throw Error('Shared pools must be a list')
-    out.sharedRateLimits=out.sharedRateLimits.map(group=>{
+    out.sharedRateLimits=out.sharedRateLimits.map((group,groupIndex)=>{
       if(!Array.isArray(group))throw Error('A shared pool must be a list of models')
-      const ids=group.map(model=>typeof normalizeModel(model)==='string'?normalizeModel(model):normalizeModel(model).id)
+      const ids=group.map((model,index)=>{
+        const normalized=normalizeModel(model,`Shared pool ${groupIndex+1}, model ${index+1}`)
+        return typeof normalized==='string'?normalized:normalized.id
+      })
       if(ids.length<2)throw Error('A shared pool needs at least two models')
       if(new Set(ids).size!==ids.length)throw Error('A shared pool lists the same model twice')
       return ids
@@ -2962,7 +2965,7 @@ function editedOptions(){
   }
   if(out.probeRateLimits!==undefined){
     if(!Array.isArray(out.probeRateLimits))throw Error('Probes must be a list')
-    out.probeRateLimits=out.probeRateLimits.map(normalizeModel)
+    out.probeRateLimits=out.probeRateLimits.map((model,index)=>normalizeModel(model,`Recovery probe ${index+1}`))
   }
   return out
 }

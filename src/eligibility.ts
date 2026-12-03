@@ -1,6 +1,6 @@
 import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
-import { QUOTA_BLOCK_PERCENT, freshObservationAt, type QuotaEstimates } from "./quota-estimates.ts"
+import { QUOTA_BLOCK_PERCENT, freshObservationAt, modelMatchesFamily, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
 import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
@@ -17,17 +17,6 @@ const PACE_HORIZON_MINUTES = 7 * 24 * 60
 
 export type ModuleQuota = "unknown" | "available" | "limited"
 
-const WINDOW_FAMILY_SUFFIX = /_(?:5h|7d|daily|weekly|monthly|30d|1d|\d+h|\d+d)$/i
-
-/** Derive a window's family by stripping a trailing duration suffix, if any. */
-function windowFamily(name: string): string | undefined {
-  if (typeof name !== "string") return undefined
-  const match = WINDOW_FAMILY_SUFFIX.exec(name)
-  if (!match) return undefined
-  const family = name.slice(0, match.index).toLowerCase()
-  return family.length > 0 ? family : undefined
-}
-
 /**
  * Filter a source's windows to the families matching `modelID` when the source
  * has two or more distinct window families and at least one matches; otherwise
@@ -42,12 +31,9 @@ function modelWindows(source: UsageSource, modelID: string): readonly UsageWindo
   })
   if (families.size < 2) return source.windows
 
-  const modelTokens = new Set(modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
   const matched = new Set<string>()
   for (const family of families) {
-    if (family.split("_").some((token) => token.length > 0 && modelTokens.has(token))) {
-      matched.add(family)
-    }
+    if (modelMatchesFamily(modelID, family)) matched.add(family)
   }
   if (matched.size === 0) return source.windows
   return source.windows.filter((_, index) => {
@@ -56,11 +42,40 @@ function modelWindows(source: UsageSource, modelID: string): readonly UsageWindo
   })
 }
 
-/** A fresh source blocks a model when it is already limited or any matching window is full. */
-function quotaExhausted(source: UsageSource | undefined, modelID: string): boolean {
-  if (!source || source.stale) return false
-  if (source.availability === "limited") return true
-  return modelWindows(source, modelID).some((window) =>
+/**
+ * The group a model races and is prioritised in: its provider alone, or
+ * `${providerID}:${family}` when the provider's usage source reports two or more
+ * window families and the model matches one of them. Single-family sources keep
+ * the plain provider ID, so existing behaviour is unchanged.
+ */
+export function quotaGroupKey(
+  usageSources: QuartermasterConfig["usageSources"],
+  usage: UsageReadResult | undefined,
+): (model: Pick<ModelRef, "providerID" | "modelID">) => string {
+  return (model) => {
+    if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return model.providerID
+    const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
+    if (!source) return model.providerID
+    const families = new Set<string>()
+    for (const window of source.windows) {
+      const family = windowFamily(window.name)
+      if (family !== undefined) families.add(family)
+    }
+    if (families.size < 2) return model.providerID
+    for (const window of source.windows) {
+      const family = windowFamily(window.name)
+      if (family !== undefined && modelMatchesFamily(model.modelID, family)) {
+        return `${model.providerID}:${family}`
+      }
+    }
+    return model.providerID
+  }
+}
+
+/** A fresh source's aggregate limit applies only if the windows were not narrowed. */
+function quotaExhausted(source: UsageSource, windows: readonly UsageWindow[]): boolean {
+  if (source.availability === "limited" && windows.length === source.windows.length) return true
+  return windows.some((window) =>
     window.state === "rate-limited" ||
     (typeof window.usedPercent === "number" && window.usedPercent >= QUOTA_BLOCK_PERCENT))
 }
@@ -99,7 +114,8 @@ export function buildQuotaEligibility(
     const source = sourceID === undefined || usage?.status !== "ok"
       ? undefined
       : usage.snapshot.sources[sourceID]
-    const status = quotaExhausted(source, model.modelID) ? "limited" : "available"
+    const status = source && !source.stale && quotaExhausted(source, modelWindows(source, model.modelID))
+      ? "limited" : "available"
     result.set(modelKey(model), { status })
   }
 
@@ -202,7 +218,7 @@ function strictHeadroom(windows: readonly UsageWindow[], now: number): number | 
  */
 const MONTHLY_RESERVE_HOURS = 168
 const MONTHLY_RESERVE_PERCENT = 50
-const MONTHLY_WINDOW_NAME = /^monthly$/i
+const MONTHLY_WINDOW_NAME = /^(?:.+_)?monthly$/i
 
 /** Monthly percentage that should already be spent at this many hours to reset. */
 function requiredMonthlyPercent(remainingHours: number): number {
@@ -373,8 +389,16 @@ export function moduleUsageDecision(
   if (!tracksQuota(model, usageSources, quotaExemptModels)) return { quota: "unknown" }
   if (usage?.status !== "ok") return { quota: "unknown", skip: "usage-unavailable" }
   const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
-  if (!source || source.stale || source.availability === "unknown") return { quota: "unknown", skip: "usage-unavailable" }
-  if (quotaExhausted(source, model.modelID)) return { quota: "limited", skip: "limited" }
-  if (source.availability !== "available") return { quota: "unknown", skip: "usage-unavailable" }
+  if (!source || source.stale) return { quota: "unknown", skip: "usage-unavailable" }
+  const windows = modelWindows(source, model.modelID)
+  // Only disregard an unknown aggregate when an unreadable sibling explains it.
+  if (source.availability === "unknown" &&
+    !source.windows.some((window) => window.state === "unknown" && !windows.includes(window))) {
+    return { quota: "unknown", skip: "usage-unavailable" }
+  }
+  if (quotaExhausted(source, windows)) return { quota: "limited", skip: "limited" }
+  if (windows.length === 0 || !windows.every((window) => window.state === "ok")) {
+    return { quota: "unknown", skip: "usage-unavailable" }
+  }
   return { quota: "available" }
 }

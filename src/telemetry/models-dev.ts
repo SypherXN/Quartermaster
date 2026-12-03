@@ -1,6 +1,6 @@
 import type { CatalogPrice } from "./prices.ts"
 
-// Only OpenAI/Anthropic model rows from the fetched API price catalog are used.
+// Only OpenAI/Anthropic/Google model rows from the fetched API price catalog are used.
 // The request carries no headers, query, project or usage data.
 export const MODELS_DEV_URL = "https://models.dev/api.json"
 const TTL_MS = 6 * 60 * 60_000
@@ -17,7 +17,9 @@ export interface ModelsDevFamilyPrice {
 
 export interface ModelsDevPrices {
   openai: ReadonlyMap<string, readonly CatalogPrice[] | null>
+  anthropic?: ReadonlyMap<string, readonly CatalogPrice[] | null>
   anthropicByName: ReadonlyMap<string, readonly CatalogPrice[] | null>
+  google?: ReadonlyMap<string, readonly CatalogPrice[] | null>
   // Canonical stable family -> newest version candidate, even when unpriced.
   families?: ReadonlyMap<string, ModelsDevFamilyPrice>
 }
@@ -135,7 +137,9 @@ function addFamily(
 export function modelsDevPricesFromData(value: unknown): ModelsDevPrices | undefined {
   if (!isRecord(value)) return undefined
   const openai = new Map<string, readonly CatalogPrice[] | null>()
+  const anthropic = new Map<string, readonly CatalogPrice[] | null>()
   const anthropicByName = new Map<string, readonly CatalogPrice[] | null>()
+  const google = new Map<string, readonly CatalogPrice[] | null>()
   const families = new Map<string, ModelsDevFamilyPrice>()
   const openaiModels = isRecord(value.openai) && isRecord(value.openai.models) ? value.openai.models : undefined
   for (const [key, model] of Object.entries(openaiModels ?? {})) {
@@ -150,10 +154,17 @@ export function modelsDevPricesFromData(value: unknown): ModelsDevPrices | undef
     const rows = costRows(model.cost)
     addUnique(anthropicByName, name, rows)
     const id = typeof model.id === "string" && model.id.length > 0 ? model.id : key
+    addUnique(anthropic, id, rows)
     const family = claudeFamily(name, id)
     if (family) addFamily(families, family.family, family.version, rows)
   }
-  return { openai, anthropicByName, families }
+  const googleModels = isRecord(value.google) && isRecord(value.google.models) ? value.google.models : undefined
+  for (const [key, model] of Object.entries(googleModels ?? {})) {
+    if (!isRecord(model)) continue
+    const id = typeof model.id === "string" && model.id.length > 0 ? model.id : key
+    addUnique(google, id, costRows(model.cost))
+  }
+  return { openai, anthropic, anthropicByName, google, families }
 }
 
 async function readBounded(response: Response): Promise<string> {

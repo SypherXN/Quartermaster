@@ -12,6 +12,7 @@ import {
 } from "../src/quota-history.ts"
 import { QUARTERMASTER_RPC, registerQuartermasterRpc } from "../src/rpc.ts"
 import { QuotaValueTracker, VALUE_REASON_BASIS, VALUE_REASON_CACHE, VALUE_REASON_NEED_DELTA, VALUE_REASON_NEED_SPAN, VALUE_REASON_RESTARTED, type QuotaApiValue } from "../src/quota-values.ts"
+import { TokenLedger } from "../src/telemetry/ledger.ts"
 import type { UsageReadResult, UsageSnapshot, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
 
 const MIN = 60_000
@@ -1360,6 +1361,55 @@ function windowHarness(storage: never, snapshots: Record<number, unknown[]> = {}
   return { record, windows, storage }
 }
 
+test("family windows do not reuse pre-split projections when an open window closes", async () => {
+  const sourceID = "antigravity"
+  const windowName = "gemini_weekly"
+  const oldAt = t0 - 60 * MIN
+  const oldValue = apiAt(oldAt, 7)
+  const oldClosed = {
+    version: 1, sourceID, windowName, lastObservedAt: oldAt, nextObservedAt: oldAt + MIN,
+    lastPercent: 50, nextPercent: 10, resetsAt: null, resetEstimated: false, nextResetsAt: null,
+    deadlineCrossed: false, apiValue: oldValue, finalEstimate: oldValue,
+  }
+  const oldKey = windowKeyFor(sourceID, windowName, oldAt)
+  const resetAt = t0 + MIN
+  for (const candidate of [
+    apiAt(t0, 30),
+    { ...apiAt(t0, 30), family: "claude_gpt" },
+    partialAt(t0, 30),
+  ]) {
+    const legacy = { ...candidate, measuredUSD: 30, measuredSince: t0 - 20 * MIN, measuredComplete: false }
+    const { storage, map } = fakeStorage()
+    map.set(oldKey, oldClosed)
+    map.set(seriesKeyFor(sourceID, windowName), {
+      version: 1, sourceID, windowName, lastObservedAt: t0, lastPercent: 50, lastResetsAt: null,
+      lastResetEstimated: false, instanceAnchorAt: t0 - 20 * MIN, currentValue: legacy,
+      ...(legacy.projectionStatus === "estimated" ? { latestEstimate: legacy } : {}),
+    })
+    map.set(pointKeyFor(sourceID, windowName, t0), { ...storedPoint(sourceID, windowName, t0), apiValue: legacy })
+    const history = new QuotaHistory(storage, () => resetAt)
+    const read = () => history.query({ kind: "windows", sourceID, windowName }) as Promise<QuotaHistoryResult>
+    const open = await read()
+    assert.equal(open.savedEstimate, undefined)
+    assert.equal(open.savedMeasurement, undefined)
+    const checkpoint = await history.currentCheckpoint(sourceID, windowName, t0)
+    assert.equal(checkpoint?.instanceAnchorAt, t0 - 20 * MIN, "only the money is suppressed")
+    assert.equal(checkpoint.apiValue, undefined)
+
+    const reset = usageAt(resetAt, 1, { sourceID, windows: [{ name: windowName, usedPercent: 1, state: "ok", resetsAt: null }] })
+    await record(history, new QuotaEstimates(), reset)
+    const rows = (await read()).windows!
+    assert.equal(rows.length, 2)
+    const newlyClosed = rows.find((row) => row.lastObservedAt === t0)
+    assert.ok(newlyClosed)
+    assert.equal(newlyClosed.finalEstimate, undefined)
+    assert.equal(newlyClosed.finalEstimateReason, "No estimate recorded")
+    assert.equal(newlyClosed.apiValue, undefined)
+    assert.deepEqual(rows.find((row) => row.lastObservedAt === oldAt), oldClosed)
+    assert.deepEqual(map.get(oldKey), oldClosed, "already-closed rows aren't changed")
+  }
+})
+
 test("a saved partial estimate is exposed when the live value and closed windows are absent", async () => {
   const { storage } = fakeStorage()
   const at = t0 + 5 * MIN
@@ -2629,4 +2679,108 @@ test("the open measurement equals the close-time total without further spend", a
   assert.equal(closed.windows?.[0].measured?.usd, 10)
   assert.equal(closed.windows?.[0].measured?.usd, open.savedMeasurement?.measuredUSD,
     "the open figure and the frozen close agree")
+})
+
+test("the router measures each Antigravity family from the mixed ledger, at checkpoint and close", async (t) => {
+  const { storage, map } = fakeStorage()
+  const providerID = "google-agy-acp"
+  const sourceID = "antigravity"
+  const names = ["gemini_weekly", "claude_gpt_weekly"]
+  const gemini = "gemini-4-neon"
+  const claude = "claude-opus-5-5"
+  const config = parseConfig({
+    fetchApiPrices: false,
+    usageSources: { [providerID]: sourceID },
+    tokenRates: [gemini, claude].map((modelID) => ({
+      providerID, modelID, inputPerMillion: modelID === gemini ? 10 : 30,
+      outputPerMillion: 0, currency: "USD", source: "test", asOf: 1,
+    })),
+  })
+  let now = t0
+  t.mock.method(Date, "now", () => now)
+  const reading = (usedPercent: number) => usageAt(now, usedPercent, {
+    sourceID, windows: names.map((name) => ({ name, usedPercent, state: "ok", resetsAt: null })),
+  })
+  let current = reading(0)
+  const tracker = new QuotaValueTracker(config)
+  const start = (storage: never, tracker: QuotaValueTracker) => registerAgentRouting({
+    model: { list: async () => ({ data: [] }) },
+    storage,
+    rpc: () => ({ status: async () => {
+      assert.equal(current.status, "ok")
+      const checkedAt = new Date(now).toISOString()
+      return {
+        schemaVersion: 1, updatedAt: checkedAt, models: { go: {} },
+        sources: Object.fromEntries(Object.entries(current.snapshot.sources).map(([id, source]) => [id, { ...source, checkedAt }])),
+      }
+    } }),
+  } as never, config, current, undefined, undefined, tracker)
+  const routing = await start(storage, tracker)
+  assert.ok(routing)
+  try {
+    const ledger = new TokenLedger(storage)
+    for (const [index, modelID] of [gemini, gemini, claude].entries()) {
+      const row = {
+        hostContractVersion: "2.0.18", sourceEvent: "session.step.ended",
+        hostEventID: `agy-${index}`, hostMessageID: `agy-${index}`, hostSessionID: "s",
+        hostProjectID: "p", parentSessionID: null, hostAgentID: null, providerID, modelID, variant: null,
+        completedAt: t0 + MIN, counts: { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        usageStatus: "reported", partial: false, hostCostUSD: null,
+      } as const
+      await ledger.ingest(row)
+      // Simulate one live record; the other rows are visible only in the ledger.
+      if (index === 0) tracker.addTokenRecord(row)
+    }
+    now = t0 + 5 * MIN
+    current = reading(10)
+    await routing.refresh()
+    const open = (await routing.status()).sources[providerID].windows
+    assert.deepEqual(open.map((window) => window.apiValue?.measuredUSD), [20, 30])
+    assert.deepEqual(open.map((window) => window.apiValue?.family), ["gemini", "claude_gpt"])
+    assert.equal(open[0].apiValue?.projectedFullUSD, 100, "the marked projection still works")
+
+    await t.test("same-clock upgrade checkpoints new attribution without rewriting legacy points", async () => {
+      const upgraded = fakeStorage()
+      for (const [key, value] of map) upgraded.map.set(key, structuredClone(value))
+      const frozen = names.map((name, index) => {
+        const legacy = { ...apiAt(now, 50), ...(index === 0 ? {} : { family: "gemini" }) }
+        const headKey = seriesKeyFor(sourceID, name)
+        const pointKey = pointKeyFor(sourceID, name, now)
+        const point = { ...storedPoint(sourceID, name, now, 10), apiValue: legacy }
+        upgraded.map.set(pointKey, structuredClone(point))
+        upgraded.map.set(headKey, { ...(map.get(headKey) as object), currentValue: legacy, latestEstimate: legacy })
+        return { headKey, pointKey, point }
+      })
+      const restarted = await start(upgraded.storage, new QuotaValueTracker(config, now))
+      assert.ok(restarted)
+      try {
+        const windows = (await restarted.status()).sources[providerID].windows
+        assert.deepEqual(windows.map((window) => window.apiValue?.measuredUSD), [20, 30])
+        assert.deepEqual(windows.map((window) => window.apiValue?.reason), [VALUE_REASON_RESTARTED, VALUE_REASON_RESTARTED])
+        for (const [index, { headKey, pointKey, point }] of frozen.entries()) {
+          const head = upgraded.map.get(headKey) as { currentValue?: QuotaApiValue; latestEstimate?: QuotaApiValue }
+          assert.equal(head.currentValue?.family, ["gemini", "claude_gpt"][index])
+          assert.equal(head.currentValue?.observedAt, now)
+          assert.equal(head.latestEstimate, undefined)
+          assert.deepEqual(upgraded.map.get(pointKey), point)
+        }
+      } finally {
+        await restarted.dispose()
+      }
+    })
+
+    now += MIN
+    current = reading(0)
+    await routing.refresh()
+    for (const [index, windowName] of names.entries()) {
+      const closed = await routing.quotaHistory({ kind: "windows", sourceID, windowName })
+      assert.equal(closed.status, "ok")
+      assert.equal(closed.windows?.length, 1)
+      assert.equal(closed.windows?.[0].measured?.usd, [20, 30][index])
+      assert.equal(closed.windows?.[0].measured?.pricedRecords, [2, 1][index])
+      assert.equal(closed.windows?.[0].finalEstimate?.projectedFullUSD, index === 0 ? 100 : undefined)
+    }
+  } finally {
+    await routing.dispose()
+  }
 })

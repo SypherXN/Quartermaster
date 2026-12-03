@@ -1,5 +1,5 @@
 import type { QuartermasterConfig, TokenRateConfig } from "./config.ts"
-import { freshObservationAt } from "./quota-estimates.ts"
+import { freshObservationAt, modelMatchesFamily, windowFamily } from "./quota-estimates.ts"
 import { selectPrice, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow } from "./usage.ts"
@@ -42,7 +42,7 @@ export const LONG_WINDOW_MIN_DELTA_PERCENT = 0.5
 export const RESET_DROP_PERCENT = 2
 export const MAX_VALUE_OBSERVATION_GAP_MS = 15 * 60_000
 
-const LONG_WINDOW_NAME = /^(weekly|monthly|7d|30d)$/i
+const LONG_WINDOW_NAME = /^(?:.+_)?(weekly|monthly|7d|30d)$/i
 
 /** Weekly and monthly allowances share the shorter projection floor. */
 export function isLongWindow(windowName: string): boolean {
@@ -78,6 +78,8 @@ export type QuotaProjectionStatus = "estimated" | "unavailable"
 export interface QuotaApiValue {
   currency: "USD"
   basis: "api-equivalent-not-billed"
+  /** Present when spend was attributed to this model family, not the whole source. */
+  family?: string
   observedUSD: number | null
   projectedFullUSD: number | null
   projectionStatus: QuotaProjectionStatus
@@ -176,6 +178,7 @@ export function asQuotaApiValue(value: unknown, windowName: string): QuotaApiVal
   // but the observation it rode in on is kept.
   const measured = asMeasuredFields(value, observedAt as number)
   return {
+    ...(text(value.family) ? { family: value.family } : {}),
     ...(coverageProven ? { coverageProven: true as const } : {}),
     ...(measured === undefined ? {} : measured),
     currency: "USD",
@@ -194,6 +197,12 @@ export function asQuotaApiValue(value: unknown, windowName: string): QuotaApiVal
     partialRecords,
     complete: false,
   }
+}
+
+/** Old whole-source values remain readable but cannot supply a family window's value. */
+export function quotaValueForWindow(value: QuotaApiValue | undefined, windowName: string): QuotaApiValue | undefined {
+  const family = windowFamily(windowName)
+  return family === undefined || value?.family === family ? value : undefined
 }
 
 function asMeasuredFields(
@@ -411,7 +420,9 @@ function summarizeRecords(
   exempt: ReadonlySet<string>,
   rates: ReadonlyMap<string, TokenRateConfig>,
   prices: PriceTable | undefined,
+  windowName?: string,
 ): RecordSummary {
+  const family = windowName === undefined ? undefined : windowFamily(windowName)
   const summary = emptySummary()
   for (const record of records) {
     if (record.providerID === null || record.modelID === null) {
@@ -422,6 +433,9 @@ function summarizeRecords(
     }
     if (!providers.has(record.providerID)) continue
     if (exempt.has(`${record.providerID}/${record.modelID}`)) continue
+    // A family-scoped window only values work from its own model family; a
+    // multi-family source must not borrow the other family's spend.
+    if (family !== undefined && !modelMatchesFamily(record.modelID, family)) continue
     summary.records += 1
     const partial = record.partial || record.usageStatus !== "reported" || record.counts === null
     if (partial) {
@@ -468,6 +482,7 @@ export function measureSpend(
   sourceID: string,
   config: Pick<QuartermasterConfig, "usageSources" | "quotaExemptModels" | "tokenRates">,
   prices: PriceTable | undefined,
+  windowName?: string,
 ): MeasuredSpend {
   const summary = summarizeRecords(
     records,
@@ -475,6 +490,7 @@ export function measureSpend(
     new Set(config.quotaExemptModels),
     rateIndex(config.tokenRates ?? []),
     prices,
+    windowName,
   )
   return {
     usd: summary.usd,
@@ -560,7 +576,9 @@ function buildApiValue(
   const measuredUSD = carryUSD + summary.usd
   const measuredComplete = carryComplete && summary.unpricedRecords === 0 &&
     summary.partialRecords === 0 && !summary.cacheIncomplete
+  const family = windowFamily(windowName)
   return {
+    ...(family === undefined ? {} : { family }),
     ...(coverageProven ? { coverageProven: true as const } : {}),
     currency: "USD",
     basis: "api-equivalent-not-billed",
@@ -773,7 +791,7 @@ export class QuotaValueTracker {
       // The records completed in the unseen interval after the last observation
       // still belong to this window: count them rather than let the open figure
       // dip and then jump when the ledger sees them at close.
-      const gapUSD = this.summarize(sourceID, state.lastObservedAt, at, prices, rates, exempt).usd
+      const gapUSD = this.summarize(sourceID, state.lastObservedAt, at, prices, rates, exempt, windowName).usd
       carryUSD = state.carryUSD + (state.lastValue.observedUSD ?? 0) + gapUSD
       carrySince = state.carrySince ?? state.anchorAt
       carryComplete = false
@@ -786,7 +804,7 @@ export class QuotaValueTracker {
     // 100 -> 99 -> 100 wobble inside one segment emits two maxed snapshots. The
     // cumulative row's maxedSnapshots is therefore a transition count.
     const maxTransition = maxedNow && (state === undefined || reanchor || !state.maxed)
-    const summary = this.summarize(sourceID, anchorAt, at, prices, rates, exempt)
+    const summary = this.summarize(sourceID, anchorAt, at, prices, rates, exempt, windowName)
     const apiValue = buildApiValue(
       at, anchorPercent, anchorAt, percent, summary, force, windowName,
       carryUSD, carrySince, carryComplete,
@@ -819,11 +837,12 @@ export class QuotaValueTracker {
     prices: PriceTable,
     rates: ReadonlyMap<string, TokenRateConfig>,
     exempt: ReadonlySet<string>,
+    windowName?: string,
   ): RecordSummary {
     return summarizeRecords(
       this.buffer.between(after, through),
       providersFor(this.config.usageSources, sourceID),
-      exempt, rates, prices,
+      exempt, rates, prices, windowName,
     )
   }
 
@@ -835,7 +854,7 @@ export class QuotaValueTracker {
   private recover(sourceID: string, windowName: string, point: QuotaValueRecovery): void {
     const key = seriesKey(sourceID, windowName)
     const state = this.states.get(key)
-    if (!state || point.observedAt < state.lastObservedAt) return
+    if (!state || point.observedAt < state.lastObservedAt || !quotaValueForWindow(point.apiValue, windowName)) return
     const anchorAt = point.apiValue.trackingSince ?? point.observedAt
     const anchorPercent = point.percent - (point.apiValue.quotaDeltaPercent ?? 0)
     // The live buffer may or may not still span the recovered segment. If it

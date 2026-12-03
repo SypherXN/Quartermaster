@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { CategoryDef, ModelRef, PlanOrder } from "./config.ts"
+import { modelMatchesFamily } from "./quota-estimates.ts"
 
 /** The provider window that decides urgency for one model. */
 export interface QuotaClock {
@@ -44,11 +45,11 @@ export function orderCategory(category: CategoryDef, clock: QuotaLookup): readon
 }
 
 /**
- * Stable partition for a list of models: entries whose provider appears in
- * `providerPriority` come first, ranked by their provider's place in that list;
- * everything else keeps its existing order. Models on one preferred provider
- * keep their relative order. An empty list returns the input order unchanged.
- * `expandPlan` applies it per category, so plan slot order never changes.
+ * Models listed in `providerPriority` come first, ranked by list position.
+ * The earliest matching `providerID:family` entry overrides a bare `providerID`
+ * for that model: it takes the family entry's position, not the bare entry's.
+ * Equal ranks and unlisted models keep their relative order. `expandPlan`
+ * applies this per category, so plan slot order never changes.
  */
 export function prioritizeProviders(models: readonly ModelRef[], providerPriority: readonly string[]): ModelRef[] {
   if (providerPriority.length === 0) return models.slice()
@@ -56,12 +57,23 @@ export function prioritizeProviders(models: readonly ModelRef[], providerPriorit
   const preferred: Array<{ model: ModelRef; rank: number; index: number }> = []
   const rest: ModelRef[] = []
   models.forEach((model, index) => {
-    const place = rank.get(model.providerID)
+    const place = familyPlace(model, providerPriority) ?? rank.get(model.providerID)
     if (place === undefined) rest.push(model)
     else preferred.push({ model, rank: place, index })
   })
   preferred.sort((left, right) => left.rank - right.rank || left.index - right.index)
   return [...preferred.map((entry) => entry.model), ...rest]
+}
+
+/** Index of the earliest `providerID:family` entry this model matches, if any. */
+function familyPlace(model: ModelRef, providerPriority: readonly string[]): number | undefined {
+  for (let index = 0; index < providerPriority.length; index++) {
+    const entry = providerPriority[index]!
+    const colon = entry.indexOf(":")
+    if (colon <= 0 || entry.slice(0, colon) !== model.providerID) continue
+    if (modelMatchesFamily(model.modelID, entry.slice(colon + 1))) return index
+  }
+  return undefined
 }
 
 /** A PlanOrder backed by whatever quota the caller can see right now. */
@@ -158,8 +170,9 @@ export function orderCategoryByWeightedPace(
   category: CategoryDef,
   weight: (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined,
   seed: string,
+  groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
 ): readonly ModelRef[] {
-  return orderCategoryByProviderWeight(category, "weighted-pace", (model) => weight(model), seed)
+  return orderCategoryByProviderWeight(category, "weighted-pace", (model) => weight(model), seed, groupKey)
 }
 
 /** Each step down the list keeps half the weight of the one above it. */
@@ -190,6 +203,7 @@ export function orderCategoryByWeightedPriority(
   category: CategoryDef,
   weight: (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined,
   seed: string,
+  groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
 ): readonly ModelRef[] {
   return orderCategoryByProviderWeight(
     category,
@@ -199,6 +213,7 @@ export function orderCategoryByWeightedPriority(
       return room === undefined ? undefined : room * priorityWeight(category, model)
     },
     seed,
+    groupKey,
   )
 }
 
@@ -207,28 +222,32 @@ function orderCategoryByProviderWeight(
   by: "weighted-pace" | "weighted-priority",
   weight: (model: ModelRef) => number | undefined,
   seed: string,
+  groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
 ): readonly ModelRef[] {
   if (category.pick?.by !== by) return category.models
   const path = new Map((category.pick.path ?? []).map((provider, index) => [provider, index]))
   const far = Number.MAX_SAFE_INTEGER
   const groups = new Map<string, { members: ModelRef[]; index: number }>()
   for (const model of category.models) {
-    const group = groups.get(model.providerID)
+    const key = groupKey(model)
+    const group = groups.get(key)
     if (group) group.members.push(model)
-    else groups.set(model.providerID, { members: [model], index: groups.size })
+    else groups.set(key, { members: [model], index: groups.size })
   }
   return [...groups]
-    .map(([providerID, group]) => ({
-      providerID,
+    .map(([key, group]) => ({
+      key,
+      providerID: group.members[0]!.providerID,
       members: group.members,
       index: group.index,
-      // One provider races once, on its strongest member: a provider carrying a
+      // One group races once, on its strongest member: a group carrying a
       // preferred model must not be penalised by the one written below it.
-      score: weightedProviderScore(seed, providerID, strongest(group.members.map(weight))),
+      score: weightedProviderScore(seed, key, strongest(group.members.map(weight))),
     }))
     .sort((left, right) => {
       if (left.score !== right.score) return left.score < right.score ? -1 : 1
-      const byPath = (path.get(left.providerID) ?? far) - (path.get(right.providerID) ?? far)
+      const byPath = (path.get(left.key) ?? path.get(left.providerID) ?? far) -
+        (path.get(right.key) ?? path.get(right.providerID) ?? far)
       return byPath !== 0 ? byPath : left.index - right.index
     })
     .flatMap((entry) => entry.members)

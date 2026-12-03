@@ -3,6 +3,9 @@ import test from "node:test"
 import { parseConfig } from "../src/config.ts"
 import {
   asQuotaApiValue,
+  isLongWindow,
+  LONG_WINDOW_MIN_DELTA_PERCENT,
+  LONG_WINDOW_MIN_SPAN_MS,
   measureSpend,
   MIN_VALUE_SPAN_MS,
   QuotaValueTracker,
@@ -1149,6 +1152,99 @@ test("only exact long window names get the short floor and its reason", async ()
     assert.equal(value?.apiValue.projectionStatus, "unavailable", name)
     assert.equal(value?.apiValue.reason, VALUE_REASON_NEED_SPAN, name)
   }
+})
+
+test("prefixed weekly and monthly windows get the long floor", () => {
+  for (const name of ["gemini_weekly", "claude_gpt_weekly", "gemini_monthly", "claude_gpt_7d", "gemini_30d", "secondary_7d"]) {
+    assert.equal(isLongWindow(name), true, name)
+    assert.equal(quotaValueFloors(name).spanMs, LONG_WINDOW_MIN_SPAN_MS, name)
+    assert.equal(quotaValueFloors(name).deltaPercent, LONG_WINDOW_MIN_DELTA_PERCENT, name)
+  }
+  for (const name of ["gemini_5h", "claude_gpt_5h", "gemini_daily"]) {
+    assert.equal(isLongWindow(name), false, name)
+    assert.equal(quotaValueFloors(name).spanMs, MIN_VALUE_SPAN_MS, name)
+  }
+})
+
+test("Codex tier windows both count GPT spend while only the weekly tier gets the long floor", async () => {
+  const modelID = "gpt-5.1-codex"
+  const config = parseConfig({
+    usageSources: { openai: "codex" },
+    tokenRates: [{
+      providerID: "openai", modelID, inputPerMillion: 10, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1,
+    }],
+  })
+  const prices: PriceTable = new Map()
+  const tracker = new QuotaValueTracker(config)
+  const names = ["primary_5h", "secondary_7d"]
+  const windows = (usedPercent: number): UsageWindow[] =>
+    names.map((name) => ({ name, usedPercent, state: "ok", resetsAt: null }))
+  const first = await tracker.prepare(usage(t0, 0, { windows: windows(0) }), t0, prices)
+  for (const name of names) first?.valueFor("codex", name, t0)?.commit()
+
+  const record = tokenRecord("codex-gpt", t0 + 2 * MIN, 1_000_000, 0, { modelID })
+  tracker.addTokenRecord(record)
+  const at = t0 + 5 * MIN
+  const next = await tracker.prepare(usage(at, 0.5, { windows: windows(0.5) }), at, prices)
+  for (const name of names) {
+    const measured = measureSpend([record], "codex", config, prices, name)
+    assert.equal(measured.pricedRecords, 1, name)
+    assert.equal(measured.usd, 10, name)
+    next?.valueFor("codex", name, at)?.commit()
+    const value = tracker.latestValue("codex", name)
+    assert.equal(value?.records, 1, name)
+    assert.equal(value?.observedUSD, 10, name)
+    assert.equal(value?.family, undefined, name)
+  }
+  assert.equal(tracker.latestValue("codex", "primary_5h")?.reason, VALUE_REASON_NEED_SPAN)
+  assert.equal(tracker.latestValue("codex", "secondary_7d")?.projectedFullUSD, 2_000)
+})
+
+test("family-scoped valuation counts only its own models' spend", async () => {
+  const config = parseConfig({
+    usageSources: { "google-agy-acp": "antigravity" },
+    tokenRates: [
+      { providerID: "google-agy-acp", modelID: "gemini-4-neon-high", inputPerMillion: 10, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+      { providerID: "google-agy-acp", modelID: "claude-opus-5-5", inputPerMillion: 20, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+    ],
+  })
+  const gemini = tokenRecord("g1", t0 + 5 * MIN, 1_000_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" })
+  const claude = tokenRecord("c1", t0 + 6 * MIN, 1_000_000, 0, { providerID: "google-agy-acp", modelID: "claude-opus-5-5" })
+  const records = [gemini, claude]
+
+  assert.equal(measureSpend(records, "antigravity", config, new Map(), "gemini_weekly").usd, 10)
+  assert.equal(measureSpend(records, "antigravity", config, new Map(), "claude_gpt_weekly").usd, 20)
+  // A window without a family keeps the previous whole-source total.
+  assert.equal(measureSpend(records, "antigravity", config, new Map()).usd, 30)
+
+  const tracker = new QuotaValueTracker(config)
+  const windows = (percent: number): UsageWindow[] => [
+    { name: "gemini_weekly", usedPercent: percent, state: "ok", resetsAt: null },
+    { name: "claude_gpt_weekly", usedPercent: percent, state: "ok", resetsAt: null },
+  ]
+  await tracker.prepare(usage(t0, 10, { sourceID: "antigravity", windows: windows(10) }), t0, new Map())
+    .then((plan) => {
+      for (const name of ["gemini_weekly", "claude_gpt_weekly"]) plan?.valueFor("antigravity", name, t0)?.commit()
+    })
+  tracker.addTokenRecord(gemini)
+  tracker.addTokenRecord(claude)
+  const plan = await tracker.prepare(usage(t0 + 10 * MIN, 20, { sourceID: "antigravity", windows: windows(20) }), t0 + 10 * MIN, new Map())
+  const geminiValue = plan?.valueFor("antigravity", "gemini_weekly", t0 + 10 * MIN)
+  const claudeValue = plan?.valueFor("antigravity", "claude_gpt_weekly", t0 + 10 * MIN)
+  geminiValue?.commit()
+  claudeValue?.commit()
+  assert.equal(geminiValue?.apiValue.observedUSD, 10, "gemini window ignores claude spend")
+  assert.equal(geminiValue?.apiValue.records, 1)
+  assert.equal(claudeValue?.apiValue.observedUSD, 20, "claude window ignores gemini spend")
+  assert.equal(claudeValue?.apiValue.records, 1)
+  const scoped = geminiValue!.apiValue
+  assert.equal(asQuotaApiValue(scoped, "gemini_weekly")?.family, "gemini", "the marker survives encoding and decoding")
+  const { family: _family, ...legacy } = scoped
+  plan?.recover("antigravity", "gemini_weekly", {
+    observedAt: scoped.observedAt, percent: 20, resetsAt: null, state: "ok",
+    apiValue: { ...legacy, observedUSD: 30, measuredUSD: 30 },
+  })
+  assert.deepEqual(tracker.latestValue("antigravity", "gemini_weekly"), scoped, "repair cannot import a legacy whole-source value")
 })
 
 test("maxed snapshots count transitions per segment, so a 100-99-100 wobble fires twice", async () => {
