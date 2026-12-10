@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { applyProjectQuartermasterOptions, parseProjectConfig, readProjectQuartermasterOptions } from "../src/project-options.ts"
 import { createServer } from "node:http"
+import { connect as connectNet } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
@@ -196,10 +197,38 @@ test("local gateway applies options only for its project", async (t) => {
   assert.equal(await readFile(join(other, "quartermaster.jsonc"), "utf8"), settingsText)
 })
 
+test("local gateway normalizes a localhost upstream to 127.0.0.1 and reaches it", async (t) => {
+  const seen = []
+  const upstream = createServer((request, response) => {
+    seen.push(request.headers.host)
+    response.writeHead(200, { "content-type": "application/json" })
+    const url = new URL(request.url, "http://127.0.0.1")
+    if (url.pathname === "/api/location") response.end(JSON.stringify(locationBody()))
+    else if (url.pathname.endsWith("/status")) response.end(JSON.stringify({ output: plans }))
+    else response.end(JSON.stringify({ output: report }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const upstreamPort = upstream.address().port
+  // "localhost" may resolve to ::1 where nothing listens; the gateway pins it to 127.0.0.1 instead of throwing.
+  const local = createLocalUiServer({
+    openCodeURL: `http://localhost:${upstreamPort}`, token: "token", projectDirectory: process.cwd(), port: 0,
+  })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const response = await fetch(`${origin}/api/report`, { headers: { origin, "sec-fetch-site": "same-origin" } })
+  assert.equal(response.status, 200)
+  assert.ok(seen.length > 0, "the upstream was reached")
+  assert.ok(seen.every((host) => host === `127.0.0.1:${upstreamPort}`), `upstream saw only the pinned host: ${seen.join(",")}`)
+})
+
 test("local gateway rejects non-loopback upstreams and unsupported routes", () => {
-  assert.throws(() => createLocalUiServer({
-    openCodeURL: "http://localhost:4096", token: "token", projectDirectory: process.cwd(),
-  }), /127\.0\.0\.1/)
+  for (const openCodeURL of ["http://example.com:4096", "http://10.0.0.8:4096", "ftp://127.0.0.1:4096", "http://user:secret@127.0.0.1:4096"]) {
+    assert.throws(() => createLocalUiServer({
+      openCodeURL, token: "token", projectDirectory: process.cwd(),
+    }), /loopback HTTP\(S\) origin without embedded credentials/)
+  }
   for (const suffix of ["/prefix", "?query=1", "#fragment"]) {
     assert.throws(() => createLocalUiServer({
       openCodeURL: `http://127.0.0.1:4096${suffix}`, token: "token", projectDirectory: process.cwd(),
@@ -676,3 +705,272 @@ test("local UI parent watch stops when the parent is gone", async () => {
   await new Promise((done) => setTimeout(done, 40))
   assert.equal(gone, 1)
 })
+
+// Isolated gateway for the request-body tests. The upstream only counts requests,
+// so a test can prove a refused body never reached it; the project directory is a
+// throwaway temp dir, never the live configuration.
+async function bodyFixture(t) {
+  const hits = []
+  const upstream = createServer((request, response) => {
+    hits.push(request.url)
+    response.writeHead(404, { "content-type": "application/json" })
+    response.end("{}")
+  })
+  await new Promise((done) => upstream.listen(0, "127.0.0.1", done))
+  const directory = await mkdtemp(join(tmpdir(), "quartermaster-body-"))
+  const ui = createLocalUiServer({
+    openCodeURL: `http://127.0.0.1:${upstream.address().port}`,
+    token: "test-token",
+    projectDirectory: directory,
+    port: 0,
+  })
+  await new Promise((done) => ui.listen(0, "127.0.0.1", done))
+  t.after(async () => {
+    ui.closeAllConnections?.()
+    await new Promise((done) => ui.close(done))
+    upstream.closeAllConnections?.()
+    await new Promise((done) => upstream.close(done))
+    await rm(directory, { recursive: true, force: true })
+  })
+  const port = ui.address().port
+  return { hits, port, origin: `http://127.0.0.1:${port}` }
+}
+
+// A raw HTTP/1.1 exchange, so the test sees exactly how the connection ends.
+// `send` receives the socket and a `stopped()` probe and may write as it likes.
+function rawExchange(port, send, { onData, halfClose = true } = {}) {
+  return new Promise((resolveExchange, rejectExchange) => {
+    const socket = connectNet({ host: "127.0.0.1", port })
+    let data = ""
+    let ended = false
+    let errorBeforeComplete
+    const complete = () => {
+      const split = data.indexOf("\r\n\r\n")
+      if (split < 0) return false
+      const headText = data.slice(0, split)
+      if (/transfer-encoding: chunked/i.test(headText)) return data.endsWith("\r\n0\r\n\r\n")
+      const length = /content-length: (\d+)/i.exec(headText)
+      return Boolean(length) && data.length - split - 4 >= Number(length[1])
+    }
+    const decode = (head, body) => {
+      if (!/transfer-encoding: chunked/i.test(head)) return body
+      let out = ""
+      for (let rest = body; rest;) {
+        const eol = rest.indexOf("\r\n")
+        const size = Number.parseInt(rest.slice(0, eol), 16)
+        if (!size) break
+        out += rest.slice(eol + 2, eol + 2 + size)
+        rest = rest.slice(eol + 2 + size + 2)
+      }
+      return out
+    }
+    socket.setEncoding("utf8")
+    socket.on("data", (chunk) => { data += chunk; onData?.(data) })
+    socket.on("end", () => { ended = true })
+    socket.on("error", (error) => { if (!complete()) errorBeforeComplete = error })
+    socket.on("close", () => {
+      if (errorBeforeComplete) return rejectExchange(errorBeforeComplete)
+      const split = data.indexOf("\r\n\r\n")
+      const head = data.slice(0, split)
+      resolveExchange({
+        raw: data, ended, head, body: decode(head, data.slice(split + 4)),
+        status: Number(/^HTTP\/1\.1 (\d+)/.exec(data)?.[1]),
+      })
+    })
+    // Once the client has nothing more to send it half-closes, so a connection the
+    // server kept open still finishes; a server that already closed is unaffected.
+    socket.on("connect", () => {
+      send(socket, () => socket.destroyed || ended)
+        .then(() => { if (halfClose) socket.end() }, rejectExchange)
+    })
+  })
+}
+
+const optionsHead = (port, length) =>
+  `POST /api/options HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://127.0.0.1:${port}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: ${length}\r\n\r\n`
+
+test("POST /api/options keeps its error semantics for malformed handler bodies", { timeout: 10_000 }, async (t) => {
+  const { origin, port } = await bodyFixture(t)
+  const post = (body) => fetch(`${origin}/api/options`, {
+    method: "POST", headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body, signal: AbortSignal.timeout(3000),
+  })
+  const malformed = await post("{not json")
+  assert.equal(malformed.status, 409)
+  assert.equal(typeof (await malformed.json()).error, "string")
+  const shape = await post(JSON.stringify([]))
+  assert.equal(shape.status, 400)
+  assert.deepEqual(await shape.json(), { error: "expected options and revision" })
+  const empty = await post("")
+  assert.equal(empty.status, 409)
+  // The gateway is still serving after each of them.
+  assert.equal((await fetch(`${origin}/`, { headers: { "sec-fetch-site": "none" } })).status, 200)
+  assert.ok(port > 0)
+})
+
+test("a malformed request target is a 400 and the gateway keeps serving", { timeout: 10_000 }, async (t) => {
+  const { origin, port } = await bodyFixture(t)
+  const result = await rawExchange(port, async (socket) => {
+    socket.write(`GET http://[invalid HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+  })
+  assert.equal(result.status, 400)
+  assert.deepEqual(JSON.parse(result.body), { error: "bad request" })
+  assert.equal((await fetch(`${origin}/`, { headers: { "sec-fetch-site": "none" } })).status, 200)
+})
+
+test("POST /api/options answers an oversized multi-chunk body with 413 and no socket reset", { timeout: 10_000 }, async (t) => {
+  const { origin, port } = await bodyFixture(t)
+  const chunk = "x".repeat(10_000)
+  const total = 300_000
+  const result = await rawExchange(port, async (socket, stopped) => {
+    socket.write(optionsHead(port, total))
+    // The declared body is much larger than the cap and arrives in many pieces.
+    for (let sent = 0; sent < total && !stopped(); sent += chunk.length) {
+      await new Promise((done) => socket.write(chunk, () => done()))
+      await new Promise((done) => setImmediate(done))
+    }
+  })
+  // The whole oversized body was drained and the client read a complete 413 with no
+  // reset (rawExchange rejects on any socket error before the response is whole).
+  assert.equal(result.status, 413)
+  assert.deepEqual(JSON.parse(result.body), { error: "options are too large" })
+  assert.equal((await fetch(`${origin}/`, { headers: { "sec-fetch-site": "none" } })).status, 200)
+})
+
+// A mocked clock for the request-body deadlines, so a 10 s wait is a single tick.
+// `timer(n)` resolves once the nth deadline timer exists: 1 is the collector's
+// deadline, 2 is the 413 grace. `realDelay` still waits on the real clock, and
+// `reset` forgets timers created by an earlier exchange on the same mock.
+function bodyClock(t) {
+  const realSetTimeout = globalThis.setTimeout
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const mocked = globalThis.setTimeout
+  t.after(() => { globalThis.setTimeout = mocked })
+  let created = []
+  const waiters = []
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 10_000) {
+      created.push(fn)
+      for (const waiter of [...waiters]) waiter()
+    }
+    return mocked(fn, ms, ...args)
+  }
+  return {
+    reset: () => { created = [] },
+    tick: (ms) => t.mock.timers.tick(ms),
+    realDelay: (ms) => new Promise((done) => realSetTimeout(done, ms)),
+    timer: (nth) => new Promise((done) => {
+      const check = () => {
+        if (created.length < nth) return
+        const at = waiters.indexOf(check)
+        if (at >= 0) waiters.splice(at, 1)
+        done()
+      }
+      if (created.length >= nth) return done()
+      waiters.push(check)
+    }),
+  }
+}
+
+test("a stalled request body gets a 408 and a clean close, and a stalled prune deletes nothing", { timeout: 10_000 }, async (t) => {
+  const { hits, origin, port } = await bodyFixture(t)
+  const clock = bodyClock(t)
+  const stalled = async (head) => {
+    clock.reset()
+    return rawExchange(port, async (socket) => {
+      socket.write(head)
+      await clock.timer(1)
+      clock.tick(10_000)
+    })
+  }
+
+  const options = await stalled(`${optionsHead(port, 50)}{"revision":`)
+  assert.equal(options.status, 408)
+  assert.match(options.head, /connection: close/i)
+  assert.ok(options.ended, "the server closed the connection gracefully")
+
+  const prune = await stalled(
+    `POST /api/prune-unlisted HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: ${origin}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{"confirm":`)
+  assert.equal(prune.status, 408)
+  assert.match(prune.head, /connection: close/i)
+  assert.deepEqual(hits, [], "a body that never finished must not reach the prune")
+})
+
+test("an oversized body still arriving is drained, and the 413 is never cut off", { timeout: 10_000 }, async (t) => {
+  const { port } = await bodyFixture(t)
+  const clock = bodyClock(t)
+  // The client keeps a declared-but-unfinished body open; the server answers 413 on
+  // the live connection and only cuts it at the grace deadline, after the response.
+  const result = await rawExchange(port, async (socket) => {
+    socket.write(optionsHead(port, 300_000))
+    socket.write("x".repeat(120_000))
+    await clock.timer(2)
+    clock.tick(10_000)
+  }, { halfClose: false })
+  assert.equal(result.status, 413, "the 413 arrived before the connection was cut")
+  assert.deepEqual(JSON.parse(result.body), { error: "options are too large" })
+})
+
+test("a finished oversized body leaves its connection usable past the grace deadline", { timeout: 10_000 }, async (t) => {
+  const { port } = await bodyFixture(t)
+  const clock = bodyClock(t)
+  const socket = connectNet({ host: "127.0.0.1", port })
+  t.after(() => socket.destroy())
+  let data = ""
+  const waiters = []
+  socket.setEncoding("utf8")
+  socket.on("data", (chunk) => {
+    data += chunk
+    for (const waiter of [...waiters]) waiter()
+  })
+  const waitFor = (pattern) => new Promise((done) => {
+    const check = () => {
+      if (!pattern.test(data)) return
+      const at = waiters.indexOf(check)
+      if (at >= 0) waiters.splice(at, 1)
+      done()
+    }
+    if (pattern.test(data)) return done()
+    waiters.push(check)
+  })
+  await new Promise((done) => socket.on("connect", done))
+  socket.write(optionsHead(port, 300_000))
+  socket.write("x".repeat(120_000))
+  await clock.timer(2)
+  // Deliver the rest of the declared body: the request ends, so the grace is
+  // cancelled. A spurious grace would cut the socket on the next tick.
+  socket.write("x".repeat(180_000))
+  await clock.realDelay(100)
+  clock.tick(10_000)
+  socket.write(`GET / HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`)
+  await waitFor(/HTTP\/1\.1 200/)
+  socket.end()
+})
+
+test("an oversized prune confirmation is refused with its own 413 before any inventory read", { timeout: 10_000 }, async (t) => {
+  const { hits, origin } = await bodyFixture(t)
+  const response = await fetch(`${origin}/api/prune-unlisted`, {
+    method: "POST",
+    headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ confirm: "delete-unlisted", dropMost: true, pad: "x".repeat(150_000) }),
+    signal: AbortSignal.timeout(3000),
+  })
+  assert.equal(response.status, 413)
+  assert.deepEqual(await response.json(), { error: "prune confirmation is too large" })
+  assert.deepEqual(hits, [], "nothing read the inventory and no prune was attempted")
+})
+
+test("a complete within-limit prune confirmation still runs the normal checks", { timeout: 10_000 }, async (t) => {
+  const { hits, origin } = await bodyFixture(t)
+  const response = await fetch(`${origin}/api/prune-unlisted`, {
+    method: "POST",
+    headers: { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" },
+    body: JSON.stringify({ confirm: "delete-unlisted" }),
+    signal: AbortSignal.timeout(3000),
+  })
+  // The stub host cannot supply a trusted inventory or ledger, so the prune is
+  // refused — after the body was read and the inventory was consulted.
+  assert.ok([409, 502].includes(response.status), `status ${response.status}`)
+  assert.ok(hits.length > 0, "the normal inventory check ran")
+})
+

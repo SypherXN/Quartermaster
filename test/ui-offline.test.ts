@@ -16,6 +16,7 @@ interface FakeNode {
   attributes?: Record<string, string>
   handlers?: Record<string, () => unknown>
   setAttribute: (name: string, value: string) => void
+  getAttribute: (name: string) => string | null
   append: (...kids: FakeNode[]) => void
   replaceChildren: (...kids: FakeNode[]) => void
   addEventListener: (event: string, callback: () => unknown) => void
@@ -35,11 +36,12 @@ async function dashboardContext(extra: Record<string, unknown> = {}) {
   const nodes = new Map<string, FakeNode>()
   const node = (tag: string): FakeNode => ({
     tag, children: [], textContent: "", value: "", disabled: false, checked: false, type: "",
-    attributes: {}, setAttribute(name, value) { this.attributes![name]=value }, append(...kids) { this.children.push(...kids) },
+    attributes: {}, setAttribute(name, value) { this.attributes![name]=value }, getAttribute(name) { return this.attributes![name] ?? null }, append(...kids) { this.children.push(...kids) },
     replaceChildren(...kids) { this.children = kids }, handlers: {},
     addEventListener(event, callback) { this.handlers![event]=callback }, click() { this.handlers?.click?.() },
   })
-  const context = createContext({ ...extra, document: {
+  const context = createContext({ ...extra, setInterval() { return 0 }, document: {
+    addEventListener() {},
     createElement: node,
     querySelector(selector: string) { if (!nodes.has(selector)) nodes.set(selector, node(selector)); return nodes.get(selector)! },
   } })
@@ -61,7 +63,9 @@ for (const name of ["toString", "constructor", "__proto__"]) {
     }
     const context = createContext({
       optionsJSON: JSON.stringify(options),
+      setInterval() { return 0 },
       document: {
+        addEventListener() {},
         querySelector: () => ({ value: "", addEventListener() {} }),
       },
     })
@@ -70,7 +74,8 @@ for (const name of ["toString", "constructor", "__proto__"]) {
       "saved=JSON.parse(optionsJSON);show(saved);JSON.stringify(editedOptions())",
       context,
     ))
-    assert.deepEqual(edited, options)
+    // show() seeds an empty categories map into every draft, so editedOptions() always emits it.
+    assert.deepEqual(edited, { ...options, categories: {} })
     assert.deepEqual(parseConfig(edited), parseConfig(options))
   })
 }
@@ -137,7 +142,7 @@ test("assignment editor locks pending loads and saves, then restores Cancel on s
     let requests = 0
     let finish!: () => void
     const context = createContext({
-      initial: JSON.stringify(original), document: { querySelector: element },
+      initial: JSON.stringify(original), setInterval() { return 0 }, document: { addEventListener() {}, querySelector: element },
       fetch: async (path: string, init?: { method?: string; body?: string }) => {
         assert.equal(path, "/api/options")
         requests++
@@ -200,22 +205,24 @@ test("plan board keeps a multi-word variant and the shared pool", async () => {
     disabled: false,
     type: "",
     setAttribute() {},
+    getAttribute() { return null },
     append(...kids: FakeNode[]) { this.children.push(...kids) },
     replaceChildren(...kids: FakeNode[]) { this.children = kids },
     addEventListener() {},
     click() {},
   })
   const document = {
+    addEventListener() {},
     createElement: (tag: string) => node(tag),
     querySelector(selector: string) {
       if (!nodes.has(selector)) nodes.set(selector, node(selector))
       return nodes.get(selector)!
     },
   }
-  const context = createContext({ optionsJSON: JSON.stringify(options), document })
+  const context = createContext({ optionsJSON: JSON.stringify(options), setInterval() { return 0 }, document })
   runInContext(script, context)
   const edited = JSON.parse(runInContext("show(JSON.parse(optionsJSON));JSON.stringify(editedOptions())", context))
-  assert.deepEqual(edited, options)
+  assert.deepEqual(edited, { ...options, categories: {} })
   assert.deepEqual(parseConfig(edited), parseConfig(options))
   const visible = textOf(nodes.get("#plans")!)
   assert.match(visible, /cursor\/grok-4\.7/)
@@ -246,7 +253,8 @@ test("missing, false, and non-boolean writable metadata cannot enable project sa
     const nodes = new Map<string, { disabled: boolean; textContent: string; addEventListener: (event: string, callback: () => unknown) => void }>()
     let posts = 0
     const context = createContext({
-      document: { querySelector(selector: string) {
+      setInterval() { return 0 },
+      document: { addEventListener() {}, querySelector(selector: string) {
         if (!nodes.has(selector)) nodes.set(selector, { disabled: false, textContent: "", addEventListener(_event, callback) { handlers.set(selector, callback) } })
         return nodes.get(selector)!
       } },
@@ -268,7 +276,7 @@ test("host chain summaries retain providerID/modelID and exact multiword variant
   const page = await readPage("index.html")
   const script = page.match(/<script>([\s\S]*?)<\/script>/)?.[1]
   assert.ok(script)
-  const context = createContext({ document: { querySelector: () => ({ addEventListener() {} }) } })
+  const context = createContext({ setInterval() { return 0 }, document: { addEventListener() {}, querySelector: () => ({ addEventListener() {} }) } })
   runInContext(script, context)
   assert.equal(runInContext('chainText([{providerID:"cursor",modelID:"grok-4.7",variant:"Grok 4.7 High"}, "fixture/fallback"])', context), "cursor/grok-4.7 · Grok 4.7 High → fixture/fallback")
 })
@@ -371,8 +379,11 @@ test("dashboard adapter maps quota windows separately from cooldowns and omits u
   }
   const { context, text } = await dashboardContext({ fixture: JSON.stringify(dashboard) })
   runInContext("renderDashboard(JSON.parse(fixture))", context)
-  assert.match(text("#overview-plans"), /cursor\/grok-4\.7 · Grok 4\.7 High/)
-  assert.match(text("#overview-plans"), /1 agent binding/)
+  // The overview plan card (#overview-plans) was removed with the routing panel (c776446); plans now
+  // surface as the "Routing plans" stat, and the exact chain is kept on the report and drawn by chainText.
+  assert.match(text("#overview-stats"), /Routing plans 1/)
+  assert.equal(runInContext("chainText(currentReport.plans.review)", context), "cursor/grok-4.7 · Grok 4.7 High")
+  assert.equal(runInContext("Object.keys(currentReport.agents).length", context), 1)
   assert.doesNotMatch(text("#overview-stats"), /\{/)
   const usage = text("#quota-providers")
   assert.doesNotMatch(usage, /1,400|Quartermaster cooldowns|fixture\/model/)
@@ -394,10 +405,12 @@ test("report:null clears older telemetry but preserves current status plans and 
   runInContext(`renderDashboard({apiVersion:1,projectID:'current-project',generatedAt:1780003600000,plans:{current:[{providerID:'fixture',modelID:'primary',variant:'Exact High'}]},agents:{reviewer:'current'},workTypes:{review:'current'},availability:{status:'ok',sources:{fixture:{availability:'available',stale:false,checkedAt:1780000000000,windows:[{name:'Session',usedPercent:23,resetsAt:null}]}}},report:null,reportError:'Telemetry reporting is unsupported by this host.',cooldowns:[]})`, context)
   assert.equal(runInContext("currentReport", context), null)
   assert.match(text("#project-label"), /current-project/)
-  assert.match(text("#overview-plans"), /fixture\/primary · Exact High/)
-  assert.match(text("#overview-plans"), /1 agent binding/)
-  assert.match(text("#overview-plans"), /1 work type/)
-  assert.doesNotMatch(text("#overview-plans"), /old\/model/)
+  // #overview-plans was removed with the routing panel (c776446); the current plans, bindings and work
+  // types now live in dashboardData and the "Routing plans" stat, and old report plans must not leak in.
+  assert.equal(runInContext("chainText(dashboardData.plans.current)", context), "fixture/primary · Exact High")
+  assert.equal(runInContext("Object.keys(dashboardData.agents).length", context), 1)
+  assert.equal(runInContext("Object.keys(dashboardData.workTypes).length", context), 1)
+  assert.doesNotMatch(text("#overview-stats"), /old\/model/)
   assert.match(text("#overview-stats"), /Observed tokens — Telemetry unavailable/)
   assert.match(text("#overview-stats"), /Routing plans 1/)
   for (const selector of ["#status", "#dashboard-status"]) {
@@ -903,8 +916,11 @@ test("usage page loads quota windows on an http gateway", async () => {
   let calls = 0
   const { context, nodes } = await dashboardContext({
     fetch: async (path: string) => {
+      // paintUsage also asks for saved window estimates; this test only counts workspace reads.
+      if (path.startsWith("/api/quota-history")) return { ok: false, json: async () => ({}) }
       calls += 1
-      assert.equal(path, "/api/dashboard")
+      // The range presets append ?since=…&refresh=1; the endpoint itself must stay /api/dashboard.
+      assert.match(path, /^\/api\/dashboard(?:\?|$)/)
       return { ok: true, json: async () => ({
         apiVersion: 1, projectID: "fixture", generatedAt: "2026-10-23T00:00:00.000Z",
         plans: { review: ["fixture/a"] }, agents: {}, workTypes: {}, report: null,
@@ -919,7 +935,8 @@ test("usage page loads quota windows on an http gateway", async () => {
   assert.equal(calls, 0)
   await runInContext("globalThis.location={protocol:'http:',hash:'#quota'}; maybeLoadWorkspace()", context)
   assert.equal(calls, 1)
-  assert.match(textOf(nodes.get("#quota-providers")!), /Weekly/)
+  // windowLabel() maps standard durations to lowercase labels ("Weekly" shows as "weekly").
+  assert.match(textOf(nodes.get("#quota-providers")!), /\bweekly\b/)
   assert.match(textOf(nodes.get("#quota-providers")!), /18% used/)
   assert.doesNotMatch(textOf(nodes.get("#quota-providers")!), /observed tokens|Unattributed/)
   await runInContext("maybeLoadWorkspace()", context)

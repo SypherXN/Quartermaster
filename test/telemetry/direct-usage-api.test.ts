@@ -90,6 +90,39 @@ test("freezes the first API price across price changes, revisions and restart", 
   assert.equal(snap.records.find((row) => row.usageID === "a")?.apiPrice?.prices[0].input, 2)
 })
 
+test("a replay under a corrected model re-prices before the fold", async () => {
+  const storage = new MemoryStorage()
+  let clock = 0
+  const prices: Record<string, CatalogPrice[]> = { "gpt-6-luna": priceA, "gpt-6-luna-b": priceB }
+  const ledger = new DirectUsageLedger(storage as unknown as StorageDomain, {
+    now: () => clock, retentionMs: 50, apiPrice: async (_providerID, modelID) => prices[modelID],
+  })
+  await ledger.record(input("a", 1_000_000))
+
+  // The corrected call arrives before the raw row leaves the window.
+  await ledger.record(input("a", 1_000_000, 0, "gpt-6-luna-b"))
+
+  let snap = await ledger.snapshot()
+  assert.equal(snap.records.length, 1)
+  assert.equal(snap.records[0]?.modelID, "gpt-6-luna-b")
+  assert.equal(snap.records[0]?.apiPrice?.prices[0].input, 10, "follows the corrected model's table")
+  assert.equal(snap.records[0]?.counts.input, 1_000_000, "replay does not double count tokens")
+  assert.equal(snap.records[0]?.reportedAt, 0, "replay keeps the first report time")
+
+  // A same-model revision still keeps the frozen table.
+  await ledger.record(input("a", 2_000_000, 0, "gpt-6-luna-b"))
+  snap = await ledger.snapshot()
+  assert.equal(snap.records[0]?.apiPrice?.prices[0].input, 10)
+  assert.equal(snap.records[0]?.counts.input, 2_000_000)
+
+  clock = DAY_MS + 1
+  snap = await ledger.snapshot()
+  assert.equal(snap.records.length, 0)
+  assert.equal(snap.lifetime.reduce((sum, row) => sum + row.records, 0), 1)
+  assert.equal(snap.lifetime.reduce((sum, row) => sum + (row.apiCost?.total ?? 0), 0), 20,
+    "lifetime is costed at the corrected model's rate")
+})
+
 test("a legacy row stays unknown forever and folds as historical-unknown", async () => {
   const storage = new MemoryStorage()
   const legacy = new DirectUsageLedger(storage as unknown as StorageDomain, { now: () => 0 })

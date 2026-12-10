@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { estimateTokenCosts } from "../../src/telemetry/costs.ts"
-import type { CatalogPrice } from "../../src/telemetry/prices.ts"
+import { estimateComponentCosts, estimateTokenCosts, frozenApiCost } from "../../src/telemetry/costs.ts"
+import { pricesFromModels, type CatalogPrice } from "../../src/telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
 
 const row = (id: string, modelID: string | null, variant: string | null, counts: TokenTelemetryRecord["counts"]): TokenTelemetryRecord => ({
@@ -26,6 +26,83 @@ test("cache savings use known catalog read prices and coverage excludes unknown 
   assert.equal(estimateTokenCosts([{ ...record, partial: true }], [], prices).currencies[0].cacheSavingsRecords, 0)
   prices.get("provider-a/model-a")![0].cacheReadKnown = false
   assert.equal(estimateTokenCosts([record], [], prices).currencies[0].cacheSavingsRecords, 0)
+})
+
+test("only used cache dimensions with missing prices make a priced record incomplete", () => {
+  for (const { cache, reads, writes, missing, subtotal } of [
+    { cache: { read: 0, write: 0 }, reads: 1, writes: 1, missing: 0, subtotal: 6 },
+    { cache: { write: 2 }, reads: 1, writes: 1, missing: 1, subtotal: 8 },
+    { cache: { read: 0.5 }, reads: 1, writes: 1, missing: 1, subtotal: 6.5 },
+    { cache: { read: 0 }, reads: 1, writes: 0, missing: 0, subtotal: 6 },
+    { cache: { write: 0 }, reads: 0, writes: 1, missing: 0, subtotal: 6 },
+    { cache: {}, reads: 0, writes: 0, missing: 0, subtotal: 6 },
+    { cache: {}, reads: 1, writes: 1, missing: 1, subtotal: 6 },
+  ]) {
+    const prices = pricesFromModels([{
+      providerID: "provider-a", modelID: "model-a", cost: [{ input: 2, output: 4, cache }],
+    }])
+    const record = row("cached", "model-a", null, {
+      ...counts(1_000_000), output: 1_000_000, cacheRead: reads * 1_000_000, cacheWrite: writes * 1_000_000,
+    })
+    const costs = estimateTokenCosts([record], [], prices)
+    assert.equal(costs.cacheUnpricedRecords, missing)
+    assert.equal(costs.currencies[0].estimatedAmount, subtotal)
+    assert.equal(costs.pricedRecords, 1)
+    assert.equal(costs.unpricedRecords, 0)
+    assert.equal(costs.pricedTokens, 2_000_000)
+  }
+})
+
+test("cache coverage uses the selected catalog tier unless a config rate wins", () => {
+  const prices = pricesFromModels([{
+    providerID: "provider-a", modelID: "model-a",
+    cost: [
+      { input: 2, output: 4, cache: { read: 0.5, write: 1 } },
+      { tier: { type: "context", size: 2_000_000 }, input: 3, output: 5, cache: { write: 2 } },
+    ],
+  }])
+  const short = row("short", "model-a", null, {
+    ...counts(1_000_000), cacheRead: 500_000, cacheWrite: 1_000_000,
+  })
+  const long = row("long", "model-a", null, {
+    ...counts(1_000_000), cacheRead: 1_000_000, cacheWrite: 1_000_000,
+  })
+  const catalog = estimateTokenCosts([short, long], [], prices)
+  assert.equal(catalog.cacheUnpricedRecords, 1)
+  assert.equal(catalog.currencies[0].estimatedAmount, 8.25)
+
+  const configured = estimateTokenCosts([short, long], [{
+    providerID: "provider-a", modelID: "model-a", inputPerMillion: 1, outputPerMillion: 0,
+    currency: "USD", source: "fixture", asOf: 100,
+  }], prices)
+  assert.equal(configured.cacheUnpricedRecords, 2)
+  assert.equal(configured.currencies[0].estimatedAmount, 2)
+})
+
+test("ordinary component costs honor unknown cache flags while frozen snapshot math is unchanged", () => {
+  const contradictory: CatalogPrice = {
+    tierSize: null, input: 2, output: 4,
+    cacheRead: 0.5, cacheReadKnown: false, cacheWrite: 2, cacheWriteKnown: false,
+  }
+  const record = row("cached", "model-a", null, {
+    input: 1_000_000, output: 1_000_000, reasoning: 0, cacheRead: 1_000_000, cacheWrite: 1_000_000,
+  })
+  const prices = new Map<string, CatalogPrice[]>([["provider-a/model-a", [contradictory]]])
+
+  const component = estimateComponentCosts([record], [], prices).get("provider-a/model-a")
+  assert.equal(component?.cacheRead, 0)
+  assert.equal(component?.cacheWrite, 0)
+  assert.equal(component?.total, 6)
+  assert.equal(estimateTokenCosts([record], [], prices).currencies[0].estimatedAmount, 6)
+
+  const frozen = frozenApiCost({
+    ...record,
+    apiPrice: { recordedAt: 100, source: "catalog", prices: [contradictory] },
+  })
+  assert.equal(frozen?.cacheRead, 0.5)
+  assert.equal(frozen?.cacheWrite, 2)
+  assert.equal(frozen?.total, 8.5)
+  assert.equal(frozen?.cacheUnpricedRecords, 1)
 })
 
 for (const overflowAmount of [false, true]) {
@@ -105,5 +182,40 @@ test("estimated costs require an exact model variant and separate currencies", (
   assert.deepEqual(costs.currencies.map(({ currency, estimatedAmount, rates }) => ({ currency, estimatedAmount, rates })), [
     { currency: "EUR", estimatedAmount: 1, rates: [{ providerID: "provider-a", modelID: "model-b", inputPerMillion: 1, outputPerMillion: 0, currency: "EUR", source: "rate card", asOf: 150 }] },
     { currency: "USD", estimatedAmount: 10, rates: [{ providerID: "provider-a", modelID: "model-a", variant: "fast", inputPerMillion: 2, outputPerMillion: 4, currency: "USD", source: "rate card v2", asOf: 200 }] },
+  ])
+})
+
+test("estimateComponentCosts omits mixed-currency model details in both orders while keeping aggregate currency totals", () => {
+  const eurRecord = row("eur", "model-a", "eu", counts(1_000_000))
+  const usdRecord = row("usd", "model-a", null, counts(1_000_000))
+  const singleCurrency = row("single", "model-b", null, counts(1_000_000))
+  const singleUnpriced = row("single-unpriced", "model-b", null, null)
+  const rates = [
+    { providerID: "provider-a", modelID: "model-a", variant: "eu", inputPerMillion: 5, outputPerMillion: 0, currency: "EUR", source: "fixture", asOf: 100 },
+    { providerID: "provider-a", modelID: "model-b", inputPerMillion: 3, outputPerMillion: 0, currency: "EUR", source: "fixture", asOf: 100 },
+  ]
+  const prices = new Map<string, CatalogPrice[]>([
+    ["provider-a/model-a", [{ tierSize: null, input: 2, output: 4, cacheRead: 0.5, cacheWrite: 2 }]],
+  ])
+
+  for (const mixedOrder of [[eurRecord, usdRecord, eurRecord], [usdRecord, eurRecord]]) {
+    const components = estimateComponentCosts([...mixedOrder, singleCurrency, singleUnpriced], rates, prices)
+    assert.equal(components.get("provider-a/model-a"), undefined)
+    assert.deepEqual(components.get("provider-a/model-b"), {
+      currency: "EUR",
+      input: 3,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 3,
+      pricedRecords: 1,
+      unpricedRecords: 1,
+    })
+  }
+
+  const totals = estimateTokenCosts([eurRecord, usdRecord], rates, prices)
+  assert.deepEqual(totals.currencies.map(({ currency, estimatedAmount }) => ({ currency, estimatedAmount })), [
+    { currency: "EUR", estimatedAmount: 5 },
+    { currency: "USD", estimatedAmount: 2 },
   ])
 })

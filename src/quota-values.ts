@@ -265,10 +265,6 @@ export class QuotaValueBuffer {
     this.dropped = false
   }
 
-  get size(): number {
-    return this.records.size
-  }
-
   between(after: number, through: number): TokenTelemetryRecord[] {
     const found: TokenTelemetryRecord[] = []
     for (const record of this.records.values()) {
@@ -684,7 +680,7 @@ export class QuotaValueTracker {
         if (entry === undefined || entry.at !== at) return undefined
         return this.planEntry(entry, mapping, pricing.get(sourceID) ?? "", prices, rates, exempt, options?.seed === true, options?.boundary === true)
       },
-      recover: (sourceID, windowName, point) => this.recover(sourceID, windowName, point),
+      recover: (sourceID, windowName, point) => this.recover(sourceID, windowName, point, prices, rates, exempt),
     }
   }
 
@@ -792,7 +788,7 @@ export class QuotaValueTracker {
       // still belong to this window: count them rather than let the open figure
       // dip and then jump when the ledger sees them at close.
       const gapUSD = this.summarize(sourceID, state.lastObservedAt, at, prices, rates, exempt, windowName).usd
-      carryUSD = state.carryUSD + (state.lastValue.observedUSD ?? 0) + gapUSD
+      carryUSD = (state.lastValue.measuredUSD ?? (state.carryUSD + (state.lastValue.observedUSD ?? 0))) + gapUSD
       carrySince = state.carrySince ?? state.anchorAt
       carryComplete = false
     } else {
@@ -851,17 +847,25 @@ export class QuotaValueTracker {
    * runs only when the series already had state, so a restart still anchors on
    * the first fresh quota read instead of replaying old archive points.
    */
-  private recover(sourceID: string, windowName: string, point: QuotaValueRecovery): void {
+  private recover(
+    sourceID: string,
+    windowName: string,
+    point: QuotaValueRecovery,
+    prices: PriceTable,
+    rates: ReadonlyMap<string, TokenRateConfig>,
+    exempt: ReadonlySet<string>,
+  ): void {
     const key = seriesKey(sourceID, windowName)
     const state = this.states.get(key)
     if (!state || point.observedAt < state.lastObservedAt || !quotaValueForWindow(point.apiValue, windowName)) return
     const anchorAt = point.apiValue.trackingSince ?? point.observedAt
     const anchorPercent = point.percent - (point.apiValue.quotaDeltaPercent ?? 0)
-    // The live buffer may or may not still span the recovered segment. If it
-    // does, the next summary reproduces those dollars; seeding them again would
-    // double-count. Only a lost buffer (restart/archive recovery) needs the carry.
-    const bufferCovers = this.buffer.between(anchorAt, point.observedAt).length > 0
-    const carryUSD = bufferCovers ? 0 : point.apiValue.measuredUSD ?? 0
+    // Subtract only the dollars the live buffer still holds for this series'
+    // own segment so carried spend from earlier segments is preserved without
+    // double-counting the buffered segment or attributing other windows' spend.
+    const bufferedUSD = this.summarize(sourceID, anchorAt, point.observedAt, prices, rates, exempt, windowName).usd
+    const carryUSD = Math.max(0, (point.apiValue.measuredUSD ?? 0) - bufferedUSD)
+    const keepSince = carryUSD > 0 || (point.apiValue.measuredSince !== undefined && point.apiValue.measuredSince < anchorAt)
     const next: SeriesState = {
       anchorPercent,
       anchorAt,
@@ -873,11 +877,8 @@ export class QuotaValueTracker {
       maxed: point.percent >= 100 || point.state === "rate-limited",
       mapping: state.mapping,
       pricing: state.pricing,
-      // The live buffer may or may not still span the recovered segment. If it
-      // does, the next summary reproduces those dollars; seeding them again would
-      // double-count. Only a lost buffer (restart/archive recovery) needs the carry.
       carryUSD,
-      carrySince: carryUSD === 0 ? null : point.apiValue.measuredSince ?? anchorAt,
+      carrySince: keepSince ? point.apiValue.measuredSince ?? anchorAt : null,
       carryComplete: false,
     }
     this.states.set(key, next)

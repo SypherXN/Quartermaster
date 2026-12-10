@@ -8,6 +8,7 @@ import type { TokenLifetime, TokenRollup } from "../src/telemetry/ledger.ts"
 import type { TokenTelemetryRecord } from "../src/telemetry/types.ts"
 import type { TokenRateConfig, TokenBudgetConfig } from "../src/config.ts"
 import type { ProjectView, ReportQuery } from "../src/telemetry/report.ts"
+import type { PluginAttributionClaim } from "../src/telemetry/attribution.ts"
 
 const at = 1_000
 const empty = new Map<string, CatalogPrice[]>() as PriceTable
@@ -95,7 +96,7 @@ async function build(input: {
   query?: ReportQuery
   view?: ProjectView
   direct?: { records: unknown[]; rollups: unknown[] }
-  claims?: unknown[]
+  claims?: PluginAttributionClaim[]
 }) {
   return buildQuartermasterReport({
     projectID: "project-a",
@@ -129,6 +130,13 @@ async function build(input: {
     }),
   }, input.query ?? { limit: 100, offset: 0 }, false, input.view)
 }
+
+type BuiltReport = Awaited<ReturnType<typeof build>>
+type AgentAttribution = BuiltReport["agentAttribution"]
+// summarizeAgents (src/telemetry/report.ts) returns agentAttribution.unattributed, but the declared
+// ReportPage type omits it. Declare only the part these assertions read until the source type gains it.
+const unattributedOf = (report: BuiltReport) =>
+  (report.agentAttribution as AgentAttribution & { unattributed: { apiCosts?: AgentAttribution["apiCosts"] } }).unattributed
 
 test("subscription-routed OpenAI and Claude models get API-equivalent USD", async () => {
   const openaiPrice = [price(10, 20, 1, 2)]
@@ -411,7 +419,7 @@ test("provider, agent and project rows expose frozen API costs that reconcile th
   const agentB = report.agentAttribution.dimensions.items.find((item) => item.agentID === "agent-b")
   assert.equal(agentA?.apiCosts?.total, 5)
   assert.equal(agentB?.apiCosts, null)
-  assert.equal(report.agentAttribution.unattributed.apiCosts?.total, 1)
+  assert.equal(unattributedOf(report).apiCosts?.total, 1)
   const project = report.projects.items.find((item) => item.projectID === "project-a")
   assert.equal(project?.apiCosts?.total, 6)
   assert.equal(report.projects.apiCosts?.total, 6)
@@ -421,7 +429,7 @@ test("provider, agent and project rows expose frozen API costs that reconcile th
   const known = report.apiEquivalent?.currencies[0].estimatedAmount
   assert.equal(known, 6)
   assert.equal(provider?.apiCosts?.total, known)
-  assert.equal((agentA?.apiCosts?.total ?? 0) + (report.agentAttribution.unattributed.apiCosts?.total ?? 0), known)
+  assert.equal((agentA?.apiCosts?.total ?? 0) + (unattributedOf(report).apiCosts?.total ?? 0), known)
   assert.equal(project?.apiCosts?.total, known)
 
   const dated = await build({ records, lifetime: lifetimeRows, view, query: { since: 0, limit: 100, offset: 0 } })

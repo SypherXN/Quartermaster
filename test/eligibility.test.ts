@@ -7,8 +7,11 @@ import {
 } from "../src/eligibility.ts"
 import { QuotaEstimates } from "../src/quota-estimates.ts"
 import { modelKey, selectModel } from "../src/select.ts"
-import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
+import type { UsageReadResult, UsageSnapshot, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
 import { normalizeUsageSnapshot } from "../src/usage.ts"
+
+/** A reading that carries a snapshot, so tests can read and adjust it without narrowing. */
+type UsageOk = Extract<UsageReadResult, { status: "ok" }>
 
 const registry: ModelRef[] = [
   { providerID: "opencode-go", modelID: "paid-one" },
@@ -34,7 +37,7 @@ function source(availability: UsageSource["availability"], nextAvailableAt: numb
   }
 }
 
-function usage(go: UsageSource["availability"], codex: UsageSource["availability"], nextAvailableAt: number | null = null): UsageReadResult {
+function usage(go: UsageSource["availability"], codex: UsageSource["availability"], nextAvailableAt: number | null = null): UsageOk {
   return {
     status: "ok",
     snapshot: {
@@ -43,12 +46,12 @@ function usage(go: UsageSource["availability"], codex: UsageSource["availability
         go: source(go, nextAvailableAt),
         codex: source(codex),
         cursor: source("unknown"),
-      } satisfies Record<UsageSourceID, UsageSource>,
+      } satisfies UsageSnapshot["sources"],
     },
   }
 }
 
-function withGoWindows(windows: UsageSource["windows"], stale = false): UsageReadResult {
+function withGoWindows(windows: UsageSource["windows"], stale = false): UsageOk {
   return {
     status: "ok",
     snapshot: {
@@ -57,7 +60,7 @@ function withGoWindows(windows: UsageSource["windows"], stale = false): UsageRea
         go: { ...source("available"), stale, windows },
         codex: source("available"),
         cursor: source("unknown"),
-      } satisfies Record<UsageSourceID, UsageSource>,
+      } satisfies UsageSnapshot["sources"],
     },
   }
 }
@@ -217,7 +220,8 @@ test("a limited shared source excludes every mapped model except explicit exempt
   assert.equal(eligibility.get(modelKey(registry[0]))?.status, "limited")
   assert.equal(eligibility.get(modelKey(registry[1]))?.status, "limited")
   assert.equal(eligibility.get(modelKey(registry[2]))?.status, "available")
-  // codex is "unknown" in this snapshot: absence of a limit must not block.
+  // codex is "unknown" in this snapshot: an unreadable window means no headroom
+  // evidence, not a block -- only fresh evidence of a limit blocks.
   assert.equal(eligibility.get(modelKey(registry[3]))?.status, "available")
   assert.equal(eligibility.get(modelKey(registry[4]))?.status, "available")
 
@@ -311,7 +315,7 @@ function freshSourceAt(at: number, windows: UsageWindow[], over: Partial<UsageSo
   }
 }
 
-function readingAt(at: number, sources: Partial<Record<UsageSourceID, UsageSource>>): UsageReadResult {
+function readingAt(at: number, sources: Partial<Record<UsageSourceID, UsageSource>>): UsageOk {
   const empty = freshSourceAt(at, [])
   return {
     status: "ok",
@@ -469,7 +473,7 @@ test("window families isolate independent buckets on multi-family sources", () =
   const unmatched: ModelRef = { providerID: "google-agy-acp", modelID: "llama-4-maverick" }
   const acpRegistry = [gemini, claude, gpt, unmatched]
 
-  const acpReading = (over: { gemini5h?: number; geminiWeekly?: number; claude5h?: number; claudeWeekly?: number }): UsageReadResult => {
+  const acpReading = (over: { gemini5h?: number; geminiWeekly?: number; claude5h?: number; claudeWeekly?: number }): UsageOk => {
     const windows: UsageWindow[] = [
       { name: "gemini_5h", usedPercent: over.gemini5h ?? 1.28, state: (over.gemini5h ?? 0) >= 100 ? "rate-limited" : "ok", resetsAt: at + 4 * 60 * MINUTE },
       { name: "gemini_weekly", usedPercent: over.geminiWeekly ?? 1.07, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
@@ -491,9 +495,12 @@ test("window families isolate independent buckets on multi-family sources", () =
   assert.deepEqual(moduleUsageDecision(claude, sources, [], claudeFull), { quota: "limited", skip: "limited" })
 
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gemini), 90)
-  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(claude), 0)
-  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gpt), 0)
-  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(unmatched), 0)
+  // Only an ok window contributes headroom now (F2): the rate-limited claude_gpt_5h
+  // no longer forces 0, so the ok claude_gpt_weekly (50% left) bounds it. The model
+  // is still "limited" above, so selectModel never routes to it.
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(claude), 50)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gpt), 50)
+  assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(unmatched), 50)
   assert.equal(quotaClocks(sources, claudeFull)(gemini)?.resetsAt, at + 4 * 60 * MINUTE)
   assert.equal(quotaClocks(sources, claudeFull)(claude)?.resetsAt, at + 2 * 60 * MINUTE)
 
@@ -525,6 +532,99 @@ test("window families isolate independent buckets on multi-family sources", () =
   const unknownGemini = acpReading({ claude5h: 100 })
   unknownGemini.snapshot.sources.antigravity!.windows[0].state = "unknown"
   assert.deepEqual(moduleUsageDecision(gemini, sources, [], unknownGemini), { quota: "unknown", skip: "usage-unavailable" })
+})
+
+test("an unreadable window gives no headroom but never blocks or disappears from selection", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "opencode-go": "go" }
+  const model = { providerID: "opencode-go", modelID: "paid-one" }
+  const reading = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: null, state: "unknown", resetsAt: null }], {
+      availability: "unknown",
+    }),
+  })
+
+  // The window cannot bound anything, so there is no headroom or pace to rank on.
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(model), undefined)
+  assert.equal(quotaProtectedPaces(sources, reading, new QuotaEstimates(), at)(model), undefined)
+  // ... but plan eligibility stays available (no fresh limit evidence); the module
+  // gate intentionally remains conservative.
+  assert.equal(buildQuotaEligibility([model], sources, [], reading).get(modelKey(model))?.status, "available")
+  assert.deepEqual(moduleUsageDecision(model, sources, [], reading), { quota: "unknown", skip: "usage-unavailable" })
+
+  // state unknown with a percentage is still no evidence; at 100% the limit wins.
+  const partial = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 10, state: "unknown", resetsAt: at + 60 * MINUTE }], { availability: "unknown" }),
+  })
+  assert.equal(quotaFreshHeadroom(sources, partial, at)(model), undefined)
+  assert.equal(buildQuotaEligibility([model], sources, [], partial).get(modelKey(model))?.status, "available")
+  const full = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 100, state: "unknown", resetsAt: at + 60 * MINUTE }], { availability: "unknown" }),
+  })
+  assert.equal(buildQuotaEligibility([model], sources, [], full).get(modelKey(model))?.status, "limited")
+
+  // End to end: the unreadable provider is ranked last, not skipped, and a plan
+  // holding only it still selects it.
+  const healthy: ModelRef = { providerID: "openai", modelID: "codex-model" }
+  const both = readingAt(at, {
+    go: reading.snapshot.sources.go,
+    codex: freshSourceAt(at, [{ name: "weekly", usedPercent: 20, state: "ok", resetsAt: at + 60 * MINUTE }]),
+  })
+  const bothSources = { "opencode-go": "go", openai: "codex" }
+  const eligibility = buildQuotaEligibility([model, healthy], bothSources, [], both)
+  const headroom = quotaFreshHeadroom(bothSources, both, at)
+  assert.equal(headroom(model), undefined)
+  assert.equal(headroom(healthy), 80)
+  assert.equal(selectModel([healthy, model], [model, healthy], eligibility, at).status, "selected")
+  const only = selectModel([model], [model, healthy], eligibility, at)
+  assert.equal(only.status, "selected")
+  if (only.status === "selected") assert.equal(only.model.modelID, "paid-one")
+
+  // A fully rate-limited window must stay limited, not unknown.
+  const limitedReading = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 100, state: "rate-limited", resetsAt: at + 60 * MINUTE }], {
+      availability: "limited",
+    }),
+  })
+  assert.equal(buildQuotaEligibility([model], sources, [], limitedReading).get(modelKey(model))?.status, "limited")
+})
+
+test("an ok window still bounds headroom when a matched window is unreadable", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "opencode-go": "go" }
+  const model = { providerID: "opencode-go", modelID: "paid-one" }
+  const reading = readingAt(at, {
+    go: freshSourceAt(at, [
+      { name: "rolling", usedPercent: null, state: "unknown", resetsAt: null },
+      { name: "weekly", usedPercent: 40, state: "ok", resetsAt: at + 120 * MINUTE },
+    ], { availability: "unknown" }),
+  })
+
+  // The ok window bounds the figure; the unreadable one is not treated as empty.
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(model), 60)
+  assert.equal(quotaProtectedPaces(sources, reading, new QuotaEstimates(), at)(model), 60 / 120)
+  assert.equal(buildQuotaEligibility([model], sources, [], reading).get(modelKey(model))?.status, "available")
+})
+
+test("an unreadable sibling family does not affect a healthy family", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "google-agy-acp": "antigravity" }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon" }
+  const claude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }
+  const reading = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      { name: "claude_gpt_weekly", usedPercent: null, state: "unknown", resetsAt: null },
+    ], { availability: "unknown" }),
+  })
+  const eligibility = buildQuotaEligibility([gemini, claude], sources, [], reading)
+
+  // Family scoping keeps the unknown claude_gpt window out of Gemini's decision.
+  assert.equal(eligibility.get(modelKey(gemini))?.status, "available")
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(gemini), 90)
+  // The claude family's own window is unreadable: no headroom, but not blocked.
+  assert.equal(eligibility.get(modelKey(claude))?.status, "available")
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(claude), undefined)
 })
 
 test("module routing distinguishes an unreadable sibling from an explicit unknown source", () => {
@@ -594,7 +694,9 @@ test("window families are case-insensitive and leave non-family sources unchange
     ]),
   })
   assert.equal(buildQuotaEligibility([openaiModel], openaiSources, [], codexReading).get(modelKey(openaiModel))?.status, "limited")
-  assert.equal(quotaFreshHeadroom(openaiSources, codexReading, at)(openaiModel), 0)
+  // Only the ok secondary_7d window contributes headroom now (F2); eligibility
+  // above still marks the model limited on the rate-limited primary_5h window.
+  assert.equal(quotaFreshHeadroom(openaiSources, codexReading, at)(openaiModel), 80)
 
   // Family matching is case-insensitive for both the window name and the model ID.
   const mixedCase: ModelRef = { providerID: "google-agy-acp", modelID: "GEMINI-4-NEON" }
@@ -625,7 +727,9 @@ test("window families are case-insensitive and leave non-family sources unchange
     ]),
   })
   assert.equal(buildQuotaEligibility([goModel], { "opencode-go": "go" }, [], goReading).get(modelKey(goModel))?.status, "limited")
-  assert.equal(quotaFreshHeadroom({ "opencode-go": "go" }, goReading, at)(goModel), 0)
+  // Only ok windows contribute headroom now (F2): the rate-limited rolling window
+  // is skipped, so the ok monthly (90% left) bounds it. Eligibility still limits it.
+  assert.equal(quotaFreshHeadroom({ "opencode-go": "go" }, goReading, at)(goModel), 90)
 })
 
 test("quota groups split a multi-family source and leave single-family sources alone", () => {

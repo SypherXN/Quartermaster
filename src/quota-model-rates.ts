@@ -201,12 +201,6 @@ const rate = (points: number, dollars: number): number | null =>
 const toFixed3 = (value: number) => Math.round(value * 1000) / 1000
 const toFixed1 = (value: number) => Math.round(value * 10) / 10
 
-interface IntervalRecords {
-  /** Non-exempt records mapped to the source, including ambiguous (null model) ones. */
-  rows: TokenTelemetryRecord[]
-  vetoed: boolean
-}
-
 /**
  * True when a record can belong to this source. A record with no provider or
  * model cannot be attributed to any one plan, so it is treated as possible

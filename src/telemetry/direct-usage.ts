@@ -492,8 +492,15 @@ export class DirectUsageLedger {
       if (existing && (existing.projectID !== record.projectID || existing.pluginID !== record.pluginID || existing.usageID !== record.usageID)) {
         throw new TypeError("Invalid direct usage report")
       }
-      // First durable save freezes the price. A revision or restart keeps it.
-      const apiPrice = existing ? existing.apiPrice : await this.captureApiPrice(record)
+      // First durable save freezes the price. A same-model revision or restart
+      // keeps it, but a replay that corrects the model must re-price rather than
+      // bill the corrected model at the old model's rate.
+      const correctedModel = existing !== undefined && (
+        existing.providerID !== record.providerID ||
+        existing.modelID !== record.modelID ||
+        existing.variant !== record.variant
+      )
+      const apiPrice = existing && !correctedModel ? existing.apiPrice : await this.captureApiPrice(record)
       const stored = apiPrice === undefined ? record : { ...record, apiPrice }
       await this.storage.set(key, stored as unknown as Schema.Json)
       await this.prune()

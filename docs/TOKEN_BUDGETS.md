@@ -63,11 +63,13 @@ observed lower bound alone reaches the configured limit. Do not present these
 readings as complete usage or remaining capacity.
 
 A `limitUSD` reading adds `usedUSD`, `remainingUSD`, `costComplete` and
-`costUnknown`. `usedUSD` sums the priced USD totals for the window; when a priced
-record is in another currency it stays `null` and `costUnknown` is true, because
-currencies are never added together. Unpriced records are counted through the
-cost summary rather than guessed at a price. `remainingUSD` is `null` unless the
-window is fully priced. A USD cap therefore reacts to the same estimate the
+`costUnknown`. `usedUSD` sums the priced USD totals for definite matches in the
+window; when a matching priced record is in another currency it stays `null`
+and `costUnknown` is true, because currencies are never added together. If
+attribution is uncertain or a matching record or used cache rate is unpriced,
+any known USD subtotal is a lower bound: `costUnknown` is true,
+`costComplete` is false, and `remainingUSD` is `null`. The subtotal can still
+show that the USD limit was reached. A USD cap reacts to the same estimate the
 report shows, not to an invoice.
 
 ## Assignment warnings

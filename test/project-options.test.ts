@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { createServer } from "node:http"
-import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -451,6 +451,8 @@ test("does not remove an existing project lock or change config or backup", asyn
     const lock = join(root, ".quartermaster-options.lock")
     await mkdir(lock)
     await writeFile(join(lock, "owner"), "another writer")
+    const old = new Date(Date.now() - 60_000)
+    await utimes(lock, old, old)
     const revision = (await stat(path)).mtimeMs
     await assert.rejects(() => applyProjectQuartermasterOptions({
       directory: root, options: {}, revision,
@@ -807,3 +809,4 @@ test("module queries follow global, inherited and project provenance and reject 
     assert.deepEqual(config, before, "invalid adoption is atomic")
   } finally { await rm(fixture, { recursive: true, force: true }) }
 })
+

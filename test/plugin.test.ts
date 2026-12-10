@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { createServer } from "node:http"
+import { createServer, type Server } from "node:http"
 import { once } from "node:events"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -16,6 +16,13 @@ function fakeRpc(status = async () => ({})) {
 }
 
 async function* noEvents() {}
+
+/** The TCP port a listening server bound; fails loudly if it is a pipe or not yet listening. */
+function portOf(server: Server): number {
+  const address = server.address()
+  assert.ok(address && typeof address === "object", "server is listening on a TCP port")
+  return address.port
+}
 
 const storage = {
   get: async () => undefined,
@@ -272,7 +279,7 @@ test("checkout UI keeps the receiving host when its credential verifies", async 
   t.after(() => new Promise((done) => host.close(done)))
   let endpoint: unknown
   await startCheckoutLocalUi("C:\\work", {
-    argv: ["opencode", "serve", "--port", String(host.address().port), "--hostname", "127.0.0.1"],
+    argv: ["opencode", "serve", "--port", String(portOf(host)), "--hostname", "127.0.0.1"],
     env: { OPENCODE_PASSWORD: "fake-host-password", OPENCODE_SERVER_PASSWORD: "fake-stale-password" },
     discover: async () => undefined,
     load: async () => ({ ensureLocalUi: async (options) => {
@@ -281,7 +288,7 @@ test("checkout UI keeps the receiving host when its credential verifies", async 
     } }),
   })
   assert.deepEqual(endpoint, {
-    url: `http://127.0.0.1:${host.address().port}`,
+    url: `http://127.0.0.1:${portOf(host)}`,
     auth: { type: "basic", username: "opencode", password: "fake-host-password" },
   })
 })
@@ -301,10 +308,10 @@ test("checkout UI uses the registered service when the receiving host rejects th
   t.after(() => new Promise((done) => service.close(done)))
   let endpoint: unknown
   await startCheckoutLocalUi("C:\\work", {
-    argv: ["opencode", "serve", "--port", String(host.address().port), "--hostname", "127.0.0.1"],
+    argv: ["opencode", "serve", "--port", String(portOf(host)), "--hostname", "127.0.0.1"],
     env: { OPENCODE_PASSWORD: "wrong-password" },
     discover: async () => ({
-      url: `http://127.0.0.1:${service.address().port}`,
+      url: `http://127.0.0.1:${portOf(service)}`,
       auth: { type: "basic", username: "opencode", password: "service-password" },
     }) as never,
     load: async () => ({ ensureLocalUi: async (options) => {
@@ -313,7 +320,7 @@ test("checkout UI uses the registered service when the receiving host rejects th
     } }),
   })
   assert.deepEqual(endpoint, {
-    url: `http://127.0.0.1:${service.address().port}`,
+    url: `http://127.0.0.1:${portOf(service)}`,
     auth: { type: "basic", username: "opencode", password: "service-password" },
   })
 })
@@ -338,12 +345,12 @@ test("checkout UI forwards no unverified guess and never reads an OpenChamber or
   console.warn = (...args: unknown[]) => { lines.push(args.join(" ")) }
   try {
     await startCheckoutLocalUi("C:\\work", {
-      argv: ["opencode", "serve", "--port", String(host.address().port), "--hostname", "127.0.0.1"],
+      argv: ["opencode", "serve", "--port", String(portOf(host)), "--hostname", "127.0.0.1"],
       env: {
         OPENCODE_PASSWORD: "secret-guess-one",
         OPENCHAMBER_UI_PASSWORD: "secret-guess-two",
-        OPENCHAMBER_URL: `http://127.0.0.1:${proxy.address().port}`,
-        OPENCHAMBER_PORT: String(proxy.address().port),
+        OPENCHAMBER_URL: `http://127.0.0.1:${portOf(proxy)}`,
+        OPENCHAMBER_PORT: String(portOf(proxy)),
       },
       discover: async () => undefined,
       load: async () => ({ ensureLocalUi: async (options) => { received = options; return "running" } }),
@@ -377,7 +384,7 @@ test("checkout UI logs one secret-free line naming the verified branch", async (
   console.warn = (...args: unknown[]) => { lines.push(args.join(" ")) }
   try {
     await startCheckoutLocalUi("C:\\work", {
-      argv: ["opencode", "serve", "--port", String(host.address().port)],
+      argv: ["opencode", "serve", "--port", String(portOf(host))],
       env: { OPENCODE_SERVER_PASSWORD: "fake-host-password" },
       discover: async () => undefined,
       load: async () => ({ ensureLocalUi: async () => "running" }),

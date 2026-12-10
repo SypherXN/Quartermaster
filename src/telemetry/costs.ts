@@ -57,13 +57,26 @@ export function estimateComponentCosts(
   rates: readonly TokenRateConfig[] = [],
   prices?: PriceTable,
 ) {
+  return componentCosts(records, rates, prices, true)
+}
+
+// `honorUnknownCache` zeroes a cache rate flagged unknown, as the totals do.
+// Frozen snapshot pricing passes false so archived math is not repriced.
+function componentCosts(
+  records: readonly TokenTelemetryRecord[],
+  rates: readonly TokenRateConfig[],
+  prices: PriceTable | undefined,
+  honorUnknownCache: boolean,
+) {
   const byKey = new Map(rates.map((rate) => [
     JSON.stringify([rate.providerID, rate.modelID, rate.variant ?? null]), rate,
   ]))
   const groups = new Map<string, ComponentCost>()
+  const mixed = new Set<string>()
   for (const record of records) {
     if (!record.providerID || !record.modelID) continue
     const key = `${record.providerID}/${record.modelID}`
+    if (mixed.has(key)) continue
     const summary = groups.get(key) ?? {
       currency: "USD", input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, pricedRecords: 0, unpricedRecords: 0,
     }
@@ -83,18 +96,28 @@ export function estimateComponentCosts(
     }
     const inputRate = rate ? rate.inputPerMillion : catalog!.input
     const outputRate = rate ? rate.outputPerMillion : catalog!.output
-    const cacheReadRate = rate ? 0 : catalog!.cacheRead
-    const cacheWriteRate = rate ? 0 : catalog!.cacheWrite
+    const cacheReadRate = rate || (honorUnknownCache && catalog!.cacheReadKnown === false) ? 0 : catalog!.cacheRead
+    const cacheWriteRate = rate || (honorUnknownCache && catalog!.cacheWriteKnown === false) ? 0 : catalog!.cacheWrite
     const input = counts.input * inputRate / 1_000_000
     const output = counts.output * outputRate / 1_000_000
     const cacheRead = counts.cacheRead * cacheReadRate / 1_000_000
     const cacheWrite = counts.cacheWrite * cacheWriteRate / 1_000_000
     const total = input + output + cacheRead + cacheWrite
-    if (![input, output, cacheRead, cacheWrite, summary.total + total].every((value) => Number.isFinite(value))) {
+    if (![input, output, cacheRead, cacheWrite, total].every((value) => Number.isFinite(value))) {
       summary.unpricedRecords += 1
       continue
     }
-    summary.currency = rate?.currency ?? summary.currency
+    const currency = rate ? rate.currency : "USD"
+    if (summary.pricedRecords > 0 && summary.currency !== currency) {
+      mixed.add(key)
+      groups.delete(key)
+      continue
+    }
+    if (!Number.isFinite(summary.total + total)) {
+      summary.unpricedRecords += 1
+      continue
+    }
+    summary.currency = currency
     summary.input += input
     summary.output += output
     summary.cacheRead += cacheRead
@@ -154,8 +177,8 @@ export function estimateTokenCosts(
       addUnpriced(tokens)
       continue
     }
-    const cacheReadRate = rate ? 0 : catalog!.cacheRead
-    const cacheWriteRate = rate ? 0 : catalog!.cacheWrite
+    const cacheReadRate = catalog?.cacheReadKnown === false ? 0 : catalog?.cacheRead ?? 0
+    const cacheWriteRate = catalog?.cacheWriteKnown === false ? 0 : catalog?.cacheWrite ?? 0
     const inputRate = rate ? rate.inputPerMillion : catalog!.input
     const outputRate = rate ? rate.outputPerMillion : catalog!.output
     const amountUSD = (counts.input * inputRate + counts.output * outputRate +
@@ -194,7 +217,7 @@ export function estimateTokenCosts(
     seenSources.add(rate ? "config" : "catalog")
     sources.set(currency, seenSources)
     if (seenSources.size > 1) summary.source = "config+catalog"
-    if (rate && counts.cacheRead + counts.cacheWrite > 0) cacheUnpricedRecords += 1
+    if (hasUnpricedCache(counts, catalog)) cacheUnpricedRecords += 1
     byCurrency.set(currency, summary)
     if (rate) {
       const seen = usedRates.get(currency) ?? new Set<string>()
@@ -216,7 +239,7 @@ export function estimateTokenCosts(
     unpricedTokenPercentage: pricedTokens + unpricedTokens > 0
       ? 100 * (unpricedTokens / (pricedTokens + unpricedTokens)) : null,
     unknownTokenRecords,
-    // Records priced from a config rate: that rate prices no cache tokens.
+    // Priced records that used at least one cache dimension without a rate.
     cacheUnpricedRecords,
     currencies: [...byCurrency.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
     // The host's own USD total. Not added to the catalog estimate or to budgets.
@@ -277,13 +300,16 @@ export function positiveCatalogPrices(prices?: PriceTable): PriceTable {
   return table
 }
 
+function hasUnpricedCache(counts: NonNullable<TokenTelemetryRecord["counts"]>, price?: CatalogPrice): boolean {
+  return (counts.cacheRead > 0 && (price === undefined || price.cacheReadKnown === false)) ||
+    (counts.cacheWrite > 0 && (price === undefined || price.cacheWriteKnown === false))
+}
+
 function unknownCache(record: TokenTelemetryRecord, prices: PriceTable): boolean {
   const counts = record.counts
   if (!counts || !record.providerID || !record.modelID) return false
   const row = selectPrice(prices.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
-  if (!row) return false
-  return (counts.cacheRead > 0 && row.cacheReadKnown === false) ||
-    (counts.cacheWrite > 0 && row.cacheWriteKnown === false)
+  return row !== undefined && hasUnpricedCache(counts, row)
 }
 
 const incompleteCount = (record: TokenTelemetryRecord): boolean =>
@@ -304,7 +330,7 @@ export function frozenApiCost(record: TokenTelemetryRecord): FrozenApiCost | und
     const rows = positiveCatalogPrices(new Map([[key, snapshot.prices]])).get(key)
     if (rows) table.set(key, [...rows])
   }
-  const base = key ? estimateComponentCosts([record], [], table).get(key) : undefined
+  const base = key ? componentCosts([record], [], table, false).get(key) : undefined
   const priced = (base?.pricedRecords ?? 0) > 0
   const counts = record.counts
   const tokens = counts && Number.isSafeInteger(counts.input + counts.output) ? counts.input + counts.output : undefined

@@ -13,6 +13,7 @@ interface FakeNode {
   attributes?: Record<string, string>
   handlers?: Record<string, (event?: unknown) => void>
   setAttribute: (name: string, value: string) => void
+  getAttribute: (name: string) => string | null
   append: (...kids: FakeNode[]) => void
   replaceChildren: (...kids: FakeNode[]) => void
   addEventListener: (event: string, callback: () => void) => void
@@ -30,12 +31,14 @@ async function pageContext(extra: Record<string, unknown> = {}) {
   const node = (tag: string): FakeNode => ({
     tag, children: [], textContent: "", value: "", attributes: {}, handlers: {},
     setAttribute(name, value) { this.attributes![name] = value },
+    getAttribute(name) { return this.attributes![name] ?? null },
     append(...kids) { this.children.push(...kids) },
     replaceChildren(...kids) { this.children = kids },
     addEventListener(event, callback) { this.handlers![event] = callback },
     click() { this.handlers?.click?.() },
   })
-  const context = createContext({ ...extra, document: {
+  const context = createContext({ ...extra, setInterval() { return 0 }, document: {
+    addEventListener() {},
     createElement: node,
     querySelector(selector: string) {
       if (!nodes.has(selector)) nodes.set(selector, node(selector))
@@ -261,7 +264,11 @@ test("agents and agent categories reorder by dragging, and an agent dropped on a
   assert.equal(runInContext("draft.workTypes.bug", context), "a")
   const saved = JSON.parse(runInContext("JSON.stringify(editedOptions())", context))
   assert.equal(saved.agents.alpha, "a")
-  assert.equal(Object.hasOwn(saved, "categories"), false)
+  // Browser-only agent categories ("Work", "Home") must never reach the saved options; the routing
+  // `categories` map is a separate feature that show() always seeds as empty.
+  assert.deepEqual(saved.categories, {})
+  assert.equal(JSON.stringify(saved).includes("Work"), false)
+  assert.equal(JSON.stringify(saved).includes("Home"), false)
 })
 
 test("preferred models sort first inside their provider and the filter hides the rest", async () => {

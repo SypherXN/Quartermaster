@@ -19,6 +19,11 @@ const MIN = 60_000
 const DAY = 86_400_000
 const t0 = Date.now()
 
+/** A reading that carries a snapshot, so tests can read its clock without narrowing. */
+type UsageOk = Extract<UsageReadResult, { status: "ok" }>
+/** The slice of an agent-routing status window these tests read. */
+type StatusWindow = { apiValue?: QuotaApiValue }
+
 function usageAt(
   at: number,
   percent: number,
@@ -31,7 +36,7 @@ function usageAt(
     error?: string | null
     windows?: UsageWindow[]
   } = {},
-): UsageReadResult {
+): UsageOk {
   const sourceID = options.sourceID ?? "go"
   const windows = options.windows ?? [{
     name: "weekly",
@@ -138,7 +143,7 @@ const pointKeys = (map: Map<string, unknown>) =>
 async function record(
   history: QuotaHistory,
   estimates: QuotaEstimates,
-  usage: UsageReadResult,
+  usage: UsageOk,
   now = usage.snapshot.updatedAt,
 ): Promise<boolean> {
   estimates.observe(usage, now)
@@ -1519,7 +1524,7 @@ test("a real tracker proves only fully covered short samples, and RPC carries th
       measuredUSD: 1, measuredSince: t0, measuredComplete: true,
     }), commit() {} }),
   } as never)
-  const result = await fixture.client().quotaHistory({ kind: "windows", sourceID: "go", windowName: "weekly" })
+  const result = await fixture.client().quotaHistory({ kind: "windows", sourceID: "go", windowName: "weekly" }) as unknown as QuotaHistoryResult
   assert.equal(result.savedEstimate?.projectedFullUSD, 50)
   assert.deepEqual(result.savedMeasurement, {
     measuredUSD: 1, measuredSince: t0, measuredComplete: true,
@@ -2015,7 +2020,7 @@ test("a failed row, point or head write around a boundary retries onto exactly o
     const history = new QuotaHistory(storage, () => t0 + 30 * MIN)
     await rec(history, t0, 50)
     fail = true
-    await assert.rejects(rec(history, t0 + 10 * MIN, 20), undefined, failing)
+    await assert.rejects(rec(history, t0 + 10 * MIN, 20), () => true, failing)
     fail = false
     // The row is durable ahead of the point and the point ahead of the head.
     assert.equal(windowKeys(map).length, failing === "windows" ? 0 : 1, failing)
@@ -2735,8 +2740,8 @@ test("the router measures each Antigravity family from the mixed ledger, at chec
     current = reading(10)
     await routing.refresh()
     const open = (await routing.status()).sources[providerID].windows
-    assert.deepEqual(open.map((window) => window.apiValue?.measuredUSD), [20, 30])
-    assert.deepEqual(open.map((window) => window.apiValue?.family), ["gemini", "claude_gpt"])
+    assert.deepEqual(open.map((window: StatusWindow) => window.apiValue?.measuredUSD), [20, 30])
+    assert.deepEqual(open.map((window: StatusWindow) => window.apiValue?.family), ["gemini", "claude_gpt"])
     assert.equal(open[0].apiValue?.projectedFullUSD, 100, "the marked projection still works")
 
     await t.test("same-clock upgrade checkpoints new attribution without rewriting legacy points", async () => {
@@ -2755,8 +2760,8 @@ test("the router measures each Antigravity family from the mixed ledger, at chec
       assert.ok(restarted)
       try {
         const windows = (await restarted.status()).sources[providerID].windows
-        assert.deepEqual(windows.map((window) => window.apiValue?.measuredUSD), [20, 30])
-        assert.deepEqual(windows.map((window) => window.apiValue?.reason), [VALUE_REASON_RESTARTED, VALUE_REASON_RESTARTED])
+        assert.deepEqual(windows.map((window: StatusWindow) => window.apiValue?.measuredUSD), [20, 30])
+        assert.deepEqual(windows.map((window: StatusWindow) => window.apiValue?.reason), [VALUE_REASON_RESTARTED, VALUE_REASON_RESTARTED])
         for (const [index, { headKey, pointKey, point }] of frozen.entries()) {
           const head = upgraded.map.get(headKey) as { currentValue?: QuotaApiValue; latestEstimate?: QuotaApiValue }
           assert.equal(head.currentValue?.family, ["gemini", "claude_gpt"][index])

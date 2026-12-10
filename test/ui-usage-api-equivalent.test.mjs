@@ -231,8 +231,9 @@ test("static wiring and quota spacing preserved", async () => {
   assert.match(page, /API equivalent prices each recorded step at the API price recorded for it/)
   assert.match(page, /no historical backfill/)
   const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
-  assert.match(style, /#quota-providers,#quota-estimates\{margin-top:24px\}/)
-  assert.match(style, /#quota-panel-estimates \.note\{margin-top:26px\}/)
+  assert.match(style, /#quota-providers,#quota-estimates,#quota-efficiency\{margin-top:24px\}/)
+  // 3d01fe6 trimmed the estimates pane's .note blocks; no element needs that rule, so it must not linger.
+  assert.doesNotMatch(style, /#quota-panel-estimates \.note/)
 })
 
 test("usage tab rendering makes no network calls", async () => {

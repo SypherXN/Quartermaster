@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { CategoryDef, ModelRef, PlanOrder } from "./config.ts"
+import type { CategoryDef, ModelRef } from "./config.ts"
 import { modelMatchesFamily } from "./quota-estimates.ts"
 
 /** The provider window that decides urgency for one model. */
@@ -76,11 +76,6 @@ function familyPlace(model: ModelRef, providerPriority: readonly string[]): numb
   return undefined
 }
 
-/** A PlanOrder backed by whatever quota the caller can see right now. */
-export function categoryOrder(clock: QuotaLookup): PlanOrder {
-  return (category) => orderCategory(category, clock)
-}
-
 /** How fast a provider's tightest window lets this model spend: percent per minute. */
 export type QuotaPace = (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined
 
@@ -121,11 +116,6 @@ function orderByPace(category: CategoryDef, pace: QuotaPace, strategy: "pace" | 
     .map(({ model }) => model)
 }
 
-/** A PlanOrder that ranks a category by sustainable pace. */
-export function paceCategoryOrder(pace: QuotaPace): PlanOrder {
-  return (category) => orderCategoryByPace(category, pace)
-}
-
 /**
  * One provider's uniform draw from [0,1) for a seed. SHA-256 keeps it stable
  * across processes, so a restarted router repeats the same assignment instead
@@ -147,8 +137,9 @@ export function providerDraw(seed: string, providerID: string): number {
  * line, not the raw percentage.
  */
 export function weightedProviderScore(seed: string, providerID: string, weight: number | undefined): number {
-  if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) return Number.POSITIVE_INFINITY
-  return -Math.log(providerDraw(seed, providerID)) / weight
+  const valid = validWeight(weight)
+  if (valid === undefined) return Number.POSITIVE_INFINITY
+  return -Math.log(providerDraw(seed, providerID)) / valid
 }
 
 /**
@@ -235,15 +226,27 @@ function orderCategoryByProviderWeight(
     else groups.set(key, { members: [model], index: groups.size })
   }
   return [...groups]
-    .map(([key, group]) => ({
-      key,
-      providerID: group.members[0]!.providerID,
-      members: group.members,
-      index: group.index,
-      // One group races once, on its strongest member: a group carrying a
-      // preferred model must not be penalised by the one written below it.
-      score: weightedProviderScore(seed, key, strongest(group.members.map(weight))),
-    }))
+    .map(([key, group]) => {
+      const weighted = group.members.map((model) => ({ model, weight: validWeight(weight(model)) }))
+      // In weighted-priority, emit members in descending resolved-weight order
+      // (preserving declared order on ties) so the model emitted first matches
+      // the strongest weight that scored the group.
+      const members = by === "weighted-priority"
+        ? weighted
+            .slice()
+            .sort((left, right) => (right.weight ?? 0) - (left.weight ?? 0))
+            .map((entry) => entry.model)
+        : group.members
+      return {
+        key,
+        providerID: group.members[0]!.providerID,
+        members,
+        index: group.index,
+        // One group races once, on its strongest member: a group carrying a
+        // preferred model must not be penalised by the one written below it.
+        score: weightedProviderScore(seed, key, strongest(weighted.map((entry) => entry.weight))),
+      }
+    })
     .sort((left, right) => {
       if (left.score !== right.score) return left.score < right.score ? -1 : 1
       const byPath = (path.get(left.key) ?? path.get(left.providerID) ?? far) -
@@ -253,11 +256,15 @@ function orderCategoryByProviderWeight(
     .flatMap((entry) => entry.members)
 }
 
+function validWeight(weight: number | undefined): number | undefined {
+  return typeof weight === "number" && Number.isFinite(weight) && weight > 0 ? weight : undefined
+}
+
 function strongest(weights: readonly (number | undefined)[]): number | undefined {
   let best: number | undefined
   for (const weight of weights) {
-    if (typeof weight !== "number" || !Number.isFinite(weight) || weight <= 0) continue
-    if (best === undefined || weight > best) best = weight
+    const valid = validWeight(weight)
+    if (valid !== undefined && (best === undefined || valid > best)) best = valid
   }
   return best
 }

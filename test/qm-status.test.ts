@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { resolve } from "node:path"
 import test, { mock } from "node:test"
 import { registerAgentRouting } from "../src/agent-routing.ts"
 import { parseConfig } from "../src/config.ts"
@@ -180,7 +181,7 @@ test("qm-status reuses offline health and injected availability without probing 
 })
 
 test("a re-keyed project is confirmed by directory so its routed requests are admitted", async () => {
-  const directory = "C:\\Users\\mattg\\projects\\AionTools"
+  const directory = resolve("fixtures", "AionTools")
   const fixture = await install("new-project", new Map(), undefined, directory)
   try {
     fixture.sessions.set("rekeyed", {
@@ -198,10 +199,10 @@ test("a re-keyed project is confirmed by directory so its routed requests are ad
 })
 
 test("a session from another directory is still rejected before provider dispatch", async () => {
-  const fixture = await install("new-project", new Map(), undefined, "C:\\Users\\mattg\\projects\\AionTools")
+  const fixture = await install("new-project", new Map(), undefined, resolve("fixtures", "AionTools"))
   try {
     fixture.sessions.set("elsewhere", {
-      projectID: "old-project", agent: "reviewer", location: { directory: "C:\\Users\\mattg\\projects\\Other" },
+      projectID: "old-project", agent: "reviewer", location: { directory: resolve("fixtures", "Other") },
     })
     const elsewhere = await fixture.diagnose("elsewhere")
     assert.equal(elsewhere.session.scope, "mismatch")

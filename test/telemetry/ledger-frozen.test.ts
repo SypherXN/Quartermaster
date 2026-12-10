@@ -179,6 +179,33 @@ test("freezes the first API price across a family upgrade, duplicates and restar
   assert.equal(snap.records.find((row) => row.hostEventID === "legacy")?.apiPrice, undefined)
 })
 
+test("a replay under a corrected model re-prices before the fold", async () => {
+  const storage = new MemoryStorage()
+  let clock = 0
+  const prices: Record<string, CatalogPrice[]> = { "gpt-6-luna": priceA, "gpt-6-luna-b": priceB }
+  const ledger = new TokenLedger(storage as unknown as StorageDomain, {
+    now: () => clock, retentionMs: 50, apiPrice: async (_providerID, modelID) => prices[modelID],
+  })
+  const original = record("a", 10)
+  await ledger.ingest(original)
+
+  // The corrected event arrives before the raw row leaves the window.
+  await ledger.ingest({ ...original, modelID: "gpt-6-luna-b" })
+
+  let snap = await ledger.snapshot()
+  assert.equal(snap.records.length, 1)
+  assert.equal(snap.records[0].modelID, "gpt-6-luna-b")
+  assert.equal(snap.records[0].apiPrice?.prices[0].input, 10, "follows the corrected model's table")
+  assert.equal(snap.records[0].counts?.input, 1_000_000, "replay does not double count tokens")
+
+  clock = DAY + 1
+  snap = await ledger.snapshot()
+  assert.equal(snap.records.length, 0)
+  assert.equal(snap.lifetime.reduce((sum, row) => sum + row.records, 0), 1)
+  assert.equal(snap.lifetime.reduce((sum, row) => sum + (row.apiCost?.total ?? 0), 0), 10,
+    "lifetime is costed at the corrected model's rate")
+})
+
 test("folds frozen costs into lifetime once, tombstones replay, and report uses the archived total", async () => {
   const storage = new MemoryStorage()
   let clock = 0

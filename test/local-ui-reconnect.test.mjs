@@ -126,3 +126,25 @@ test("local UI refuses a rediscovered endpoint whose identity probe is malformed
   assert.equal(response.status, 409)
   assert.deepEqual(paths, ["/api/info"], "a listener without a numeric pid is never adopted")
 })
+
+test("local UI refuses a rediscovered endpoint whose /api/info redirects", async (t) => {
+  const dead = await rejectedHost(t)
+  const live = await workingHost(t)
+  const paths = []
+  const redirector = createServer((request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname
+    paths.push(path)
+    response.writeHead(302, { location: `${live.url}${path}` })
+    response.end()
+  })
+  const redirectorURL = await listen(redirector)
+  t.after(() => new Promise((done) => redirector.close(done)))
+  const origin = await gateway(t, {
+    resolveEndpoint: async () => dead.endpoint,
+    rediscover: async () => ({ url: redirectorURL }),
+  })
+
+  const response = await fetch(`${origin}/api/options`, { headers: headers(origin) })
+  assert.equal(response.status, 409)
+  assert.deepEqual(paths, ["/api/info"], "a 302 redirect from /api/info is rejected")
+})

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { createServer, type RequestListener, type Server } from "node:http"
 import test from "node:test"
 import type { ModelRef } from "../src/config.ts"
-import { applyLocalHealth, LocalHealth } from "../src/local-health.ts"
+import { applyLocalHealth, lastLoopbackDetail, LocalHealth } from "../src/local-health.ts"
 import { modelKey, selectModel, type ModelEligibility } from "../src/select.ts"
 
 async function listen(handler: RequestListener) {
@@ -77,6 +77,30 @@ test("a timed-out configured endpoint is marked offline", async (t) => {
   const health = new LocalHealth({ local: pending.url }, 25)
   assert.equal(await health.check("local"), "offline")
   assert.equal(requests, 1)
+})
+
+test("raw loopback probes parse a split status", async (t) => {
+  const stub = await listen((_request, response) => {
+    const socket = response.socket!
+    socket.write("HTTP/1.")
+    setImmediate(() => socket.end("1 200 OK\r\n\r\n"))
+  })
+  t.after(() => close(stub.server))
+  assert.equal(await new LocalHealth({ local: stub.url }, 1000).check("local"), "online")
+})
+
+test("raw loopback probes settle on incomplete EOF", async (t) => {
+  const stub = await listen((_request, response) => response.socket!.end("HTTP/1."))
+  t.after(() => close(stub.server))
+  assert.equal(await new LocalHealth({ local: stub.url }, 1000).check("local"), "offline")
+  assert.match(lastLoopbackDetail, /ended before a status|closed before a status/)
+})
+
+test("raw loopback probes stop at 8 KiB without a status", async (t) => {
+  const stub = await listen((_request, response) => response.socket!.write(`${"x".repeat(8192)}HTTP/1.1 200 OK\r\n\r\n`))
+  t.after(() => close(stub.server))
+  assert.equal(await new LocalHealth({ local: stub.url }, 1000).check("local"), "offline")
+  assert.match(lastLoopbackDetail, /exceeded 8192 bytes/)
 })
 
 test("toString is probed only when explicitly configured", async () => {

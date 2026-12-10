@@ -663,7 +663,7 @@ test("derives quota prices for the six verified equivalents without changing rep
   assert.equal(quota.has("opencode/gpt-6-luna"), true)
   const snapshot = snapshotFromModels(models)
   assert.equal(snapshot.prices.has("openai/gpt-6-luna"), false)
-  assert.equal(snapshot.quotaPrices.has("openai/gpt-6-luna"), true)
+  assert.equal(snapshot.quotaPrices?.has("openai/gpt-6-luna"), true)
   // Cache metadata and context tiers survive the copy.
   assert.deepEqual(quota.get("opencode/gpt-6.1-sol")?.[0], direct.get("opencode/gpt-6.1-sol")?.[0])
   assert.equal(quota.get("opencode/gpt-6.1-sol")?.[0].tierSize, 200_000)
@@ -908,7 +908,7 @@ test("prices opencode jev-1.13 from the opencode host catalog and freezes that s
   }]
   // An unrelated API-vendor price must not replace the opencode host price.
   const decoy: ModelsDevPrices = {
-    openai: new Map([["jev-1.13", [catalogRow(999, 999)]]]),
+    openai: new Map([["jev-1.13", [{ tierSize: null, input: 999, output: 999, cacheRead: 999, cacheWrite: 999 }]]]),
     anthropicByName: new Map(),
   }
   const quota = quotaPricesFromModels(models, decoy)
@@ -1567,4 +1567,316 @@ test("recovery does not double-count dollars the live buffer still holds", async
   })
   const value = await valueAt(tracker, t0 + 20 * MIN, 30, prices)
   assert.equal(value?.measuredUSD, 10, "the buffer record is counted once, not twice")
+})
+
+test("recovery preserves carried measured spend alongside a buffered segment without double-counting or cross-family attribution", async () => {
+  const config = parseConfig({
+    usageSources: { "google-agy-acp": "antigravity", openai: "codex" },
+    tokenRates: [
+      { providerID: "google-agy-acp", modelID: "gemini-4-neon-high", inputPerMillion: 10, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+      { providerID: "google-agy-acp", modelID: "claude-opus-5-5", inputPerMillion: 20, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+      { providerID: "openai", modelID: "gpt-5.4", inputPerMillion: 10, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+    ],
+  })
+  const tracker = new QuotaValueTracker(config)
+  const prices = new Map()
+  const t1 = t0 + 30 * MIN
+  const t2 = t1 + 10 * MIN
+  const t3 = t2 + 10 * MIN
+
+  const multiUsage = (at: number, geminiPct: number, claudePct: number, codexPct: number): UsageReadResult => ({
+    status: "ok",
+    snapshot: {
+      updatedAt: at,
+      sources: {
+        go: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        cursor: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        antigravity: {
+          authenticated: true,
+          checkedAt: at,
+          stale: false,
+          error: null,
+          nextAvailableAt: null,
+          availability: "available",
+          windows: [
+            { name: "gemini_weekly", usedPercent: geminiPct, state: "ok", resetsAt: null },
+            { name: "claude_gpt_weekly", usedPercent: claudePct, state: "ok", resetsAt: null },
+          ],
+        },
+        codex: {
+          authenticated: true,
+          checkedAt: at,
+          stale: false,
+          error: null,
+          nextAvailableAt: null,
+          availability: "available",
+          windows: [{ name: "weekly", usedPercent: codexPct, state: "ok", resetsAt: null }],
+        },
+      },
+    },
+  })
+
+  // Anchor all three series at t0.
+  const p0 = await tracker.prepare(multiUsage(t0, 10, 10, 10), t0, prices)
+  p0?.valueFor("antigravity", "gemini_weekly", t0)?.commit()
+  p0?.valueFor("antigravity", "claude_gpt_weekly", t0)?.commit()
+  p0?.valueFor("codex", "weekly", t0)?.commit()
+
+  // Segment 1 (t0..t1): gemini spends $5, then a gap re-anchors at t1 carrying $5.
+  tracker.addTokenRecord(tokenRecord("g-s1", t0 + 5 * MIN, 500_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  const p1 = await tracker.prepare(multiUsage(t1, 15, 10, 10), t1, prices)
+  const g1 = p1?.valueFor("antigravity", "gemini_weekly", t1)
+  g1?.commit()
+  p1?.valueFor("antigravity", "claude_gpt_weekly", t1)?.commit()
+  p1?.valueFor("codex", "weekly", t1)?.commit()
+  assert.equal(g1?.apiValue.measuredUSD, 5)
+  assert.equal(g1?.apiValue.trackingSince, t1)
+
+  // Segment 2 (t1..t2): gemini spends $3 (buffered) and codex spends $10 (buffered); claude has $0 in buffer.
+  tracker.addTokenRecord(tokenRecord("g-s2", t1 + 5 * MIN, 300_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  tracker.addTokenRecord(tokenRecord("x-s2", t1 + 7 * MIN, 1_000_000, 0, { providerID: "openai", modelID: "gpt-5.4" }))
+
+  const geminiRecovered: QuotaApiValue = {
+    family: "gemini",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: 3, measuredUSD: 8, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 2,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+  // claude_gpt_weekly has carried spend ($7) and no buffered claude records in (t1, t2],
+  // even though gemini and codex records exist in the buffer during (t1, t2].
+  const claudeRecovered: QuotaApiValue = {
+    family: "claude_gpt",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: null, measuredUSD: 7, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 1,
+    records: 0, pricedRecords: 0, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+
+  const p2 = await tracker.prepare(multiUsage(t2, 17, 11, 20), t2, prices)
+  p2?.recover("antigravity", "gemini_weekly", {
+    percent: 17, observedAt: t2, resetsAt: null, state: "ok", apiValue: geminiRecovered,
+  })
+  p2?.recover("antigravity", "claude_gpt_weekly", {
+    percent: 11, observedAt: t2, resetsAt: null, state: "ok", apiValue: claudeRecovered,
+  })
+  p2?.valueFor("codex", "weekly", t2)?.commit()
+
+  // New work after recovery: gemini +$2, claude +$4, codex +$1.
+  tracker.addTokenRecord(tokenRecord("g-s3", t2 + 5 * MIN, 200_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  tracker.addTokenRecord(tokenRecord("c-s3", t2 + 6 * MIN, 200_000, 0, { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }))
+  tracker.addTokenRecord(tokenRecord("x-s3", t2 + 7 * MIN, 100_000, 0, { providerID: "openai", modelID: "gpt-5.4" }))
+
+  const p3 = await tracker.prepare(multiUsage(t3, 20, 15, 25), t3, prices)
+  const g3 = p3?.valueFor("antigravity", "gemini_weekly", t3)
+  const c3 = p3?.valueFor("antigravity", "claude_gpt_weekly", t3)
+  const x3 = p3?.valueFor("codex", "weekly", t3)
+  g3?.commit()
+  c3?.commit()
+  x3?.commit()
+
+  assert.equal(g3?.apiValue.observedUSD, 5, "gemini segment sums only buffered $3 + new $2")
+  assert.equal(g3?.apiValue.measuredUSD, 10, "gemini keeps carried $5 + buffered $3 + new $2 without double-counting")
+  assert.equal(g3?.apiValue.measuredSince, t0)
+  assert.equal(g3?.apiValue.measuredComplete, false)
+
+  assert.equal(c3?.apiValue.observedUSD, 4, "claude segment counts only its own $4")
+  assert.equal(c3?.apiValue.measuredUSD, 11, "claude keeps carried $7 despite gemini/codex records in the same interval")
+  assert.equal(c3?.apiValue.measuredSince, t0)
+
+  assert.equal(x3?.apiValue.observedUSD, 11, "codex counts only its own $10 + $1")
+  assert.equal(x3?.apiValue.measuredUSD, 11)
+})
+
+test("recovery followed by changed prices reanchors on the frozen subtotal without drift or cross-family attribution", async () => {
+  const config = parseConfig({
+    usageSources: { "google-agy-acp": "antigravity" },
+  })
+  const tracker = new QuotaValueTracker(config)
+  const oldPrices: PriceTable = new Map([
+    ["google-agy-acp/gemini-4-neon-high", [{ tierSize: null, input: 10, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadKnown: true, cacheWriteKnown: true }]],
+    ["google-agy-acp/claude-opus-5-5", [{ tierSize: null, input: 20, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadKnown: true, cacheWriteKnown: true }]],
+  ])
+  const newPrices: PriceTable = new Map([
+    ["google-agy-acp/gemini-4-neon-high", [{ tierSize: null, input: 20, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadKnown: true, cacheWriteKnown: true }]],
+    ["google-agy-acp/claude-opus-5-5", [{ tierSize: null, input: 20, output: 0, cacheRead: 0, cacheWrite: 0, cacheReadKnown: true, cacheWriteKnown: true }]],
+  ])
+  const t1 = t0 + 30 * MIN
+  const t2 = t1 + 10 * MIN
+  const t3 = t2 + 10 * MIN
+  const t4 = t3 + 10 * MIN
+
+  const agyUsage = (at: number, geminiPct: number, claudePct: number): UsageReadResult => ({
+    status: "ok",
+    snapshot: {
+      updatedAt: at,
+      sources: {
+        go: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        codex: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        cursor: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        antigravity: {
+          authenticated: true,
+          checkedAt: at,
+          stale: false,
+          error: null,
+          nextAvailableAt: null,
+          availability: "available",
+          windows: [
+            { name: "gemini_weekly", usedPercent: geminiPct, state: "ok", resetsAt: null },
+            { name: "claude_gpt_weekly", usedPercent: claudePct, state: "ok", resetsAt: null },
+          ],
+        },
+      },
+    },
+  })
+
+  const p0 = await tracker.prepare(agyUsage(t0, 10, 10), t0, oldPrices)
+  p0?.valueFor("antigravity", "gemini_weekly", t0)?.commit()
+  p0?.valueFor("antigravity", "claude_gpt_weekly", t0)?.commit()
+
+  // Segment 1 (t0..t1): gemini spends $5 under oldPrices, then gap reanchors at t1.
+  tracker.addTokenRecord(tokenRecord("gp-s1", t0 + 5 * MIN, 500_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  const p1 = await tracker.prepare(agyUsage(t1, 15, 10), t1, oldPrices)
+  p1?.valueFor("antigravity", "gemini_weekly", t1)?.commit()
+  p1?.valueFor("antigravity", "claude_gpt_weekly", t1)?.commit()
+
+  // Segment 2 (t1..t2): gemini spends $3 and claude spends $4 under oldPrices (still in buffer).
+  tracker.addTokenRecord(tokenRecord("gp-s2", t1 + 5 * MIN, 300_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  tracker.addTokenRecord(tokenRecord("cp-s2", t1 + 6 * MIN, 200_000, 0, { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }))
+
+  const geminiRecovered: QuotaApiValue = {
+    family: "gemini",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: 3, measuredUSD: 8, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 2,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+  const claudeRecovered: QuotaApiValue = {
+    family: "claude_gpt",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: 4, measuredUSD: 4, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 2,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+
+  // Newly eligible spend in (t2, t3] under newPrices: gemini +$2 (100k @ $20/M), claude +$2 (100k @ $20/M).
+  tracker.addTokenRecord(tokenRecord("gp-s3", t2 + 5 * MIN, 100_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  tracker.addTokenRecord(tokenRecord("cp-s3", t2 + 6 * MIN, 100_000, 0, { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }))
+
+  // Recover while preparing with newPrices (simulating repairHead + append across a price change).
+  const p3 = await tracker.prepare(agyUsage(t3, 20, 14), t3, newPrices)
+  p3?.recover("antigravity", "gemini_weekly", {
+    percent: 17, observedAt: t2, resetsAt: null, state: "ok", apiValue: geminiRecovered,
+  })
+  p3?.recover("antigravity", "claude_gpt_weekly", {
+    percent: 12, observedAt: t2, resetsAt: null, state: "ok", apiValue: claudeRecovered,
+  })
+  const g3 = p3?.valueFor("antigravity", "gemini_weekly", t3)
+  const c3 = p3?.valueFor("antigravity", "claude_gpt_weekly", t3)
+  g3?.commit()
+  c3?.commit()
+
+  assert.equal(g3?.apiValue.reason, VALUE_REASON_BASIS)
+  assert.equal(g3?.apiValue.measuredUSD, 10, "gemini keeps frozen $8 + newly eligible $2 despite repriced buffer")
+  assert.equal(g3?.apiValue.measuredSince, t0)
+  assert.equal(c3?.apiValue.reason, VALUE_REASON_BASIS)
+  assert.equal(c3?.apiValue.measuredUSD, 6, "claude keeps frozen $4 + newly eligible $2 without cross-family bleed")
+
+  // Next segment under newPrices: gemini +$1 (50k @ $20/M).
+  tracker.addTokenRecord(tokenRecord("gp-s4", t3 + 5 * MIN, 50_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  const p4 = await tracker.prepare(agyUsage(t4, 21, 14), t4, newPrices)
+  const g4 = p4?.valueFor("antigravity", "gemini_weekly", t4)
+  g4?.commit()
+  assert.equal(g4?.apiValue.observedUSD, 1)
+  assert.equal(g4?.apiValue.measuredUSD, 11)
+})
+
+test("recovery with missing segment buffer followed by reanchor does not double-count observedUSD", async () => {
+  const config = parseConfig({
+    usageSources: { "google-agy-acp": "antigravity" },
+    tokenRates: [
+      { providerID: "google-agy-acp", modelID: "gemini-4-neon-high", inputPerMillion: 10, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+      { providerID: "google-agy-acp", modelID: "claude-opus-5-5", inputPerMillion: 20, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 },
+    ],
+  })
+  const tracker = new QuotaValueTracker(config)
+  const prices = new Map()
+  const t1 = t0 + 10 * MIN
+  const t2 = t1 + 10 * MIN
+  const t3 = t2 + 30 * MIN
+
+  const agyUsage = (at: number, geminiPct: number, claudePct: number): UsageReadResult => ({
+    status: "ok",
+    snapshot: {
+      updatedAt: at,
+      sources: {
+        go: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        codex: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        cursor: { authenticated: true, checkedAt: at, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" },
+        antigravity: {
+          authenticated: true,
+          checkedAt: at,
+          stale: false,
+          error: null,
+          nextAvailableAt: null,
+          availability: "available",
+          windows: [
+            { name: "gemini_weekly", usedPercent: geminiPct, state: "ok", resetsAt: null },
+            { name: "claude_gpt_weekly", usedPercent: claudePct, state: "ok", resetsAt: null },
+          ],
+        },
+      },
+    },
+  })
+
+  const p0 = await tracker.prepare(agyUsage(t0, 10, 10), t0, prices)
+  p0?.valueFor("antigravity", "gemini_weekly", t0)?.commit()
+  p0?.valueFor("antigravity", "claude_gpt_weekly", t0)?.commit()
+
+  // Recover at t2 with truncated/missing buffer for (t1, t2], so bufferedUSD = 0.
+  const geminiRecovered: QuotaApiValue = {
+    family: "gemini",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: 3, measuredUSD: 8, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 2,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+  const claudeRecovered: QuotaApiValue = {
+    family: "claude_gpt",
+    currency: "USD", basis: "api-equivalent-not-billed",
+    observedUSD: 2, measuredUSD: 5, measuredSince: t0, measuredComplete: false,
+    projectedFullUSD: null, projectionStatus: "unavailable", reason: VALUE_REASON_RESTARTED,
+    trackingSince: t1, observedAt: t2, spanMs: t2 - t1, quotaDeltaPercent: 1,
+    records: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false,
+  }
+
+  const p2 = await tracker.prepare(agyUsage(t2, 17, 11), t2, prices)
+  p2?.recover("antigravity", "gemini_weekly", {
+    percent: 17, observedAt: t2, resetsAt: null, state: "ok", apiValue: geminiRecovered,
+  })
+  p2?.recover("antigravity", "claude_gpt_weekly", {
+    percent: 11, observedAt: t2, resetsAt: null, state: "ok", apiValue: claudeRecovered,
+  })
+
+  // Gap reanchor at t3 with newly eligible spend: gemini +$2, claude +$4.
+  tracker.addTokenRecord(tokenRecord("gm-gap", t2 + 5 * MIN, 200_000, 0, { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }))
+  tracker.addTokenRecord(tokenRecord("cm-gap", t2 + 6 * MIN, 200_000, 0, { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }))
+
+  const p3 = await tracker.prepare(agyUsage(t3, 20, 15), t3, prices)
+  const g3 = p3?.valueFor("antigravity", "gemini_weekly", t3)
+  const c3 = p3?.valueFor("antigravity", "claude_gpt_weekly", t3)
+  g3?.commit()
+  c3?.commit()
+
+  assert.equal(g3?.apiValue.reason, VALUE_REASON_GAP)
+  assert.equal(g3?.apiValue.measuredUSD, 10, "gemini keeps frozen $8 + newly eligible $2 without double-counting observedUSD")
+  assert.equal(g3?.apiValue.measuredSince, t0)
+  assert.equal(c3?.apiValue.reason, VALUE_REASON_GAP)
+  assert.equal(c3?.apiValue.measuredUSD, 9, "claude keeps frozen $5 + newly eligible $4 without double-counting or cross-family bleed")
+  assert.equal(c3?.apiValue.measuredSince, t0)
 })

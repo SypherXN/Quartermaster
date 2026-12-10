@@ -93,10 +93,14 @@ test("installed files supply opr-jev when loopback provenance cannot authenticat
     const config = parseConfig({})
     Object.assign(config, loaded.config)
     const state = await ModuleCooldowns.load(config, { get: async () => undefined, set: async () => {} }, "project", () => 1_000)
+    // The installed project file's models were adopted: the "-free" model is held to the next UTC midnight
+    // (e1d9f02) rather than its 900000 ms cooldownMs, and the paid model keeps the configured 300000 ms.
     const accepted = await state.report({ module: "opr-jev", providerID: "opencode", modelID: "jev-1.13-free", reason: "rate-limit" })
     assert.equal(accepted.accepted, true)
-    if (accepted.accepted) assert.equal(accepted.blockedUntil, 1_000 + 900_000)
-    assert.equal((await state.report({ module: "opr-jev", providerID: "opencode", modelID: "jev-1.13", reason: "rate-limit" })).accepted, true)
+    if (accepted.accepted) assert.equal(accepted.blockedUntil, 86_400_000)
+    const paidReport = await state.report({ module: "opr-jev", providerID: "opencode", modelID: "jev-1.13", reason: "rate-limit" })
+    assert.equal(paidReport.accepted, true)
+    if (paidReport.accepted) assert.equal(paidReport.blockedUntil, 1_000 + 300_000)
     assert.deepEqual(await state.report({ module: "opr-jev", providerID: "opencode", modelID: "global-only", reason: "rate-limit" }), { accepted: false, reason: "unknown-model" })
     const globalOnly = await readProjectQuartermasterOptions(nested, (directory) => readInstalledConfiguration(directory, { ...env, OPENCODE_DISABLE_PROJECT_CONFIG: "1" }))
     assert.equal(globalOnly.config.modules?.["opr-jev"].models[0].modelID, "global-only")

@@ -104,6 +104,78 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
   res.end(typeof body === "string" ? body : JSON.stringify(body))
 }
 
+const REQUEST_BODY_LIMIT = 100_000
+const REQUEST_BODY_DEADLINE_MS = 10_000
+
+// Collects a small request body event by event under one wall-clock deadline.
+// Settles exactly once with { status: "ok", body } | "too-large" | "timeout" |
+// "aborted"; it never rejects and never destroys the request or its socket. Only
+// the request's own "end" is a successful read: a close alone is an abort, even
+// when the peer sent everything it promised.
+function collectRequestBody(req) {
+  return new Promise((settle) => {
+    const chunks = []
+    let size = 0
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      req.off("data", onData)
+      req.off("end", onEnd)
+      req.off("error", onAborted)
+      req.off("close", onClose)
+      // Late data and a late error must not become an unhandled event.
+      if (result.status !== "ok") {
+        req.on("error", () => {})
+        req.resume()
+      }
+      settle(result)
+    }
+    const onData = (chunk) => {
+      size += chunk.length
+      if (size > REQUEST_BODY_LIMIT) return finish({ status: "too-large" })
+      chunks.push(chunk)
+    }
+    const onEnd = () => finish({ status: "ok", body: Buffer.concat(chunks) })
+    const onAborted = () => finish({ status: "aborted" })
+    const onClose = () => finish({ status: "aborted" })
+    const timer = setTimeout(() => finish({ status: "timeout" }), REQUEST_BODY_DEADLINE_MS)
+    req.on("data", onData)
+    req.once("end", onEnd)
+    req.once("error", onAborted)
+    req.once("close", onClose)
+  })
+}
+
+// Answers a failed body read. A stalled or broken body will never finish, so that
+// connection is asked to close after the response. An oversized body is still
+// draining: the 413 goes out first and the connection is cut one deadline after the
+// response finished, never before it is written (a reset there would lose the 413).
+// A body that ends on its own is left alone, and a response that never finishes
+// (the client is already gone) arms nothing.
+function sendBodyFailure(req, res, result, tooLargeMessage) {
+  if (res.writableEnded || res.headersSent || res.destroyed) return
+  if (result.status === "too-large") {
+    if (!req.complete && !req.destroyed && !req.readableEnded) {
+      res.once("finish", () => {
+        if (req.complete || req.destroyed || req.readableEnded) return
+        const grace = setTimeout(() => {
+          if (!req.complete && !req.destroyed) req.destroy()
+        }, REQUEST_BODY_DEADLINE_MS)
+        grace.unref?.()
+        const cancel = () => clearTimeout(grace)
+        req.once("end", cancel)
+        req.once("close", cancel)
+      })
+    }
+    return send(res, 413, { error: tooLargeMessage })
+  }
+  res.setHeader("connection", "close")
+  if (result.status === "timeout") return send(res, 408, { error: "request body timed out" })
+  send(res, 400, { error: "request body aborted" })
+}
+
 async function readLimited(response) {
   const reader = response.body?.getReader()
   if (!reader) throw new Error("empty")
@@ -187,9 +259,10 @@ async function endpointAccepts(endpoint) {
     const origin = checkedOrigin(endpoint.url)
     const response = await fetch(new URL("/api/info", origin), {
       headers: { ...Service.headers(endpoint), accept: "application/json" },
+      redirect: "error",
       signal: AbortSignal.timeout(1_500),
     })
-    if (!response.ok) return false
+    if (!response.ok || response.redirected || response.type === "opaqueredirect" || response.type === "opaque") return false
     const info = await response.json()
     return typeof info?.pid === "number"
   } catch {
@@ -763,26 +836,24 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
   }
   // A second confirmation for a prune that would drop most of what is stored. It
   // never stands alone: the RPC still gets its own `confirm: "delete-unlisted"`.
+  // Resolves { confirmed } for a body that was read in full, and { failure } for one
+  // that was oversized, stalled or broken, so the caller refuses before touching the
+  // inventory or the ledger. An empty body or invalid JSON still confirms nothing and
+  // is not a failure, exactly as before.
   async function dropMostConfirmed(req) {
-    const chunks = []
-    let size = 0
-    for await (const chunk of req) {
-      size += chunk.length
-      // An oversized body confirms nothing; drain it so the socket stays usable.
-      if (size > 100_000) { req.resume(); return false }
-      chunks.push(chunk)
-    }
-    if (!chunks.length) return false
+    const received = await collectRequestBody(req)
+    if (received.status !== "ok") return { failure: received }
+    if (!received.body.length) return { confirmed: false }
     try {
-      return JSON.parse(Buffer.concat(chunks).toString())?.dropMost === true
+      return { confirmed: JSON.parse(received.body.toString())?.dropMost === true }
     } catch {
-      return false
+      return { confirmed: false }
     }
   }
 
   let server
   let lastAvailability
-  server = createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     const address = req.socket.remoteAddress === "::ffff:127.0.0.1" ? "127.0.0.1" : req.socket.remoteAddress
     if (address !== "127.0.0.1" || isIP(address) !== 4) return send(res, 403, { error: "local requests only" })
     const listeningPort = server.address()?.port ?? port
@@ -792,6 +863,12 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (req.headers.host !== host || (req.headers.origin && req.headers.origin !== `http://${host}`) ||
       (site && site !== "same-origin" && !topLevelPage))
       return send(res, 403, { error: "same-origin requests only" })
+    let requestUrl
+    try {
+      requestUrl = new URL(req.url ?? "/", "http://127.0.0.1")
+    } catch {
+      return send(res, 400, { error: "bad request" })
+    }
 
     if (req.method === "GET" && req.url === "/") {
       try {
@@ -817,15 +894,13 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       return
     }
     if (req.method === "POST" && req.url === "/api/options") {
+      const received = await collectRequestBody(req)
+      if (received.status !== "ok") {
+        sendBodyFailure(req, res, received, "options are too large")
+        return
+      }
       try {
-        const chunks = []
-        let size = 0
-        for await (const chunk of req) {
-          size += chunk.length
-          if (size > 100_000) return send(res, 413, { error: "options are too large" })
-          chunks.push(chunk)
-        }
-        const body = JSON.parse(Buffer.concat(chunks).toString())
+        const body = JSON.parse(received.body.toString())
         if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.revision !== "number" || !body.options || typeof body.options !== "object" || Array.isArray(body.options))
           return send(res, 400, { error: "expected options and revision" })
         await applyDiscoveredQuartermasterOptions({ directory, options: body.options, revision: body.revision, readConfiguration })
@@ -857,7 +932,9 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     // storage half, and it is only run when asked.
     if (req.method === "POST" && req.url === "/api/prune-unlisted") {
       try {
-        const dropMost = await dropMostConfirmed(req)
+        const confirmation = await dropMostConfirmed(req)
+        if (confirmation.failure) return sendBodyFailure(req, res, confirmation.failure, "prune confirmation is too large")
+        const dropMost = confirmation.confirmed
         const view = await projectView(upstream, upstreamJSON)
         const problem = inventoryProblem(view)
         if (problem) return pruneRefused(res, "untrusted-inventory", `the project inventory could not be trusted (${problem}).`)
@@ -883,7 +960,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       }
     }
     if (req.method === "GET" && (req.url === "/api/quota-history" || req.url?.startsWith("/api/quota-history?"))) {
-      const parsed = quotaHistoryInput(new URL(req.url, "http://127.0.0.1").searchParams)
+      const parsed = quotaHistoryInput(requestUrl.searchParams)
       if (parsed.error) return send(res, 400, { error: parsed.error })
       // One series' whole-archive analysis. Computed only when the page asks for
       // it; the dashboard never requests this view.
@@ -941,10 +1018,10 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       return
     }
     if (req.method === "GET" && (req.url === "/api/dashboard" || req.url?.startsWith("/api/dashboard?"))) {
-      const since = Number(new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("since"))
+      const since = Number(requestUrl.searchParams.get("since"))
       const range = Number.isSafeInteger(since) && since > 0 ? { since } : {}
       // An explicit "Refresh workspace" asks for `?refresh=1` and bypasses the report memo.
-      const forced = new URL(req.url ?? "/", "http://127.0.0.1").searchParams.get("refresh") === "1" ? { refresh: true } : {}
+      const forced = requestUrl.searchParams.get("refresh") === "1" ? { refresh: true } : {}
       try {
         const projectID = await projectIDForDirectory()
         // The plugin cannot see the host's project list, so the view is built here:
@@ -1073,6 +1150,16 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     } catch {
       send(res, 502, { error: "Quartermaster report unavailable" })
     }
+  }
+  server = createServer((req, res) => {
+    // Anything a route did not handle itself is a server fault, not a bad request;
+    // the body stays generic so no internal detail reaches the page.
+    handleRequest(req, res).catch(() => {
+      try {
+        if (!res.headersSent) send(res, 500, { error: "internal error" })
+        else if (!res.writableEnded) res.destroy()
+      } catch { /* the connection is already gone */ }
+    })
   })
   server.on("error", (error) => {
     if (localUiListenError(error) === "running") {

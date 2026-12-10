@@ -15,6 +15,8 @@ const usdRate = (overrides: Partial<TokenRateConfig> = {}): TokenRateConfig => (
   ...overrides,
 })
 
+const uncachedCounts = { input: 10, output: 5, reasoning: 2, cacheRead: 0, cacheWrite: 0 }
+
 const baseRecord = (overrides: Partial<TokenTelemetryRecord> = {}): TokenTelemetryRecord => ({
   hostContractVersion: "2.0.18",
   hostEventID: "event",
@@ -28,7 +30,7 @@ const baseRecord = (overrides: Partial<TokenTelemetryRecord> = {}): TokenTelemet
   modelID: "model-a",
   variant: null,
   completedAt: 9_500,
-  counts: { input: 10, output: 5, reasoning: 2, cacheRead: 3, cacheWrite: 4 },
+  counts: { ...uncachedCounts, cacheRead: 3, cacheWrite: 4 },
   usageStatus: "reported",
   ...overrides,
   partial: overrides.partial ?? false,
@@ -176,7 +178,7 @@ test("calendar day window uses local midnight across daylight-saving change", ()
 test("USD cap reached and not reached from priced window usage", () => {
   const budgets = [{ id: "project", dimension: "project" as const, limitUSD: 9.5, windowMs: 10_000 }]
   const pricing = { rates: [usdRate()] }
-  const records = [baseRecord()]
+  const records = [baseRecord({ counts: uncachedCounts })]
 
   const [belowCap] = evaluateTokenBudgets(
     [{ ...budgets[0], limitUSD: 10.5 }],
@@ -195,6 +197,101 @@ test("USD cap reached and not reached from priced window usage", () => {
   assert.equal(atCap.usedUSD, 10)
   assert.equal(atCap.limitReached, true)
   assert.equal(atCap.remainingUSD, 0)
+})
+
+test("cache usage without config rates keeps the USD lower bound, even at the cap or at zero", () => {
+  for (const { limitUSD, usedUSD, limitReached } of [
+    { limitUSD: 10.5, usedUSD: 10, limitReached: false },
+    { limitUSD: 10, usedUSD: 10, limitReached: true },
+    { limitUSD: 10, usedUSD: 0, limitReached: false },
+  ]) {
+    const [reading] = evaluateTokenBudgets(
+      [{ id: "project", dimension: "project", limitUSD, windowMs: 10_000 }],
+      [baseRecord()],
+      10_000,
+      "project-a",
+      { rates: [usdRate({ inputPerMillion: usedUSD === 0 ? 0 : 1_000_000 })] },
+    )
+    assert.equal(reading.usedUSD, usedUSD)
+    assert.equal(reading.costUnknown, true)
+    assert.equal(reading.costComplete, false)
+    assert.equal(reading.remainingUSD, null)
+    assert.equal(reading.limitReached, limitReached)
+  }
+})
+
+test("unattributed rows never add USD spend but make coverage incomplete", () => {
+  // At 1_000_000 USD per million input tokens, one input token costs $1.
+  const definite = baseRecord({
+    hostEventID: "definite", counts: { input: 2, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  const unattributed = baseRecord({
+    hostEventID: "unattributed", hostProjectID: null,
+    counts: { input: 100, output: 0, reasoning: 0, cacheRead: 5, cacheWrite: 0 },
+  })
+  const unattributedPriced = baseRecord({
+    hostEventID: "unattributed-priced", hostProjectID: null,
+    counts: { input: 100, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  for (const { limitUSD, limitReached, extra } of [
+    { limitUSD: 50, limitReached: false, extra: unattributed },
+    { limitUSD: 50, limitReached: false, extra: unattributedPriced },
+    { limitUSD: 2, limitReached: true, extra: unattributed },
+  ]) {
+    const [reading] = evaluateTokenBudgets(
+      [{ id: "project", dimension: "project", limitUSD, windowMs: 10_000 }],
+      [definite, extra],
+      10_000,
+      "project-a",
+      { rates: [usdRate()] },
+    )
+    assert.equal(reading.usedUSD, 2)
+    assert.equal(reading.unknownRecords, 1)
+    assert.equal(reading.costUnknown, true)
+    assert.equal(reading.costComplete, false)
+    assert.equal(reading.remainingUSD, null)
+    assert.equal(reading.limitReached, limitReached)
+  }
+
+  const [onlyUnattributed] = evaluateTokenBudgets(
+    [{ id: "project", dimension: "project", limitUSD: 50, windowMs: 10_000 }],
+    [unattributed],
+    10_000,
+    "project-a",
+    { rates: [usdRate()] },
+  )
+  assert.equal(onlyUnattributed.usedUSD, null)
+  assert.equal(onlyUnattributed.costUnknown, true)
+  assert.equal(onlyUnattributed.limitReached, false)
+
+  const [tokenOnly] = evaluateTokenBudgets(
+    [{ id: "project", dimension: "project", limitTokens: 1_000, windowMs: 10_000 }],
+    [definite, unattributed],
+    10_000,
+    "project-a",
+    { rates: [usdRate()] },
+  )
+  assert.equal(tokenOnly.costUnknown, false)
+  assert.equal(tokenOnly.observedTokens, 2)
+})
+
+test("partial USD coverage reports costUnknown while keeping the known spend", () => {
+  const pricing = { rates: [usdRate()] }
+  const [reading] = evaluateTokenBudgets(
+    [{ id: "project", dimension: "project", limitUSD: 100, windowMs: 10_000 }],
+    [
+      baseRecord({ counts: uncachedCounts }),
+      baseRecord({ hostEventID: "unpriced", providerID: "provider-z", modelID: "model-z" }),
+    ],
+    10_000,
+    "project-a",
+    pricing,
+  )
+  assert.equal(reading.usedUSD, 10)
+  assert.equal(reading.costUnknown, true)
+  assert.equal(reading.costComplete, false)
+  assert.equal(reading.remainingUSD, null)
+  assert.equal(reading.limitReached, false)
 })
 
 test("mixed-currency windows leave usedUSD null and costUnknown", () => {

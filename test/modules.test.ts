@@ -6,6 +6,9 @@ import { FailureCooldowns } from "../src/failures.ts"
 import { MODULE_COOLDOWN_STORAGE_KEY, ModuleCooldowns } from "../src/modules.ts"
 import { modelKey, selectModel } from "../src/select.ts"
 
+// A "-free" model's rate limit is held until the next UTC midnight (e1d9f02), whatever cooldownMs says.
+// Every fixture clock below sits in the first UTC day, so that deadline is exactly one day.
+const DAY_MS = 86_400_000
 const free = { providerID: "opencode", modelID: "jev-free" }
 const paid = { providerID: "opencode", modelID: "jev-paid" }
 const report = { module: "opr", ...free, reason: "rate-limit" as const }
@@ -43,21 +46,42 @@ test("module cooldowns use configured durations, extend deadlines, and expire ex
   const store = memory()
   let now = 10
   const state = await ModuleCooldowns.load(config(), store.storage, "project", () => now)
-  assert.deepEqual(await state.report(report), { accepted: true, module: "opr", ...free, blockedUntil: 210 })
-  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: 210 }])
+  assert.deepEqual(await state.report(report), { accepted: true, module: "opr", ...free, blockedUntil: DAY_MS })
+  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: DAY_MS }])
   assert.deepEqual(state.snapshot("other"), [])
+  // The paid model keeps the configured provider duration (100 ms) and extends but never shortens.
   await state.report({ ...report, ...paid, reason: "temporary-unavailable" })
-  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: 210 }, { ...paid, until: 110 }])
+  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: DAY_MS }, { ...paid, until: 110 }])
   now = 50
-  await state.report(report)
+  await state.report({ ...report, ...paid, reason: "temporary-unavailable" })
   now = 20
-  const extended = await state.report(report)
+  const extended = await state.report({ ...report, ...paid, reason: "temporary-unavailable" })
   assert.ok(extended.accepted)
-  assert.equal(extended.blockedUntil, 250)
-  now = 249
-  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: 250 }])
-  now = 250
+  assert.equal(extended.blockedUntil, 150)
+  now = 149
+  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: DAY_MS }, { ...paid, until: 150 }])
+  now = 150
+  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: DAY_MS }])
+  now = DAY_MS - 1
+  assert.deepEqual(state.snapshot("opr"), [{ ...free, until: DAY_MS }])
+  now = DAY_MS
   assert.deepEqual(state.snapshot("opr"), [])
+})
+
+test("a non-free module model keeps its configured cooldownMs and a free one is held to the UTC reset", async () => {
+  const configured = parseConfig({
+    providerCooldownMs: 100,
+    modules: { opr: { models: [{ id: "opencode/jev-free", cooldownMs: 200 }, { id: "opencode/jev-paid", cooldownMs: 300 }] } },
+  })
+  const now = 10
+  const state = await ModuleCooldowns.load(configured, memory().storage, "project", () => now)
+  const paidResult = await state.report({ ...report, ...paid })
+  assert.deepEqual(paidResult, { accepted: true, module: "opr", ...paid, blockedUntil: 310 })
+  const freeResult = await state.report(report)
+  assert.deepEqual(freeResult, { accepted: true, module: "opr", ...free, blockedUntil: DAY_MS })
+  const nextDay = await ModuleCooldowns.load(configured, memory().storage, "project", () => DAY_MS + 5)
+  const rolled = await nextDay.report(report)
+  assert.deepEqual(rolled, { accepted: true, module: "opr", ...free, blockedUntil: 2 * DAY_MS })
 })
 
 test("module state is separate from projects, variants, native cooldowns and caller snapshots", async () => {
@@ -69,19 +93,19 @@ test("module state is separate from projects, variants, native cooldowns and cal
   await beta.report({ ...report, module: "other" })
   assert.deepEqual(alpha.snapshot("other"), [])
   assert.deepEqual(beta.snapshot("opr"), [])
-  assert.equal(beta.snapshot("other")[0].until, 110)
+  assert.equal(beta.snapshot("other")[0].until, DAY_MS)
   const restarted = await ModuleCooldowns.load(config(), store.storage, "a/b", () => 10)
-  assert.deepEqual(restarted.snapshot("opr"), [{ ...free, until: 210 }])
+  assert.deepEqual(restarted.snapshot("opr"), [{ ...free, until: DAY_MS }])
   const changedVariant = config()
   changedVariant.modules!.opr.models[0].variant = "slow"
-  assert.deepEqual((await ModuleCooldowns.load(changedVariant, store.storage, "a/b", () => 10)).snapshot("opr"), [{ ...free, until: 210 }])
+  assert.deepEqual((await ModuleCooldowns.load(changedVariant, store.storage, "a/b", () => 10)).snapshot("opr"), [{ ...free, until: DAY_MS }])
   const native = new FailureCooldowns(100)
   native.reportFailure({ ...free, classification: "model-outage" }, 10)
   native.reportSuccess({ ...free, scope: "model" })
   const detached = alpha.snapshot("opr")
   detached[0].until = 0
   detached.length = 0
-  assert.equal(alpha.snapshot("opr")[0].until, 210, "success in the native path and stale snapshots cannot clear module limits")
+  assert.equal(alpha.snapshot("opr")[0].until, DAY_MS, "success in the native path and stale snapshots cannot clear module limits")
   assert.deepEqual(store.values.get("availability/cooldowns-v1"), { cooldowns: [{ ...paid, until: 999 }] })
   assert.deepEqual(store.writes.map(w => w.key), [storageKey("a/b"), storageKey("a%2Fb")])
 })
@@ -156,7 +180,7 @@ test("concurrent reports update memory immediately and serialize durable acknowl
   const first = state.report(report).then(result => { acknowledged = true; return result })
   await started.promise
   assert.equal(acknowledged, false)
-  assert.equal(state.snapshot("opr")[0].until, 210, "eligibility input changes even while storage is pending")
+  assert.equal(state.snapshot("opr")[0].until, DAY_MS, "eligibility input changes even while storage is pending")
   const selection = state.select("opr")
   assert.equal(selection.status, "selected")
   if (selection.status === "selected") assert.deepEqual(selection.selected, paid)
@@ -164,14 +188,14 @@ test("concurrent reports update memory immediately and serialize durable acknowl
   const second = state.report(report)
   now = 60
   const third = state.report({ ...report, ...paid })
-  assert.equal(state.snapshot("opr")[0].until, 250)
+  assert.equal(state.snapshot("opr")[0].until, DAY_MS)
   assert.equal(calls, 1, "newer snapshots cannot race the in-flight write")
   release.resolve()
   await Promise.all([first, second, third])
   assert.equal(calls, 3)
-  assert.deepEqual(store.writes.map(w => (w.value as { cooldowns: { until: number }[] }).cooldowns.map(c => c.until)), [[210], [250], [250, 160]])
+  assert.deepEqual(store.writes.map(w => (w.value as { cooldowns: { until: number }[] }).cooldowns.map(c => c.until)), [[DAY_MS], [DAY_MS], [DAY_MS, 160]])
   assert.deepEqual((await ModuleCooldowns.load(config(), store.storage, "project", () => now)).snapshot("opr"), [
-    { ...free, until: 250 }, { ...paid, until: 160 },
+    { ...free, until: DAY_MS }, { ...paid, until: 160 },
   ].sort((a, b) => a.until - b.until))
 })
 
@@ -185,7 +209,7 @@ test("storage failures reject reports without unblocking memory or poisoning lat
   }
   const state = await ModuleCooldowns.load(config(), store.storage, "project", () => 10)
   await assert.rejects(state.report(report), /synthetic write failure/)
-  assert.equal(state.snapshot("opr")[0].until, 210)
+  assert.equal(state.snapshot("opr")[0].until, DAY_MS)
   assert.equal(store.values.has(storageKey("project")), false, "a failed report is not acknowledged as durable")
   fail = false
   const recovered = await state.report({ ...report, ...paid })
@@ -215,9 +239,9 @@ test("module selection recommends free then paid then free with one evaluation t
   if (fallback.status !== "selected") throw new Error("expected paid fallback")
   assert.deepEqual(fallback.selected, paid)
   assert.deepEqual(fallback.candidates[0], {
-    ...free, variant: "fast", reason: "cooldown", blockedUntil: 210, remainingMs: 200, quota: "unknown", health: "unknown",
+    ...free, variant: "fast", reason: "cooldown", blockedUntil: DAY_MS, remainingMs: DAY_MS - 10, quota: "unknown", health: "unknown",
   })
-  now = 210
+  now = DAY_MS
   const recovered = state.select("opr")
   if (recovered.status !== "selected") throw new Error("expected free recovery")
   assert.deepEqual(recovered.selected, { ...free, variant: "fast" })
@@ -236,7 +260,7 @@ test("all cooling returns the earliest eligibility deadline, not a provider rese
   if (exhausted.status === "no-eligible") assert.equal(exhausted.nextEligibleAt, 130)
   assert.equal("selected" in exhausted, false)
   assert.deepEqual(exhausted.candidates.map(c => [c.reason, c.blockedUntil, c.remainingMs]), [
-    ["cooldown", 210, 180], ["cooldown", 130, 100],
+    ["cooldown", DAY_MS, DAY_MS - 30], ["cooldown", 130, 100],
   ])
   now = 130
   const paidAgain = state.select("opr")
@@ -310,14 +334,15 @@ test("mapped module usage skips bad subscriptions and leaves Jev cooldown-only",
     },
   })
   const source = (availability: UsageSource["availability"], stale = false): UsageSource => ({
-    authenticated: true, checkedAt: 1, stale, error: null, windows: [],
+    authenticated: true, checkedAt: 1, stale, error: null,
+    windows: availability === "available" ? [{ name: "week", state: "ok", usedPercent: 20, resetsAt: null }] : [],
     nextAvailableAt: availability === "available" ? null : 1, availability,
   })
   const snap = (goSource: UsageSource, codex: UsageSource, cursorSource: UsageSource): UsageReadResult =>
     ({ status: "ok", snapshot: { updatedAt: 1, sources: { go: goSource, codex, cursor: cursorSource } } })
   let reads = 0
   let crash = false
-  let current: UsageReadResult = snap(source("available"), source("limited"), source("limited"))
+  let current: UsageReadResult = snap({ ...source("available"), windows: [{ name: "week", state: "ok", usedPercent: 20, resetsAt: null }] }, source("limited"), source("limited"))
   const state = await ModuleCooldowns.load(configured, memory().storage, "project", () => 10, undefined, async () => {
     reads++
     if (crash) throw new Error("usage down")

@@ -242,9 +242,11 @@ priced from the model catalog instead: USD per million tokens, cheapest matching
 context tier at or below the record's input plus cache-read tokens, covering
 input, output, cache read and cache write. Reasoning stays out of the amount
 because the catalog does not price it, and each currency summary records whether
-it used `config`, `catalog` or both. Records with neither price stay unpriced;
-a configured rate prices no cache tokens, so such records increment
-`cacheUnpricedRecords`. Results are
+it used `config`, `catalog` or both. Records with neither price stay unpriced.
+A priced record counts once in `cacheUnpricedRecords` if it used cache reads
+or writes whose rate is missing from the selected price. Configured rates
+supply neither cache rate. The estimate keeps the known charges; an explicit
+zero rate is a known charge of zero. Results are
 grouped by currency without conversion, marked `estimated-not-billed` and
 `complete: false`, and include priced/unpriced record and token coverage plus
 unknown-count records. A separate `hostReported` block carries the host's own

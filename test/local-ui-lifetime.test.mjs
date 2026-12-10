@@ -85,11 +85,12 @@ test("plugin startup keeps the local UI attached and the last owner stops it", a
 })
 
 test("plugin startup launches node when the host executable is OpenCode", async () => {
-  const node = "C:\\node\\node.exe"
-  assert.equal(localUiNodeExecutable("C:\\node\\node.exe", {}, () => { throw new Error("lookup") }), "C:\\node\\node.exe")
-  assert.equal(localUiNodeExecutable("C:\\opencode\\opencode.exe", { QUARTERMASTER_NODE: node }, () => { throw new Error("lookup") }), node)
-  assert.equal(localUiNodeExecutable("C:\\opencode\\opencode.exe", {}, () => node), node)
-  assert.throws(() => localUiNodeExecutable("C:\\opencode\\opencode.exe", {}, () => " "), /Node is required/)
+  const node = resolve("fixtures", "node", "node.exe")
+  const host = resolve("fixtures", "opencode", "opencode.exe")
+  assert.equal(localUiNodeExecutable(node, {}, () => { throw new Error("lookup") }), node)
+  assert.equal(localUiNodeExecutable(host, { QUARTERMASTER_NODE: node }, () => { throw new Error("lookup") }), node)
+  assert.equal(localUiNodeExecutable(host, {}, () => node), node)
+  assert.throws(() => localUiNodeExecutable(host, {}, () => " "), /Node is required/)
 
   let exe
   const spawnImpl = (command) => {
@@ -102,7 +103,7 @@ test("plugin startup launches node when the host executable is OpenCode", async 
     const started = await ensureLocalUi({
       projectDirectory: process.cwd(),
       env: { QUARTERMASTER_LOCAL_UI_PORT: "43112" },
-      execPath: "C:\\Users\\mattg\\.opencode\\bin\\opencode.exe",
+      execPath: resolve("fixtures", "opencode", "opencode.exe"),
       nodeLookup: () => node,
       scriptPath: "src/local-ui.mjs",
       attempts: 2,

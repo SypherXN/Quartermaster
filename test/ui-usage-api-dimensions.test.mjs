@@ -7,7 +7,7 @@ const readPage = () => readFile(new URL("../web/index.html", import.meta.url), "
 const textOf = (node) => [node.textContent, node.value, ...node.children.map(textOf)].filter(Boolean).join(" ")
 const collect = (node, out = []) => { for (const c of node?.children ?? []) { out.push(c); collect(c, out) } return out }
 
-async function dimsHarness() {
+async function dimsHarness(globals = {}) {
   const page = await readPage()
   const script = page.match(/<script>([\s\S]*?)<\/script>/)?.[1]
   assert.ok(script)
@@ -44,6 +44,7 @@ async function dimsHarness() {
     setInterval() { return 0 }, clearInterval() {},
     location: { hash: "" },
     window: { location: { hash: "" }, addEventListener() {} },
+    ...globals,
   })
   runInContext(script, context)
   return {
@@ -232,6 +233,67 @@ test("agents range with only unattributed usage still renders its row and the AP
   assert.match(stats, /All agents incl\. unattributed · recorded API prices · not a bill/)
 })
 
+test("Models cost summary keeps currencies separate and compares matching totals only", async () => {
+  const h = await dimsHarness()
+  const usd = { currency: "USD", estimatedAmount: 11, estimatedCacheReadSavings: 2, cacheSavingsRecords: 3 }
+  const eur = { currency: "EUR", estimatedAmount: 17, estimatedCacheReadSavings: 4, cacheSavingsRecords: 5 }
+  const renderCosts = (currencies) => {
+    const costs = { currencies, hostReported: { amount: 6, currency: "USD" }, pricedRecords: 8, unpricedRecords: 1, cacheUnpricedRecords: 2 }
+    h.eval(`currentReport = ${JSON.stringify({ costs })}; paintModelsCost()`)
+    return h.text("#models-cost")
+  }
+  const mixed = renderCosts([usd, eur])
+  assert.match(mixed, /Estimated total 11\.00 USD; 17\.00 EUR/)
+  assert.match(mixed, /Cache-read savings 2\.00 USD · 3 steps priced below input; 4\.00 EUR · 5 steps priced below input/)
+  assert.match(mixed, /Estimate minus host —/)
+  assert.match(mixed, /Steps with unpriced cache usage\s+2/)
+  assert.match(renderCosts([eur]), /Estimate minus host —/)
+  assert.match(renderCosts([usd]), /Estimate minus host 5\.00 USD/)
+  assert.match(renderCosts([{ ...usd, estimatedAmount: 0 }]), /Estimated total 0\.00 USD/)
+  assert.match(renderCosts([]), /Estimated total —/)
+})
+
+test("Expanded model details distinguish a zero known subtotal from no price", async () => {
+  const h = await dimsHarness()
+  const renderModel = (pricedRecords) => {
+    const item = {
+      dimension: "model", value: "prov/model", records: 1, observedTokens: 10, input: 10,
+      costs: { currency: "USD", input: 0, total: 0, pricedRecords, unpricedRecords: 1 - pricedRecords },
+    }
+    h.eval(`currentReport = ${JSON.stringify({ dimensions: { items: [item] } })}; expandedModels.add("prov/model"); paintModels()`)
+    return h.text("#models-table")
+  }
+  const priced = renderModel(1)
+  assert.match(priced, /Known subtotal — — 0\.00 USD/)
+  assert.match(priced, /exclude missing rates/)
+  assert.match(renderModel(0), /Known subtotal — — —/)
+})
+
+test("USD budget display distinguishes a known lower bound from unknown spend", async () => {
+  const h = await dimsHarness()
+  const renderBudget = (budget) => {
+    const budgets = [{ id: "cap", limitUSD: 10, costUnknown: true, remainingUSD: null, ...budget }]
+    h.eval(`currentReport = ${JSON.stringify({ budgets })}; paintBudgets()`)
+    return h.text("#budget-readings")
+  }
+  assert.match(renderBudget({ usedUSD: 3 }), /at least \$3\.00 used.*remaining unknown/)
+  assert.match(renderBudget({ usedUSD: 0 }), /at least \$0\.00 used.*remaining unknown/)
+  const belowCap = renderBudget({ usedUSD: 9.999 })
+  assert.match(belowCap, /at least \$9\.99 used.*remaining unknown/)
+  assert.doesNotMatch(belowCap, /at least \$10\.00 used/)
+  const unknown = renderBudget({ usedUSD: null })
+  assert.match(unknown, /used and remaining unknown/)
+  assert.doesNotMatch(unknown, /at least/)
+  assert.match(renderBudget({ usedUSD: 3, costUnknown: false, remainingUSD: 7 }), /\$3\.00 used.*\$7\.00 remaining/)
+  const fallback = await dimsHarness({
+    Intl: { NumberFormat: function () { return new Intl.NumberFormat() } },
+  })
+  fallback.eval('currentReport = { budgets: [{ limitUSD: 10, usedUSD: 9.999, costUnknown: true }] }; paintBudgets()')
+  const rounded = fallback.text("#budget-readings")
+  assert.match(rounded, /known subtotal \$10\.00 \(rounded\); remaining unknown/)
+  assert.doesNotMatch(rounded, /at least/)
+})
+
 test("static wiring: headers in all four tables, quota spacing preserved, no network calls", async () => {
   const page = await readPage()
   assert.ok(page.includes("['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Errors','num']"), "providers header order")
@@ -239,8 +301,9 @@ test("static wiring: headers in all four tables, quota spacing preserved, no net
   assert.ok(page.includes("['Cached share','num'],['API equiv.','num']]"), "direct table header")
   assert.match(page, /API equivalent prices each step at its recorded API price/)
   const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
-  assert.match(style, /#quota-providers,#quota-estimates\{margin-top:24px\}/)
-  assert.match(style, /#quota-panel-estimates \.note\{margin-top:26px\}/)
+  assert.match(style, /#quota-providers,#quota-estimates,#quota-efficiency\{margin-top:24px\}/)
+  // 3d01fe6 trimmed the estimates pane's .note blocks; no element needs that rule, so it must not linger.
+  assert.doesNotMatch(style, /#quota-panel-estimates \.note/)
   assert.match(style, /\.ledger-wrap\{overflow-x:auto\}/, "wrapper has its overflow rule")
   assert.ok(page.includes("mount('#providers-table',h('div',{class:'ledger-wrap'}"), "providers table mounted inside ledger-wrap")
   const h = await dimsHarness()

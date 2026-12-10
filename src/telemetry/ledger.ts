@@ -559,7 +559,13 @@ export class TokenLedger {
       if (existingValue !== undefined) {
         const existing = asRecord(existingValue)
         if (!existing) throw new Error("Malformed token record")
-        apiPrice = existing.apiPrice
+        // The frozen table is model-specific. A replay that corrects the model
+        // must re-price (or store no snapshot, i.e. unpriced) rather than bill
+        // the corrected model at the old model's rate. A same-model revision
+        // keeps the first durable table, preserving the idempotency guarantee.
+        const correctedModel = existing.providerID !== record.providerID ||
+          existing.modelID !== record.modelID || existing.variant !== record.variant
+        apiPrice = correctedModel ? (supplied ?? await this.captureApiPrice(record)) : existing.apiPrice
         performance = existing.performance
       } else {
         apiPrice = supplied ?? await this.captureApiPrice(record)

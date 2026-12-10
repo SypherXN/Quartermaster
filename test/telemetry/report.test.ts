@@ -218,7 +218,7 @@ test("sessions roll child sessions into their root and report context occupancy"
   assert.equal(serialized.includes("message-root-step"), false)
 })
 
-test("sessions rank by host cost and report cache quality and child share", async () => {
+test("sessions rank by observed tokens first, then host cost, and report cache quality and child share", async () => {
   const step = (
     hostEventID: string, hostSessionID: string, parentSessionID: string | null,
     completedAt: number, input: number, output: number, cacheRead: number, cacheWrite: number,
@@ -241,6 +241,10 @@ test("sessions rank by host cost and report cache quality and child share", asyn
       step("child", "child-of-pricey", "pricey", 300, 20, 0, 60, 0, 1.5),
       step("gap", "gap-root", null, 400, 5000, 0, 0, 0),
       step("fuzzy", "fuzzy-root", null, 80, 4, 1, 3, 1, 0.01, true),
+      // Three roots tied at 7 tokens: the tie breaks on a fully priced host cost (higher first), and an unpriced root sorts last.
+      step("tie-low", "tie-low-root", null, 60, 7, 0, 0, 0, 1),
+      step("tie-high", "tie-high-root", null, 61, 7, 0, 0, 0, 3),
+      step("tie-none", "tie-none-root", null, 62, 7, 0, 0, 0),
     ], listRollups: async () => [] },
     errorLedger: { list: async () => [] },
     attributionLedger: { list: async () => [] },
@@ -254,26 +258,32 @@ test("sessions rank by host cost and report cache quality and child share", asyn
     now: () => 500,
   }, { limit: 10, offset: 0 }, false)
 
+  // Observed tokens rank first (src/telemetry/report.ts compareSessionsByHostCost): gap 5000, cheap 1000,
+  // pricey 192 (input + output + reasoning + cache read + cache write, child included), fuzzy 9, then the 7-token ties ordered by host cost with the unpriced root last.
   assert.deepEqual(page.sessions.items.map((item) => item.sessionKey), [
-    sessionKey("pricey"), sessionKey("cheap-root"), sessionKey("fuzzy-root"), sessionKey("gap-root"),
+    sessionKey("gap-root"), sessionKey("cheap-root"), sessionKey("pricey"), sessionKey("fuzzy-root"),
+    sessionKey("tie-high-root"), sessionKey("tie-low-root"), sessionKey("tie-none-root"),
   ])
-  const pricey = page.sessions.items[0]
+  const pricey = page.sessions.items[2]
   assert.equal(pricey.hostCostUSD, 4)
   assert.equal(pricey.hostCostMissing, 0)
-  assert.equal(pricey.observedTokens, 40)
+  assert.equal(pricey.observedTokens, 192)
   assert.equal(pricey.cacheHitRate, 90 / 152)
   assert.equal(pricey.cacheWriteAfterCompaction, 40)
   assert.equal(pricey.cacheWriteOther, 22)
   assert.equal(pricey.cacheQualityComplete, true)
-  assert.equal(pricey.childTokenShare, 0.5)
+  assert.equal(pricey.childTokenShare, 80 / 192, "child step carries 20 input + 60 cache read of the 192 total")
   assert.equal(pricey.childHostCostShare, 1.5 / 4)
   assert.equal(page.sessions.items[1].hostCostUSD, 0.1)
   assert.equal(page.sessions.items[1].cacheHitRate, null)
-  assert.equal(page.sessions.items[2].cacheHitRate, null)
-  assert.equal(page.sessions.items[2].cacheQualityComplete, false)
-  assert.equal(page.sessions.items[3].hostCostUSD, null)
-  assert.equal(page.sessions.items[3].hostCostMissing, 1)
-  assert.equal(page.sessions.items[3].childHostCostShare, null)
+  assert.equal(page.sessions.items[3].cacheHitRate, null)
+  assert.equal(page.sessions.items[3].cacheQualityComplete, false)
+  assert.equal(page.sessions.items[0].hostCostUSD, null)
+  assert.equal(page.sessions.items[0].hostCostMissing, 1)
+  assert.equal(page.sessions.items[0].childHostCostShare, null)
+  assert.equal(page.sessions.items[4].hostCostUSD, 3)
+  assert.equal(page.sessions.items[5].hostCostUSD, 1)
+  assert.equal(page.sessions.items[6].hostCostUSD, null)
   const serialized = JSON.stringify(page)
   assert.equal(serialized.includes("pricey"), false)
   assert.equal(serialized.includes("child-of-pricey"), false)
@@ -307,7 +317,7 @@ test("direct plugin usage stays out of host totals and hides the usage id", asyn
   assert.equal(JSON.stringify(page).includes("jev-call-secret"), false)
 })
 
-test("pruned direct usage stays in its total and out of host totals, cost, and budgets", async () => {
+test("pruned direct usage stays in its total across all projects and out of host totals, cost, and budgets", async () => {
   const storage = new MemoryStorage()
   const start = 2_000_000_000_000
   let now = start
@@ -349,33 +359,38 @@ test("pruned direct usage stays in its total and out of host totals, cost, and b
   assert.equal(page.costs.pricedTokens, 0)
   assert.equal(page.budgets[0].observedTokens, 0)
   assert.equal(page.budgets[0].limitReached, false)
-  assert.equal(page.directUsage.records, 2)
-  assert.equal(page.directUsage.observedTokens, 130)
-  assert.equal(page.directUsage.input, 105)
-  assert.equal(page.directUsage.output, 25)
+  assert.equal(page.directUsage.records, 3)
+  assert.equal(page.directUsage.observedTokens, 1130)
+  assert.equal(page.directUsage.input, 1104)
+  assert.equal(page.directUsage.output, 26)
   assert.equal(page.directUsage.reasoning, 1)
   assert.equal(page.directUsage.cacheRead, 2)
   assert.equal(page.directUsage.cacheWrite, 3)
-  assert.equal(page.directUsage.partialRecords, 1)
+  assert.equal(page.directUsage.partialRecords, 2)
   assert.deepEqual(page.directUsage.archived, {
-    records: 1, observedTokens: 120, unknownTokenRecords: 0, partialRecords: 1,
+    records: 2, observedTokens: 1120, unknownTokenRecords: 0, partialRecords: 2,
   })
-  assert.equal(page.directUsage.dimensions.items.length, 2)
-  assert.equal(page.directUsage.dimensions.items[0]?.pluginID, "old-plugin")
-  assert.equal(page.directUsage.dimensions.items[0]?.modelID, "old-model")
+  assert.equal(page.directUsage.dimensions.items.length, 3)
+  assert.equal(page.directUsage.dimensions.items[0]?.pluginID, "other")
+  assert.equal(page.directUsage.dimensions.items[0]?.modelID, "other-model")
   assert.equal(page.directUsage.dimensions.items[0]?.records, 1)
-  assert.equal(page.directUsage.dimensions.items[0]?.observedTokens, 120)
+  assert.equal(page.directUsage.dimensions.items[0]?.observedTokens, 1000)
   assert.equal(page.directUsage.dimensions.items[0]?.cacheHitRate, null)
-  assert.equal(page.directUsage.dimensions.items[1]?.pluginID, "opr")
+  assert.equal(page.directUsage.dimensions.items[1]?.pluginID, "old-plugin")
+  assert.equal(page.directUsage.dimensions.items[1]?.modelID, "old-model")
   assert.equal(page.directUsage.dimensions.items[1]?.records, 1)
-  assert.equal(page.directUsage.dimensions.items[1]?.observedTokens, 10)
-  assert.equal(page.directUsage.dimensions.items[1]?.cacheHitRate, 2 / 5)
+  assert.equal(page.directUsage.dimensions.items[1]?.observedTokens, 120)
+  assert.equal(page.directUsage.dimensions.items[1]?.cacheHitRate, null)
+  assert.equal(page.directUsage.dimensions.items[2]?.pluginID, "opr")
+  assert.equal(page.directUsage.dimensions.items[2]?.records, 1)
+  assert.equal(page.directUsage.dimensions.items[2]?.observedTokens, 10)
+  assert.equal(page.directUsage.dimensions.items[2]?.cacheHitRate, 2 / 5)
   const serialized = JSON.stringify(page)
   assert.equal(serialized.includes("old-secret"), false)
   assert.equal(serialized.includes("new-secret"), false)
   assert.equal(serialized.includes("old-plugin"), true)
   assert.equal(serialized.includes("other-secret"), false)
-  assert.equal(serialized.includes("other-model"), false)
+  assert.equal(serialized.includes("other-model"), true)
 })
 
 test("compaction stays beside its model and out of host totals", async () => {

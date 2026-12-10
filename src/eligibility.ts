@@ -109,8 +109,11 @@ export function buildQuotaEligibility(
       ? usageSources[model.providerID] as UsageSourceID
       : undefined
     // Quota rule: only FRESH evidence of a limit blocks a model. Absent, stale or
-    // otherwise unusable usage must never block -- it reads as available here. Source
-    // state stays observable through status/diagnoseSession (src/agent-routing.ts).
+    // otherwise unusable usage must never block -- it reads as available here. An
+    // unreadable window gives no headroom, so it ranks last instead of vanishing.
+    // (moduleUsageDecision intentionally stays stricter: plan eligibility and
+    // module gating differ.) Source state stays observable through
+    // status/diagnoseSession (src/agent-routing.ts).
     const source = sourceID === undefined || usage?.status !== "ok"
       ? undefined
       : usage.snapshot.sources[sourceID]
@@ -169,11 +172,14 @@ function sourcePace(windows: readonly UsageWindow[], now: number): number | unde
 /**
  * The same figure for the two evidence strategies, with malformed windows
  * dropped instead of propagating NaN, Infinity or an out-of-range percentage.
- * `quotaPaces` keeps its previous permissive read so old strategies do not move.
+ * Only an `ok` window contributes: an unreadable window cannot say how fast the
+ * provider may be spent. `quotaPaces` keeps its previous permissive read so old
+ * strategies do not move.
  */
 function strictPace(windows: readonly UsageWindow[], now: number): number | undefined {
   let pace: number | undefined
   for (const window of windows) {
+    if (window.state !== "ok") continue
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
@@ -193,10 +199,13 @@ function strictPace(windows: readonly UsageWindow[], now: number): number | unde
  * Window length is deliberately excluded: a per-minute rate lets a freshly reset
  * 5-hour block outbid a monthly allowance by roughly a hundredfold. Malformed
  * windows are dropped instead of propagating NaN or an out-of-range percentage.
+ * Only an `ok` window contributes: dropping an unreadable window would read as
+ * an empty provider, so a model whose windows are all unreadable has no headroom.
  */
 function strictHeadroom(windows: readonly UsageWindow[], now: number): number | undefined {
   let headroom: number | undefined
   for (const window of windows) {
+    if (window.state !== "ok") continue
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue

@@ -1,4 +1,4 @@
-import { copyFile, lstat, mkdir, readFile, realpath, rm, rmdir, stat, writeFile as writeFileDefault } from "node:fs/promises"
+import { copyFile, lstat, mkdir, readFile, realpath, rm, stat, writeFile as writeFileDefault } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path"
@@ -384,6 +384,19 @@ const effectiveEntry = async (directory: string, readConfiguration: Configuratio
   return { path, registrationPath, text: text ?? "", existed: text !== undefined, options, config, revision, writable: true }
 }
 
+async function withOptionsLock<T>(lock: string, work: () => Promise<T>) {
+  // ponytail: fail closed after a crash; remove the lock only after all writers stop.
+  await mkdir(lock).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") throw new Error("Project options update already in progress")
+    throw error
+  })
+  try {
+    return await work()
+  } finally {
+    await rm(lock, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 export async function applyProjectQuartermasterOptions(input: {
   directory: string
   options: unknown
@@ -395,12 +408,7 @@ export async function applyProjectQuartermasterOptions(input: {
   if (input.signal?.aborted) throw input.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
   const root = await realpath(input.directory)
   const lock = resolve(root, ".quartermaster-options.lock")
-  // ponytail: fail closed after a crash; remove the lock only after all writers stop.
-  await mkdir(lock).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "EEXIST") throw new Error("Project options update already in progress")
-    throw error
-  })
-  try {
+  return withOptionsLock(lock, async () => {
     const readConfiguration = input.readConfiguration ?? readNativeConfiguration
     const target = await effectiveEntry(root, readConfiguration)
     if (!target.writable || !target.path || target.text === undefined)
@@ -428,9 +436,7 @@ export async function applyProjectQuartermasterOptions(input: {
       throw error
     }
     return { path: target.path, backup }
-  } finally {
-    await rmdir(lock)
-  }
+  })
 }
 
 // Gateway-only. The plugin writer above still refuses a winning file outside the project.
@@ -449,11 +455,7 @@ export async function applyDiscoveredQuartermasterOptions(input: {
   if (preview.writable) return applyProjectQuartermasterOptions({ ...input, readConfiguration }, io)
   if (!preview.path) throw new Error("Effective Quartermaster options have no settings file; refusing to create one")
   const lock = resolve(dirname(preview.path), ".quartermaster-options.lock")
-  await mkdir(lock).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "EEXIST") throw new Error("Project options update already in progress")
-    throw error
-  })
-  try {
+  return withOptionsLock(lock, async () => {
     const target = await effectiveEntry(root, readConfiguration)
     if (target.writable || !target.path || target.path !== preview.path || target.revision !== input.revision)
       throw new Error("Project config changed; refusing to overwrite")
@@ -481,9 +483,7 @@ export async function applyDiscoveredQuartermasterOptions(input: {
       throw error
     }
     return { path: file, backup }
-  } finally {
-    await rmdir(lock)
-  }
+  })
 }
 
 const CONFIG_FILENAMES = ["opencode.json", "opencode.jsonc"] as const

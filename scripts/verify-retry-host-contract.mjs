@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 
-const root = join(process.env.LOCALAPPDATA ?? "C:\\Users\\mattg\\AppData\\Local", "Temp", "opencode")
+const root = join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "Temp", "opencode")
 await mkdir(root, { recursive: true })
 const temp = await mkdtemp(join(root, "qm-retry-"))
 const project = join(temp, "project"), home = join(temp, "home"), requests = []

@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process"
+import { homedir, tmpdir } from "node:os"
+import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 
 const password = "qm-live-test"
 const port = 41237
-const directory = "C:\\Users\\mattg\\AppData\\Local\\Temp\\qm-exclusive-live"
-const opencode = "C:\\Users\\mattg\\.opencode\\bin\\opencode.exe"
+const directory = join(tmpdir(), "qm-exclusive-live")
+const opencode = join(homedir(), ".opencode", "bin", process.platform === "win32" ? "opencode.exe" : "opencode")
 const auth = "Basic " + Buffer.from(`opencode:${password}`).toString("base64")
 const child = spawn(opencode, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
   cwd: directory,

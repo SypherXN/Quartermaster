@@ -232,7 +232,7 @@ test("an inconclusive probe keeps the backoff but does not count as a failure", 
   probes.record(primary, "inconclusive", 1_000, groups, "429 Free usage limit reached")
   assert.equal(probes.select({ ...base, now: 1_000 + 600_000 - 1 }).length, 0, "the failed probe still doubles the window")
   assert.equal(probes.select({ ...base, now: 1_000 + 600_000 }).length, 1, "and it does not double it twice")
-  const last = probes.records.at(-1)
+  const last = probes.snapshot().at(-1)
   assert.equal(last?.outcome, "inconclusive")
   assert.equal(last?.detail, "429 Free usage limit reached")
 })

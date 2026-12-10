@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { TokenBudgetConfig, TokenRateConfig } from "../../src/config.ts"
 import { TokenBudgetGate } from "../../src/telemetry/budget-gate.ts"
+import { pricesFromModels } from "../../src/telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
 
 const usdRate: TokenRateConfig = {
@@ -13,6 +14,8 @@ const usdRate: TokenRateConfig = {
   source: "test",
   asOf: 0,
 }
+
+const uncachedCounts = { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
 
 const record = (overrides: Partial<TokenTelemetryRecord> = {}): TokenTelemetryRecord => ({
   hostContractVersion: "2.0.18",
@@ -27,7 +30,7 @@ const record = (overrides: Partial<TokenTelemetryRecord> = {}): TokenTelemetryRe
   modelID: null,
   variant: null,
   completedAt: 9_500,
-  counts: { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  counts: uncachedCounts,
   usageStatus: "reported",
   ...overrides,
   partial: overrides.partial ?? false,
@@ -99,5 +102,66 @@ test("USD budgets emit cost reached and cost unknown reasons", () => {
   assert.deepEqual(unknown.reasons(10_000).map(({ code }) => code), [
     "budget-cost-unknown",
     "budget-usage-unknown",
+  ])
+})
+
+test("USD budgets warn when only some usage is priced", () => {
+  const gate = new TokenBudgetGate(
+    [budget({ limitTokens: undefined, limitUSD: 100 })],
+    "project-a",
+    [
+      record({ providerID: "provider-a", modelID: "model-a" }),
+      record({ hostEventID: "unpriced", providerID: "provider-z", modelID: "model-z" }),
+    ],
+    { rates: [usdRate] },
+  )
+  assert.deepEqual(gate.reasons(10_000).map(({ code }) => code), ["budget-cost-unknown"])
+})
+
+test("unattributed rows warn about cost without tripping the cap, and definite spend can still reach it", () => {
+  const rows = [
+    record({ hostEventID: "definite", providerID: "provider-a", modelID: "model-a", counts: { ...uncachedCounts, input: 2, output: 0 } }),
+    record({
+      hostEventID: "unattributed", hostProjectID: null, providerID: "provider-a", modelID: "model-a",
+      counts: { ...uncachedCounts, input: 100, output: 0, cacheRead: 5 },
+    }),
+  ]
+  const gate = new TokenBudgetGate(
+    [
+      budget({ id: "below", limitTokens: undefined, limitUSD: 50 }),
+      budget({ id: "at", limitTokens: undefined, limitUSD: 2 }),
+    ],
+    "project-a",
+    rows,
+    { rates: [usdRate] },
+  )
+  assert.deepEqual(gate.reasons(10_000).map(({ id, code }) => [id, code]), [
+    ["below", "budget-cost-unknown"],
+    ["below", "budget-usage-unknown"],
+    ["at", "budget-cost-reached"],
+    ["at", "budget-cost-unknown"],
+    ["at", "budget-usage-unknown"],
+  ])
+})
+
+test("unpriced cache usage warns for USD budgets and can still prove the limit was reached", () => {
+  const prices = pricesFromModels([{
+    providerID: "provider-a", modelID: "model-a", cost: [{ input: 1_000_000, output: 0 }],
+  }])
+  const gate = new TokenBudgetGate(
+    [
+      budget({ id: "below", limitTokens: undefined, limitUSD: 11 }),
+      budget({ id: "at", limitTokens: undefined, limitUSD: 10 }),
+      budget({ id: "tokens-only", limitTokens: 15 }),
+    ],
+    "project-a",
+    [record({ providerID: "provider-a", modelID: "model-a", counts: { ...uncachedCounts, cacheRead: 1 } })],
+    { prices },
+  )
+  assert.deepEqual(gate.reasons(10_000).map(({ id, code }) => [id, code]), [
+    ["below", "budget-cost-unknown"],
+    ["at", "budget-cost-reached"],
+    ["at", "budget-cost-unknown"],
+    ["tokens-only", "budget-limit-reached"],
   ])
 })

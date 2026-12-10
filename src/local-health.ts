@@ -112,16 +112,20 @@ function loopbackStatus(endpoint: string, timeoutMs: number): Promise<number> {
     }
     const take = (chunk: Buffer | string | null) => {
       if (chunk == null) return
-      raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("latin1")
+      const remaining = 8192 - raw.length
+      raw += typeof chunk === "string" ? chunk.slice(0, remaining) : chunk.subarray(0, remaining).toString("latin1")
       const status = raw.match(/HTTP\/1\.[01] (\d{3})/)?.[1]
       if (status) finish(undefined, Number(status))
+      else if (raw.length >= 8192) finish(new Error("local health response exceeded 8192 bytes without a status"))
     }
     // Bun leaves this socket paused, so a flowing "data" listener never sees the reply.
     socket.on("readable", () => {
       let chunk: Buffer | string | null
-      while ((chunk = socket.read()) !== null) take(chunk)
+      while (!settled && (chunk = socket.read()) !== null) take(chunk)
     })
     socket.on("error", (error) => finish(error))
+    socket.on("end", () => finish(new Error("local health response ended before a status")))
+    socket.on("close", () => finish(new Error("local health connection closed before a status")))
     socket.on("connect", () => {
       const path = `${url.pathname || "/"}${url.search}`
       socket.write(`GET ${path} HTTP/1.0\r\nHost: ${url.host}\r\nAccept: */*\r\nConnection: close\r\n\r\n`)

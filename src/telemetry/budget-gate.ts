@@ -27,10 +27,6 @@ export class TokenBudgetGate {
     this.pricing = pricing
   }
 
-  setPricing(pricing?: TokenBudgetPricing): void {
-    this.pricing = pricing
-  }
-
   update(records: readonly TokenTelemetryRecord[]): boolean {
     const previous = JSON.stringify(this.reasons(Date.now()))
     this.records = records

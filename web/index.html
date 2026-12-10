@@ -700,18 +700,22 @@ function paintOverview(){
       const unknownCache=known(item.unknownCacheRecords)?item.unknownCacheRecords:0
       const unpriced=costs&&known(costs.unpricedRecords)?costs.unpricedRecords:0
       const priced=costs&&typeof costs.total==='number'?money(costs.total):'—'
+      const notes=[]
+      if(costs&&unpriced>0)notes.push(`${number(unpriced)} steps had no usable rate and are not in the estimate.`)
+      notes.push('Amounts are known subtotals that exclude missing rates (including missing cache rates), so 0.00 does not mean free.')
+      notes.push('Reasoning is billed as output by providers but no rate states it, so it carries no line.')
       const detail=h('div',{class:'project-detail'},
         h('p',{class:'hint',text:`${number(item.records)} steps · ${number(item.observedTokens)} observed tokens${unknownCache>0?` · ${number(unknownCache)} steps with unknown cache`:''}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${number(item.hostCostMissing)} steps unpriced`:''}. Observed tokens are what the host reported for the step; the parts below are the counters the ledger recorded, priced at the configured or catalog rate.`}),
         h('table',{class:'ledger'},
-          h('thead',{},h('tr',{},h('th',{scope:'col',text:'Component'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of split'}),h('th',{scope:'col',class:'num',text:'Estimated cost'}))),
+          h('thead',{},h('tr',{},h('th',{scope:'col',text:'Component'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of split'}),h('th',{scope:'col',class:'num',text:'Known subtotal'}))),
           h('tbody',{},
             ...parts.map(([label,value,key])=>h('tr',{},
               h('td',{text:label}),
               h('td',{class:'num',text:known(value)?number(value):'—'}),
               h('td',{class:'num',text:known(value)&&shareBase?`${Math.round(value/shareBase*100)}%`:'—'}),
               h('td',{class:'num',text:key&&costs?money(costs[key]):'—'}))),
-            h('tr',{},h('td',{text:'Total'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:priced})))),
-        costs&&unpriced>0?h('p',{class:'hint',text:`${number(unpriced)} steps had no usable rate and are not in the estimate. Reasoning is billed as output by providers but no rate states it, so it carries no line.`}):h('p',{class:'hint',text:'Reasoning is billed as output by providers but no rate states it, so it carries no line.'}))
+            h('tr',{},h('td',{text:'Known subtotal'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:priced})))),
+        h('p',{class:'hint',text:notes.join(' ')}))
        return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[])))]
     })
     mount('#models-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
@@ -727,21 +731,20 @@ function paintOverview(){
     const costs=currentReport?.costs
     if(!costs){mount('#models-cost',empty('No cost estimate yet.','Refresh the workspace once the ledger has priced steps.'));return}
     const currencies=Array.isArray(costs.currencies)?costs.currencies:[]
-    const sum=key=>currencies.reduce((total,item)=>total+(typeof item[key]==='number'&&Number.isFinite(item[key])?item[key]:0),0)
-    const currency=currencies.length===1?currencies[0].currency:'USD'
-    const estimated=sum('estimatedAmount')
-    const savings=sum('estimatedCacheReadSavings')
+     const orZero=value=>known(value)?value:0
+     const byCurrency=format=>currencies.map(format).join('; ')||'—'
+     const estimate=currencies.length===1?currencies[0]:null
     const host=costs.hostReported&&typeof costs.hostReported.amount==='number'?costs.hostReported:null
     const priced=number(costs.pricedRecords), unpriced=number(costs.unpricedRecords)
     const sources=[...new Set(currencies.map(item=>item.source).filter(value=>typeof value==='string'))]
     const rows=[
-      ['Estimated total',currencies.length?`${estimated.toFixed(2)} ${currency}`:'—'],
+       ['Estimated total',byCurrency(item=>`${orZero(item.estimatedAmount).toFixed(2)} ${item.currency}`)],
       ['Host-reported total',host?`${host.amount.toFixed(2)} ${host.currency}${host.missingRecords>0?` · ${number(host.missingRecords)} steps missing`:''}`:'—'],
-      ['Estimate minus host',host&&currencies.length===1?`${(estimated-host.amount).toFixed(2)} ${currency}`:'—'],
-      ['Cache-read savings',currencies.length?`${savings.toFixed(2)} ${currency} · ${number(sum('cacheSavingsRecords'))} steps priced below input`:'—'],
+       ['Estimate minus host',host&&estimate?.currency&&estimate.currency===host.currency?`${(orZero(estimate.estimatedAmount)-host.amount).toFixed(2)} ${estimate.currency}`:'—'],
+       ['Cache-read savings',byCurrency(item=>`${orZero(item.estimatedCacheReadSavings).toFixed(2)} ${item.currency} · ${number(orZero(item.cacheSavingsRecords))} steps priced below input`)],
       ['Priced steps',`${priced} of ${number(costs.pricedRecords+costs.unpricedRecords)}`],
       ['Unpriced tokens',known(costs.unpricedTokenPercentage)?`${Math.round(costs.unpricedTokenPercentage)}% · ${number(costs.unpricedTokens)} tokens`:'—'],
-      ['Config-rate steps',`${number(costs.cacheUnpricedRecords)} priced without cache rates`],
+      ['Steps with unpriced cache usage',`${number(costs.cacheUnpricedRecords)} priced without cache rates`],
       ['Rate source',sources.length?sources.join(' + '):'—'],
       ['API-equivalent total',(()=>{const api=apiEquivalentOf(currentReport);return api?(api.amount===null?'price not recorded':`≈ ${api.amount.toFixed(2)} USD`):'—'})()],
       ['API equivalent · newest 90 days',(()=>{const api=apiEquivalentOf(currentReport);return api?(api.retained===null?'price not recorded':`≈ ${api.retained.toFixed(2)} USD`):'—'})()],
@@ -903,6 +906,14 @@ function paintOverview(){
     h('tbody',{},...body))),h('p',{class:'chart-foot',text:coverageNote()}))
  }
 function usd(value){return known(value)?`$${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:value<1?4:2})}`:'unknown'}
+// A lower bound must never round up: $9.999 reads $9.99, not $10.00. Same digits as usd().
+const usdFloorNative=(()=>{try{return new Intl.NumberFormat(undefined,{roundingMode:'floor'}).resolvedOptions().roundingMode==='floor'}catch{return false}})()
+// Without native floor the amount may round up, so it is labeled a rounded subtotal, never "at least".
+function partialUsedText(value){
+ if(!known(value)||value<0)return 'used unknown'
+ if(!usdFloorNative)return `known subtotal ${usd(value)} (rounded)`
+ return `at least $${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:value<1?4:2,roundingMode:'floor'})} used`
+}
 function paintBudgets(){
  const mountNode=document.querySelector('#budget-readings');if(!mountNode)return
  const items=Array.isArray(currentReport?.budgets)?currentReport.budgets.filter(item=>item&&typeof item==='object'):[]
@@ -912,7 +923,8 @@ function paintBudgets(){
   const parts=[]
   if(known(item.limitTokens))parts.push(`${number(item.observedTokens)} of ${number(item.limitTokens)} tokens observed`)
   if(known(item.limitUSD)){
-   if(item.costUnknown===true||!known(item.usedUSD)||!known(item.remainingUSD))parts.push(`USD limit ${usd(item.limitUSD)} · used and remaining unknown (cost cannot be fully priced)`)
+   if(!known(item.usedUSD))parts.push(`USD limit ${usd(item.limitUSD)} · used and remaining unknown (cost cannot be fully priced)`)
+   else if(item.costUnknown===true||!known(item.remainingUSD))parts.push(`USD limit ${usd(item.limitUSD)} · ${partialUsedText(item.usedUSD)}; remaining unknown (cost cannot be fully priced)`)
    else parts.push(`USD ${usd(item.usedUSD)} used of ${usd(item.limitUSD)} · ${usd(item.remainingUSD)} remaining${item.costComplete===false?' · partial pricing':''}`)
   }
   if(!parts.length)parts.push('No limit reading')
@@ -4226,17 +4238,17 @@ addEventListener('hashchange',navigate);navigate();loadPreferences();paintOvervi
 const usageViews=['models','projects','agents','providers','plugins']
 function selectUsageView(name){
   for(const view of usageViews){
-    const panel=document.getElementById(`panel-${view}`),tab=document.getElementById(`tab-${view}`)
+    const panel=document.querySelector(`#panel-${view}`),tab=document.querySelector(`#tab-${view}`)
     if(panel)panel.hidden=view!==name
     if(tab){tab.setAttribute('aria-selected',String(view===name));tab.setAttribute('tabindex',view===name?'0':'-1')}
   }
 }
-for(const view of usageViews){const tab=document.getElementById(`tab-${view}`);if(tab)tab.addEventListener('click',()=>selectUsageView(view))}
+for(const view of usageViews){const tab=document.querySelector(`#tab-${view}`);if(tab)tab.addEventListener('click',()=>selectUsageView(view))}
 const quotaViews=['usage','estimates','efficiency']
 function selectQuotaView(name){
   quotaView=name
   for(const [index,view] of quotaViews.entries()){
-    const panel=document.getElementById(`quota-panel-${view}`),tab=document.getElementById(`quota-tab-${view}`)
+    const panel=document.querySelector(`#quota-panel-${view}`),tab=document.querySelector(`#quota-tab-${view}`)
     if(panel){panel.hidden=view!==name;panel.tabIndex=view===name?0:-1}
     if(tab){tab.setAttribute('aria-selected',String(view===name));tab.tabIndex=view===name?0:-1}
   }
@@ -4245,7 +4257,7 @@ function selectQuotaView(name){
   if(name==='efficiency')paintQuotaEfficiency()
 }
 for(const [index,view] of quotaViews.entries()){
-  const tab=document.getElementById(`quota-tab-${view}`)
+  const tab=document.querySelector(`#quota-tab-${view}`)
   if(!tab||typeof tab.addEventListener!=='function')continue
   tab.addEventListener('click',()=>selectQuotaView(view))
   tab.addEventListener('keydown',event=>{let next=index
@@ -4256,7 +4268,7 @@ for(const [index,view] of quotaViews.entries()){
     else return
     event.preventDefault()
     selectQuotaView(quotaViews[next])
-    document.getElementById(`quota-tab-${quotaViews[next]}`)?.focus?.()})
+    document.querySelector(`#quota-tab-${quotaViews[next]}`)?.focus?.()})
 }
  const AUTO_REFRESH_MS=30000
 function autoRefresh(){

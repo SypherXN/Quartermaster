@@ -100,8 +100,12 @@ function calendarWindowStart(now: number, window: TokenBudgetCalendarWindow): nu
 function usedUSDFromCosts(
   limitUSD: number | undefined,
   costs: ReturnType<typeof estimateTokenCosts>,
+  possibleRecords: number,
 ): { usedUSD: number | null; costUnknown: boolean; costComplete: boolean } {
-  const costComplete = costs.pricedRecords > 0 && costs.unpricedRecords === 0
+  // Possible matches (unattributed rows) are never priced into the subtotal, but
+  // they might belong to this budget, so they make the coverage incomplete.
+  const costComplete = costs.pricedRecords > 0 && costs.unpricedRecords === 0 &&
+    costs.cacheUnpricedRecords === 0 && possibleRecords === 0
   if (limitUSD === undefined) {
     return { usedUSD: null, costUnknown: false, costComplete }
   }
@@ -118,7 +122,8 @@ function usedUSDFromCosts(
     return { usedUSD: null, costUnknown: true, costComplete }
   }
 
-  return { usedUSD: usd.estimatedAmount, costUnknown: false, costComplete }
+  // Missing record or cache pricing makes this subtotal a lower bound.
+  return { usedUSD: usd.estimatedAmount, costUnknown: !costComplete, costComplete }
 }
 
 /** Evaluate each budget independently over its rolling or calendar window. */
@@ -138,13 +143,16 @@ export function evaluateTokenBudgets(
       : now - budget.windowMs!
     let observedTokens = 0
     let unknownRecords = 0
+    // Only definite matches are priced; unattributed rows cannot raise spend.
     const windowRecords: TokenTelemetryRecord[] = []
+    let possibleRecords = 0
 
     for (const record of records) {
       if (record.completedAt < windowStart || record.completedAt > now) continue
       const match = matches(budget, record, projectID)
       if (match === false) continue
-      windowRecords.push(record)
+      if (match === undefined) possibleRecords += 1
+      else windowRecords.push(record)
       if (match === undefined || record.counts === null) {
         unknownRecords += 1
         continue
@@ -165,7 +173,7 @@ export function evaluateTokenBudgets(
     }
 
     const costs = estimateTokenCosts(windowRecords, pricing?.rates, pricing?.prices)
-    const { usedUSD, costUnknown, costComplete } = usedUSDFromCosts(budget.limitUSD, costs)
+    const { usedUSD, costUnknown, costComplete } = usedUSDFromCosts(budget.limitUSD, costs, possibleRecords)
     const limitTokens = budget.limitTokens ?? null
     const limitUSD = budget.limitUSD ?? null
     const tokenLimitReached = limitTokens !== null && observedTokens >= limitTokens

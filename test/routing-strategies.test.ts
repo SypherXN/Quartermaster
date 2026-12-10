@@ -622,13 +622,131 @@ test("weighted races let distinct quota families on one provider compete indepen
     categories: { fast: { models: [`google-agy-acp/${geminiID}`, `google-agy-acp/${claudeID}`], pick: { by: "weighted-priority" } } },
   })
   const priority = priorityConfig.categories.fast
+  const priorityRoom = (model: { modelID: string }) => model.modelID === claudeID ? 4 : 1
+  // Without a group key, weighted-priority emits the single group's strongest
+  // resolved member first (claudeID: 4 * 0.5 = 2 > geminiID: 1 * 1 = 1).
   for (let seed = 0; seed < 50; seed++) {
-    assert.equal(orderCategoryByWeightedPriority(priority, weight, String(seed))[0].modelID, geminiID)
+    assert.equal(orderCategoryByWeightedPriority(priority, priorityRoom, String(seed))[0].modelID, claudeID)
   }
   const priorityWins = Array.from({ length: 50 }, (_, seed) =>
-    orderCategoryByWeightedPriority(priority, weight, String(seed), groupKey)[0].modelID)
-  assert.ok(priorityWins.filter((id) => id === claudeID).length > 25,
-    "weighted-priority also races the families separately")
+    orderCategoryByWeightedPriority(priority, priorityRoom, String(seed), groupKey)[0].modelID)
+  assert.ok(priorityWins.includes(claudeID) && priorityWins.includes(geminiID),
+    "with groupKey, both families win draws (2 vs 1), whereas without groupKey only claudeID wins")
+})
+
+test("weighted-priority orders same-provider siblings by resolved weight so a non-first pick.weights winner is emitted first", () => {
+  const config = parseConfig({
+    categories: {
+      fast: {
+        models: ["provider-a/first", "provider-a/second", "provider-b/other"],
+        pick: { by: "weighted-priority", weights: { "provider-a/first": 1, "provider-a/second": 9, "provider-b/other": 1 } },
+      },
+    },
+  })
+  const equalRoom = () => 1
+  let aWins = 0
+  const seeds = 1_000
+  for (let index = 0; index < seeds; index++) {
+    const ordered = orderCategoryByWeightedPriority(config.categories.fast, equalRoom, `sibling-${index}`)
+    const aModels = ordered.filter((model) => model.providerID === "provider-a").map((model) => model.modelID)
+    assert.deepEqual(aModels, ["second", "first"], "higher-weight non-first sibling is emitted before first")
+    if (ordered[0]!.providerID === "provider-a") {
+      assert.equal(ordered[0]!.modelID, "second")
+      aWins++
+    }
+  }
+  // provider-a races with strongest member weight 9 against provider-b's 1 (~90% win rate).
+  assert.ok(aWins / seeds > 0.85 && aWins / seeds < 0.95, `expected ~90% wins for provider-a/second, saw ${aWins}/${seeds}`)
+
+  // Same providerID:family grouping: [gemini-high: 1, claude_gpt: 1, gemini-low: 9]
+  // -> gemini-low leads the gemini group and wins ~90% against claude_gpt.
+  const familyConfig = parseConfig({
+    categories: {
+      fast: {
+        models: ["google-agy-acp/gemini-high", "google-agy-acp/claude_gpt", "google-agy-acp/gemini-low"],
+        pick: {
+          by: "weighted-priority",
+          weights: {
+            "google-agy-acp/gemini-high": 1,
+            "google-agy-acp/claude_gpt": 1,
+            "google-agy-acp/gemini-low": 9,
+          },
+        },
+      },
+    },
+  })
+  const familyGroupKey = (model: { providerID: string; modelID: string }) =>
+    `${model.providerID}:${model.modelID.startsWith("gemini") ? "gemini" : "claude_gpt"}`
+  let geminiWins = 0
+  for (let index = 0; index < seeds; index++) {
+    const ordered = orderCategoryByWeightedPriority(familyConfig.categories.fast, equalRoom, `family-${index}`, familyGroupKey)
+    const geminiModels = ordered.filter((model) => model.modelID.startsWith("gemini")).map((model) => model.modelID)
+    assert.deepEqual(geminiModels, ["gemini-low", "gemini-high"])
+    if (ordered[0]!.modelID === "gemini-low") geminiWins++
+  }
+  assert.ok(geminiWins / seeds > 0.85 && geminiWins / seeds < 0.95,
+    `expected ~90% wins for gemini-low, saw ${geminiWins}/${seeds}`)
+
+  // Equal resolved weights preserve declared order within the group.
+  const tied = parseConfig({
+    categories: {
+      fast: {
+        models: ["provider-a/first", "provider-a/second"],
+        pick: { by: "weighted-priority", weights: { "provider-a/first": 3, "provider-a/second": 3 } },
+      },
+    },
+  })
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(tied.categories.fast, equalRoom, "tie-seed").map((model) => model.modelID),
+    ["first", "second"],
+  )
+
+  // Explicit < 1 weight vs an unlisted sibling (unlisted defaults to 1): second sorts first.
+  const unlistedSibling = parseConfig({
+    categories: {
+      fast: {
+        models: ["provider-a/first", "provider-a/second"],
+        pick: { by: "weighted-priority", weights: { "provider-a/first": 0.2 } },
+      },
+    },
+  })
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(unlistedSibling.categories.fast, equalRoom, "unlisted-seed").map((model) => model.modelID),
+    ["second", "first"],
+  )
+})
+
+test("weighted-priority handles invalid or all-undefined intra-group headroom", () => {
+  const config = parseConfig({
+    categories: {
+      fast: {
+        models: ["provider-a/first", "provider-a/second", "provider-b/other"],
+        pick: { by: "weighted-priority", weights: { "provider-a/first": 1, "provider-a/second": 9, "provider-b/other": 1 } },
+      },
+    },
+  })
+  for (const invalid of [undefined, 0, Number.NaN, -5]) {
+    const room = (model: { providerID: string; modelID: string }) =>
+      model.providerID === "provider-a" && model.modelID === "first" ? invalid : 1
+    const winners = new Set<string>()
+    for (let seed = 0; seed < 50; seed++) {
+      const ordered = orderCategoryByWeightedPriority(config.categories.fast, room, `invalid-${seed}`)
+      const aModels = ordered.filter((model) => model.providerID === "provider-a").map((model) => model.modelID)
+      assert.deepEqual(aModels, ["second", "first"], `second sorts ahead of invalid first (${String(invalid)})`)
+      winners.add(`${ordered[0]!.providerID}/${ordered[0]!.modelID}`)
+    }
+    assert.ok(winners.has("provider-a/second"),
+      `valid second member scores provider-a against provider-b when first is ${String(invalid)}`)
+  }
+
+  // All-undefined headroom preserves declared order even when pick.weights differs.
+  const allUndefined = () => undefined
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(config.categories.fast, allUndefined, "all-undefined-seed")
+      .filter((model) => model.providerID === "provider-a")
+      .map((model) => model.modelID),
+    ["first", "second"],
+  )
 })
 
 test("the router gives Antigravity's Gemini and Claude/GPT quota buckets separate draws", async (t) => {
