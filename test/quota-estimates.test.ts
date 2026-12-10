@@ -3,7 +3,9 @@ import test from "node:test"
 import { buildQuotaEligibility } from "../src/eligibility.ts"
 import { registerAgentRouting } from "../src/agent-routing.ts"
 import { parseConfig } from "../src/config.ts"
-import { QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY } from "../src/quota-estimates.ts"
+import {
+  QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY, isLongWindow, isMonthlyWindow, parseWindowName, windowFamily,
+} from "../src/quota-estimates.ts"
 import type { UsageReadResult, UsageSnapshot, UsageSource, UsageSourceID, UsageWindow } from "../src/usage.ts"
 
 const MIN = 60_000
@@ -313,5 +315,38 @@ test("quota-only routing keeps the router and attaches estimates to copied statu
     assert.equal(status.sources.openai.windows[0].estimate?.sampleCount, 2)
   } finally {
     await routing.dispose()
+  }
+})
+
+test("window names parse into one cadence plus an optional family prefix", () => {
+  assert.deepEqual(parseWindowName("gemini_weekly"), { prefix: "gemini", cadence: "weekly" })
+  assert.deepEqual(parseWindowName("WEEKLY"), { prefix: undefined, cadence: "weekly" })
+  assert.deepEqual(parseWindowName("primary_5H"), { prefix: "primary", cadence: "5h" })
+  assert.deepEqual(parseWindowName("claude_gpt_30D"), { prefix: "claude_gpt", cadence: "30d" })
+  assert.deepEqual(parseWindowName("14d"), { prefix: undefined, cadence: "14d" })
+  for (const name of ["week", "30m", "", "5 days", "monthly limit", "primary"]) {
+    assert.equal(parseWindowName(name), undefined, name)
+  }
+})
+
+test("family, long-window and monthly helpers all read the one parse", () => {
+  assert.equal(windowFamily("gemini_weekly"), "gemini")
+  assert.equal(windowFamily("claude_gpt_monthly"), "claude_gpt")
+  assert.equal(windowFamily("weekly"), undefined)
+  assert.equal(windowFamily("primary_weekly"), undefined)
+  assert.equal(windowFamily("secondary_7d"), undefined)
+
+  for (const name of ["weekly", "monthly", "7d", "30d", "gemini_weekly", "primary_weekly", "secondary_7d"]) {
+    assert.equal(isLongWindow(name), true, name)
+  }
+  for (const name of ["daily", "gemini_daily", "5h", "gemini_5h", "14d", "gemini_14d", "7 days", "monthly limit"]) {
+    assert.equal(isLongWindow(name), false, name)
+  }
+
+  for (const name of ["monthly", "gemini_monthly", "primary_monthly", "MONTHLY"]) {
+    assert.equal(isMonthlyWindow(name), true, name)
+  }
+  for (const name of ["weekly", "7d", "30d", "monthly_", "monthly limit", "gemini_daily"]) {
+    assert.equal(isMonthlyWindow(name), false, name)
   }
 })

@@ -31,6 +31,14 @@ test("provider priority defaults empty, trims entries, drops duplicates, and kee
   }
   assert.throws(() => parseConfig({ providerPriority: ["openai", 1] }), /providerPriority\[1\]/)
   assert.throws(() => parseConfig({ providerPriority: ["openai", "   "] }), /providerPriority\[1\]/)
+  // A `providerID:family` entry needs both halves without internal whitespace or extra colons.
+  for (const value of ["provider:", ":family", ":", "provider: gemini", "provider :gemini", "provider::gemini", "a:b:c", "foo bar"]) {
+    assert.throws(
+      () => parseConfig({ providerPriority: [value] }),
+      /providerPriority\[0\]: expected providerID or providerID:family/,
+      value,
+    )
+  }
 })
 
 test("directory matching is boundary-aware, cross-platform, and reversible", () => {
@@ -96,6 +104,27 @@ test("keeps a category reference in the plan and expands it on demand", () => {
   ])
   assert.deepEqual(expandPlan(config.plans.review, config.categories).map((model) => model.modelID),
     ["think", "quality", "quick", "quick"])
+})
+
+test("expandPlan keeps the first occurrence and drops an explicit duplicate slot", () => {
+  const config = parseConfig({
+    categories: { fast: ["provider-a/one", "provider-a/two"] },
+    plans: { review: ["provider-a/two", "@fast", "provider-a/one"] },
+  })
+  assert.deepEqual(
+    expandPlan(config.plans.review, config.categories).map((model) => model.modelID),
+    ["two", "one"],
+    "the explicit slot wins and the later category and literal copies are dropped",
+  )
+  const reversed = parseConfig({
+    categories: { fast: ["provider-a/two"] },
+    plans: { review: ["@fast", "provider-a/two"] },
+  })
+  assert.deepEqual(
+    expandPlan(reversed.plans.review, reversed.categories).map((model) => model.modelID),
+    ["two"],
+    "a literal copy after a category expansion is dropped",
+  )
 })
 
 test("parses a category pick policy and rejects an unknown strategy", () => {

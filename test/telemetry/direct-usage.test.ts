@@ -110,3 +110,16 @@ test("direct pruning scans once per day and keeps pending expiry in totals", asy
   assert.equal((await ledger.listLifetime("project-a"))[0].records, 1)
   assert.deepEqual((await ledger.list("project-a")).map((row) => row.usageID), ["fresh"])
 })
+
+test("a malformed tombstone is kept and restamped during pruning instead of deleted", async () => {
+  const storage = new MemoryStorage()
+  let now = 2_000_000_000_000
+  const ledger = new DirectUsageLedger(storage, { now: () => now, retentionMs: 100, tombstoneRetentionMs: DAY_MS })
+  const prefix = "quartermaster:direct-usage:tombstone:v1:"
+  storage.values.set(`${prefix}bad-version`, { version: 99, foldedAt: now - 10 * DAY_MS } as unknown as Schema.Json)
+  storage.values.set(`${prefix}bad-time`, { version: 1, foldedAt: "nope" } as unknown as Schema.Json)
+  now += DAY_MS
+  await ledger.list("project-a")
+  assert.deepEqual(storage.values.get(`${prefix}bad-version`), { version: 1, foldedAt: now })
+  assert.deepEqual(storage.values.get(`${prefix}bad-time`), { version: 1, foldedAt: now })
+})

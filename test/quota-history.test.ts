@@ -1977,6 +1977,10 @@ test("a closed window survives a restart and the 90-day fold exactly once, with 
   assert.equal(before.cumulative, null)
   assert.equal(before.nextCursor, null)
   assert.equal(before.metadata.rangeAppliesTo, "windows")
+  assert.equal(before.metadata.closedRetention, "bounded")
+  assert.equal(before.metadata.closedWindowRetentionMs, 365 * 86_400_000)
+  assert.equal(before.metadata.maxClosedWindowsPerSeries, 1_000)
+  assert.match(before.metadata.retentionMaintenance, /pruned by age and per-series cap/)
   const [inferred, crossed] = before.windows!
   assert.deepEqual(inferred, {
     version: 1, sourceID: "go", windowName: "weekly",
@@ -2788,4 +2792,93 @@ test("the router measures each Antigravity family from the mixed ledger, at chec
   } finally {
     await routing.dispose()
   }
+})
+
+test("prunes closed quota windows past closedWindowRetentionMs and maxClosedWindowsPerSeries while keeping recent windows", async () => {
+  const { storage } = fakeStorage()
+  const DAY = 86_400_000
+  let clock = t0
+  const history = new QuotaHistory(storage, () => clock, undefined, undefined, {
+    closedWindowRetentionMs: 120 * DAY,
+    maxClosedWindowsPerSeries: 2,
+  })
+  const estimates = new QuotaEstimates()
+  const closeAt = async (at: number) => {
+    clock = at
+    await record(history, estimates, usageAt(at, 50), at)
+    clock = at + MIN
+    await record(history, estimates, usageAt(at + MIN, 10), at + MIN)
+  }
+
+  // Create 3 closed windows: w1 (at t0), w2 (at t0 + 10d), w3 (at t0 + 20d).
+  await closeAt(t0)
+  await closeAt(t0 + 10 * DAY)
+  await closeAt(t0 + 20 * DAY)
+
+  // Trigger compaction at t0 + 22d: cap of 2 keeps w2 and w3, prunes w1.
+  clock = t0 + 22 * DAY
+  await history.query({ kind: "points", sourceID: "go", windowName: "weekly" })
+  let page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.deepEqual(page.windows?.map((w) => w.lastObservedAt), [t0 + 10 * DAY, t0 + 20 * DAY])
+
+  // Advance past closedWindowRetentionMs for w2 (t0 + 135d > t0 + 10d + 120d), but within for w3.
+  clock = t0 + 135 * DAY
+  await history.query({ kind: "points", sourceID: "go", windowName: "weekly" })
+  page = await history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
+  assert.deepEqual(page.windows?.map((w) => w.lastObservedAt), [t0 + 20 * DAY])
+})
+
+test("pruneWindows preserves a pending closure row matching head.lastObservedAt and skips malformed closed-window rows", async () => {
+  const { map, storage } = fakeStorage()
+  let clock = t0
+  const history = new QuotaHistory(storage, () => clock, undefined, undefined, {
+    closedWindowRetentionMs: 10 * DAY,
+    maxClosedWindowsPerSeries: 1,
+  })
+  const estimates = new QuotaEstimates()
+  await record(history, estimates, usageAt(t0, 50), t0)
+
+  const windowKeyFor = (sourceID: string, windowName: string, at: number) =>
+    `routing/quota-history-v1/windows/${encodeURIComponent(JSON.stringify([sourceID, windowName]))}/${String(at).padStart(16, "0")}`
+  // Simulate an interrupted settleWindow whose closed row has lastObservedAt === head.lastObservedAt (t0)
+  // alongside an older closed window (t0 - 20d) and a malformed closed-window entry.
+  const pendingKey = windowKeyFor("go", "weekly", t0)
+  const oldKey = windowKeyFor("go", "weekly", t0 - 20 * DAY)
+  const badKey = windowKeyFor("go", "weekly", t0 - 5 * DAY)
+  map.set(pendingKey, {
+    version: 1,
+    sourceID: "go",
+    windowName: "weekly",
+    instanceAnchorAt: t0,
+    lastObservedAt: t0,
+    nextObservedAt: t0 + MIN,
+    lastPercent: 50,
+    nextPercent: 10,
+    resetsAt: null,
+    resetEstimated: false,
+    nextResetsAt: null,
+    deadlineCrossed: false,
+  })
+  map.set(oldKey, {
+    version: 1,
+    sourceID: "go",
+    windowName: "weekly",
+    instanceAnchorAt: t0 - 21 * DAY,
+    lastObservedAt: t0 - 20 * DAY,
+    nextObservedAt: t0 - 20 * DAY + MIN,
+    lastPercent: 40,
+    nextPercent: 10,
+    resetsAt: null,
+    resetEstimated: false,
+    nextResetsAt: null,
+    deadlineCrossed: false,
+  })
+  map.set(badKey, { corrupted: true })
+
+  clock = t0 + 30 * DAY
+  await history.query({ kind: "points", sourceID: "go", windowName: "weekly" })
+
+  assert.equal(map.has(oldKey), false, "expired closed window is pruned")
+  assert.equal(map.has(pendingKey), true, "pending closure row matching head.lastObservedAt is preserved")
+  assert.equal(map.has(badKey), true, "malformed closed-window row is skipped without deletion")
 })

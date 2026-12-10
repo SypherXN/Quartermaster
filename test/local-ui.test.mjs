@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { applyProjectQuartermasterOptions, parseProjectConfig, readProjectQuartermasterOptions } from "../src/project-options.ts"
 import { createServer } from "node:http"
 import { connect as connectNet } from "node:net"
@@ -156,12 +156,14 @@ test("local gateway applies options only for its project", async (t) => {
   const loaded = await fetch(`${origin}/api/options`, { headers })
   assert.equal(loaded.status, 200)
   const current = await loaded.json()
+  assert.equal(current.path, undefined, "the settings path stays on this machine")
   const applied = await fetch(`${origin}/api/options`, {
     method: "POST",
     headers: { ...headers, "content-type": "application/json" },
     body: JSON.stringify({ revision: current.revision, options: { plans: { review: ["provider-a/new"] } } }),
   })
   assert.equal(applied.status, 200)
+  assert.equal((await applied.json()).path, undefined, "an apply never answers with the settings path")
   assert.equal(await readFile(join(root, "opencode.json"), "utf8"), text)
   assert.match(await readFile(join(root, "quartermaster.jsonc"), "utf8"), /provider-a\/new/)
   assert.equal(await readFile(join(other, "opencode.json"), "utf8"), text)
@@ -345,13 +347,24 @@ test("dashboard strips the report sections the page never reads and keeps the re
   assert.deepEqual(dashboard.report.totals, upstreamReport.totals)
 })
 
-test("redactDetail strips credentials in every URL-ish form, joins lines and caps the length", () => {
+test("redactDetail strips credentials and absolute paths, preserves URLs, joins lines and caps the length", () => {
   assert.equal(redactDetail("failed http://user:secret@127.0.0.1:4096/x"), "failed http://[redacted]@127.0.0.1:4096/x")
   assert.equal(redactDetail("failed https://token@host/x"), "failed https://[redacted]@host/x")
   assert.equal(redactDetail("bad opencode:hunter2@127.0.0.1 here"), "bad [redacted]@127.0.0.1 here")
   assert.equal(redactDetail("line one\r\nline two\nthree"), "line one line two three")
   assert.equal(redactDetail("x".repeat(500)).length, 200)
   for (const text of ["http://a:b@h", "a:b@h", "//tok@h"]) assert.doesNotMatch(redactDetail(text), /\bb@|tok@|a:b/)
+  for (const [input, leak] of [
+    ["EACCES: permission denied, open '/home/u/.config/opencode/opencode.json'", "/home/u"],
+    ["EACCES: permission denied, open /tmp/secret/opencode.json", "/tmp/secret"],
+    ["EACCES: permission denied, open 'C:\\Users\\u\\opencode.json'", "Users"],
+    ["failed reading C:/Users/u/opencode.json", "Users"],
+    ["failed reading \\\\fileserver\\share\\opencode.json", "fileserver"],
+  ]) {
+    const out = redactDetail(input)
+    assert.ok(!out.includes(leak), `expected ${JSON.stringify(input)} to redact ${leak}, got ${JSON.stringify(out)}`)
+    assert.match(out, /\[redacted\]/)
+  }
 })
 
 test("a failing status RPC reaches the 502 body as its own sanitised words", async (t) => {
@@ -524,7 +537,7 @@ test("local gateway saves the winning settings file outside the project", async 
   const pluginView = await readProjectQuartermasterOptions(root, sources)
   assert.equal(pluginView.writable, false)
   assert.equal(loaded.writable, true)
-  assert.equal(loaded.path, pluginView.path)
+  assert.equal(loaded.path, undefined, "the gateway never names the settings file it writes")
   assert.deepEqual(loaded.options.plans.review, ["provider-a/outside"])
   await assert.rejects(() => applyProjectQuartermasterOptions({
     directory: root, revision: loaded.revision, options: { plans: { review: ["provider-a/plugin"] } }, readConfiguration: sources,
@@ -536,6 +549,7 @@ test("local gateway saves the winning settings file outside the project", async 
   assert.equal(applied.status, 200)
   const saved = await applied.json()
   assert.equal(saved.writable, true)
+  assert.equal(saved.path, undefined)
   assert.deepEqual(saved.options.plans.review, ["provider-a/saved"])
   assert.match(await readFile(join(home, "quartermaster.jsonc"), "utf8"), /provider-a\/saved/)
   assert.equal(await readFile(join(home, "quartermaster.jsonc.quartermaster.bak"), "utf8"), outsideSettings)
@@ -556,6 +570,95 @@ test("local gateway saves the winning settings file outside the project", async 
   })
   assert.equal(refused.status, 409)
   assert.match(await readFile(join(home, "quartermaster.jsonc"), "utf8"), /provider-a\/saved/)
+})
+
+test("options and prune failures answer without filesystem paths or internal error text", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "qm-ui-errors-"))
+  const missing = join(root, "gone")
+  const registration = '{\n  "plugins": [{ "package": "quartermaster" }]\n}\n'
+  await writeFile(join(root, "opencode.json"), registration)
+  await writeFile(join(root, "quartermaster.jsonc"), "{}\n")
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    const location = url.searchParams.get("location[directory]")
+    // A native failure the host would relay verbatim if nothing mapped it.
+    if (url.pathname === "/api/project") {
+      response.writeHead(500, { "content-type": "application/json" })
+      return response.end(JSON.stringify({ error: `EACCES: permission denied, open '${join(missing, "projects.db")}'` }))
+    }
+    response.writeHead(200, { "content-type": "application/json" })
+    if (url.pathname === "/api/config") return response.end(JSON.stringify(await fixtureConfiguration(root)))
+    response.end(JSON.stringify({ directory: location, project: { id: "project-a", directory: location } }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const start = async (projectDirectory) => {
+    const local = createLocalUiServer({
+      openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "token", projectDirectory, port: 0,
+    })
+    await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+    return `http://127.0.0.1:${local.address().port}`
+  }
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  // A directory that vanished makes the reader throw a native ENOENT naming it.
+  const broken = await start(missing)
+  const headers = { origin: broken, "sec-fetch-site": "same-origin", "content-type": "application/json" }
+  const read = await fetch(`${broken}/api/options`, { headers })
+  assert.equal(read.status, 409)
+  assert.equal((await read.json()).error, "Project options could not be read")
+  const write = await fetch(`${broken}/api/options`, {
+    method: "POST", headers, body: JSON.stringify({ revision: 0, options: {} }),
+  })
+  assert.equal(write.status, 400)
+  assert.equal((await write.json()).error, "Project options could not be updated")
+  const prune = await fetch(`${broken}/api/prune-unlisted`, { method: "POST", headers, body: "{}" })
+  assert.equal(prune.status, 502)
+  assert.equal((await prune.json()).error, "Prune failed")
+
+  // Safe, actionable wording survives: a validation error and the lock note.
+  const origin = await start(root)
+  const liveHeaders = { origin, "sec-fetch-site": "same-origin", "content-type": "application/json" }
+  const current = await (await fetch(`${origin}/api/options`, { headers: liveHeaders })).json()
+  assert.equal(current.path, undefined)
+  const invalid = await fetch(`${origin}/api/options`, {
+    method: "POST", headers: liveHeaders, body: JSON.stringify({ revision: current.revision, options: { bogus: true } }),
+  })
+  assert.equal(invalid.status, 409)
+  assert.equal((await invalid.json()).error, "options.bogus: unknown field")
+  for (const [options, expected] of [
+    [{ agents: { "code-reviewer": "missing" } }, 'agents.code-reviewer: unknown plan "missing"'],
+    [{ usageSources: { "claude-agent": "bogus" } }, "usageSources.claude-agent: expected one of go, codex, cursor, claude-agent, antigravity"],
+    [{ categories: { fast: { models: ["provider-a/one"], pick: { by: "weighted-priority", weights: { "provider-a/other": 2 } } } } }, "categories.fast.pick.weights.provider-a/other: not a model in this category"],
+  ]) {
+    const rejected = await fetch(`${origin}/api/options`, {
+      method: "POST", headers: liveHeaders, body: JSON.stringify({ revision: current.revision, options }),
+    })
+    assert.equal(rejected.status, 400)
+    assert.equal((await rejected.json()).error, expected)
+  }
+  const lock = join(root, ".quartermaster-options.lock")
+  await mkdir(lock)
+  const busy = await fetch(`${origin}/api/options`, {
+    method: "POST", headers: liveHeaders, body: JSON.stringify({ revision: current.revision, options: {} }),
+  })
+  assert.equal(busy.status, 409)
+  assert.equal((await busy.json()).error,
+    "Project options update already in progress; if no apply is running, delete .quartermaster-options.lock")
+  await rm(lock, { recursive: true, force: true })
+
+  // Reader refusals keep their own wording on GET too, and never a paths or engine detail.
+  await writeFile(join(root, "quartermaster.jsonc"), '{ "plans": {} /* unterminated')
+  const unterminated = await fetch(`${origin}/api/options`, { headers: liveHeaders })
+  assert.equal(unterminated.status, 409)
+  assert.equal((await unterminated.json()).error, "Project config has an unterminated comment")
+  await writeFile(join(root, "quartermaster.jsonc"), '{ "plans": }')
+  const syntax = await fetch(`${origin}/api/options`, { headers: liveHeaders })
+  assert.equal(syntax.status, 409)
+  const syntaxMessage = (await syntax.json()).error
+  assert.match(syntaxMessage, /^Project config is not valid JSON: /)
+  assert.ok(!syntaxMessage.includes(root), `no filesystem path in the JSON refusal: ${syntaxMessage}`)
 })
 
 test("plugin startup leaves a busy local UI port alone and stops the process it starts", async () => {
@@ -796,13 +899,13 @@ test("POST /api/options keeps its error semantics for malformed handler bodies",
     body, signal: AbortSignal.timeout(3000),
   })
   const malformed = await post("{not json")
-  assert.equal(malformed.status, 409)
+  assert.equal(malformed.status, 400)
   assert.equal(typeof (await malformed.json()).error, "string")
   const shape = await post(JSON.stringify([]))
   assert.equal(shape.status, 400)
   assert.deepEqual(await shape.json(), { error: "expected options and revision" })
   const empty = await post("")
-  assert.equal(empty.status, 409)
+  assert.equal(empty.status, 400)
   // The gateway is still serving after each of them.
   assert.equal((await fetch(`${origin}/`, { headers: { "sec-fetch-site": "none" } })).status, 200)
   assert.ok(port > 0)
@@ -973,4 +1076,239 @@ test("a complete within-limit prune confirmation still runs the normal checks", 
   assert.ok([409, 502].includes(response.status), `status ${response.status}`)
   assert.ok(hits.length > 0, "the normal inventory check ran")
 })
+
+test("ensureLocalUi default probe recognizes a real createLocalUiServer without upstream", async (t) => {
+  const ui = createLocalUiServer({
+    openCodeURL: "http://127.0.0.1:1",
+    token: "test-token",
+    projectDirectory: process.cwd(),
+    port: 0,
+  })
+  await new Promise((done) => ui.listen(0, "127.0.0.1", done))
+  t.after(async () => {
+    ui.closeAllConnections?.()
+    await new Promise((done) => ui.close(done))
+  })
+  const port = ui.address().port
+  const status = await ensureLocalUi({
+    projectDirectory: process.cwd(),
+    env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+    spawnImpl: () => { throw new Error("unexpected spawn") },
+  })
+  assert.equal(status, "running")
+})
+
+test("ensureLocalUi default probe rejects foreign HTTP listeners instead of reporting running", async (t) => {
+  const redirectPaths = []
+  const cases = [
+    { name: "200 empty json", respond: (_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end("{}") } },
+    { name: "404 not found", respond: (_req, res) => { res.writeHead(404); res.end("not found") } },
+    { name: "302 redirect", respond: (req, res) => { redirectPaths.push(req.url); res.writeHead(302, { location: "/login" }); res.end() } },
+  ]
+  for (const { name, respond } of cases) {
+    const foreign = createServer(respond)
+    await new Promise((done) => foreign.listen(0, "127.0.0.1", done))
+    t.after(async () => {
+      foreign.closeAllConnections?.()
+      await new Promise((done) => foreign.close(done))
+    })
+    const port = foreign.address().port
+    await assert.rejects(
+      () => ensureLocalUi({
+        projectDirectory: process.cwd(),
+        env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+        spawnImpl: () => { throw new Error(`unexpected spawn for ${name}`) },
+      }),
+      /not Quartermaster local UI/,
+      `foreign listener (${name}) must not be treated as running`,
+    )
+  }
+  assert.deepEqual(redirectPaths, ["/api/health"], "redirect target /login must never be requested")
+})
+
+async function freeLoopbackPort() {
+  const probe = createServer()
+  await new Promise((done) => probe.listen(0, "127.0.0.1", done))
+  const port = probe.address().port
+  await new Promise((done) => probe.close(done))
+  return port
+}
+
+test("ensureLocalUi default probe treats ECONNREFUSED as closed and triggers spawn", async () => {
+  const port = await freeLoopbackPort()
+  let spawned = false
+  await assert.rejects(
+    () => ensureLocalUi({
+      projectDirectory: process.cwd(),
+      env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+      attempts: 1,
+      sleep: async () => {},
+      spawnImpl: () => {
+        spawned = true
+        return {
+          exitCode: null,
+          killed: false,
+          kill() { this.killed = true },
+          unref() {},
+          stderr: { setEncoding() {}, on() {}, unref() {} },
+        }
+      },
+    }),
+    /local UI did not accept connections/,
+  )
+  assert.equal(spawned, true)
+})
+
+test("ensureLocalUi rejects and kills spawned child if a foreign listener appears during polling", async (t) => {
+  const port = await freeLoopbackPort()
+  let killed = false
+  let foreign
+  let listening
+  t.after(async () => {
+    if (!foreign) return
+    foreign.closeAllConnections?.()
+    await new Promise((done) => foreign.close(done))
+  })
+  await assert.rejects(
+    () => ensureLocalUi({
+      projectDirectory: process.cwd(),
+      env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+      attempts: 3,
+      sleep: async () => { await listening },
+      spawnImpl: () => {
+        foreign = createServer((_req, res) => { res.writeHead(404); res.end("foreign") })
+        listening = new Promise((done) => foreign.listen(port, "127.0.0.1", done))
+        return {
+          exitCode: null,
+          killed: false,
+          kill() { killed = true; this.killed = true },
+          unref() {},
+          stderr: { setEncoding() {}, on() {}, unref() {} },
+        }
+      },
+    }),
+    /not Quartermaster local UI/,
+  )
+  assert.equal(killed, true)
+})
+
+test("ensureLocalUi default probe does not reject Fetch-blocked ports as foreign before loopback TCP", async (t) => {
+  let port
+  for (const candidate of [10080, 6000, 6665, 6666]) {
+    const server = createServer()
+    const bound = await new Promise((done) => {
+      server.once("error", () => done(false))
+      server.listen(candidate, "127.0.0.1", () => done(true))
+    })
+    if (bound) {
+      await new Promise((done) => server.close(done))
+      port = candidate
+      break
+    }
+  }
+  if (!port) return t.skip("no free Fetch-blocked port available")
+  let spawned = false
+  await assert.rejects(
+    () => ensureLocalUi({
+      projectDirectory: process.cwd(),
+      env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+      attempts: 1,
+      sleep: async () => {},
+      spawnImpl: () => {
+        spawned = true
+        return {
+          exitCode: null,
+          killed: false,
+          kill() { this.killed = true },
+          unref() {},
+          stderr: { setEncoding() {}, on() {}, unref() {} },
+        }
+      },
+    }),
+    /local UI did not accept connections/,
+  )
+  assert.equal(spawned, true)
+})
+
+test("GET /api/options redacts filesystem paths from upstream /api/config 500 errors", async (t) => {
+  const upstream = createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    if (url.pathname === "/api/location") {
+      response.writeHead(200, { "content-type": "application/json" })
+      return response.end(JSON.stringify(locationBody()))
+    }
+    response.writeHead(500, { "content-type": "application/json" })
+    response.end(JSON.stringify({ error: { message: "EACCES: permission denied, open '/tmp/secret/opencode.json'" } }))
+  })
+  await new Promise((done) => upstream.listen(0, "127.0.0.1", done))
+  t.after(() => new Promise((done, reject) => upstream.close((error) => error ? reject(error) : done())))
+  const local = createLocalUiServer({
+    openCodeURL: `http://127.0.0.1:${upstream.address().port}`,
+    token: "token",
+    projectDirectory: process.cwd(),
+    port: 0,
+  })
+  await new Promise((done) => local.listen(0, "127.0.0.1", done))
+  t.after(() => new Promise((done, reject) => local.close((error) => error ? reject(error) : done())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const response = await fetch(`${origin}/api/options`, { headers: { origin, "sec-fetch-site": "same-origin" } })
+  assert.equal(response.status, 409)
+  const body = await response.json()
+  assert.match(body.error, /^OpenCode \/api\/config returned HTTP 500: EACCES: permission denied, open '\[redacted\]'$/)
+  assert.ok(!body.error.includes("/tmp/secret"), `path leaked: ${body.error}`)
+})
+
+test("ensureLocalUi default probe treats a >500 ms /api/health timeout as retryable instead of foreign", { timeout: 10_000 }, async (t) => {
+  const port = await freeLoopbackPort()
+  let hits = 0
+  let killed = false
+  let stop
+  let slowServer
+  let listening
+  const pendingTimers = []
+  t.after(async () => {
+    for (const timer of pendingTimers) clearTimeout(timer)
+    stop?.()
+    if (!slowServer) return
+    slowServer.closeAllConnections?.()
+    await new Promise((done) => slowServer.close(done))
+  })
+  const status = await ensureLocalUi({
+    projectDirectory: process.cwd(),
+    env: { QUARTERMASTER_LOCAL_UI_PORT: String(port) },
+    attempts: 4,
+    sleep: async () => { await listening },
+    retain(fn) { stop = fn },
+    spawnImpl: () => {
+      slowServer = createServer((_req, res) => {
+        hits += 1
+        if (hits === 1) {
+          const timer = setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "content-type": "application/json" })
+              res.end(JSON.stringify({ ok: true, service: "quartermaster-local-ui" }))
+            }
+          }, 700)
+          timer.unref?.()
+          pendingTimers.push(timer)
+          return
+        }
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ ok: true, service: "quartermaster-local-ui" }))
+      })
+      listening = new Promise((done) => slowServer.listen(port, "127.0.0.1", done))
+      return {
+        exitCode: null,
+        killed: false,
+        kill() { killed = true; this.killed = true },
+        unref() {},
+        stderr: { setEncoding() {}, on() {}, unref() {} },
+      }
+    },
+  })
+  assert.equal(status, "started")
+  assert.equal(killed, false, "a slow /api/health probe must not kill the spawned local UI")
+  assert.ok(hits >= 2, `expected retry after slow probe, saw ${hits} hit(s)`)
+})
+
 

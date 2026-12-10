@@ -96,7 +96,9 @@ function addUnique(
   table.set(key, table.has(key) ? null : rows)
 }
 
-const CLAUDE_FAMILY_NAME = /^Claude (Opus|Sonnet|Haiku|Fable) (\d+(?:\.\d+)*)$/
+/** Claude tiers as the API catalog spells them; ids use the lowercased name. */
+export const CLAUDE_FAMILIES = ["Opus", "Sonnet", "Haiku", "Fable"] as const
+const CLAUDE_FAMILY_NAME = new RegExp(`^Claude (${CLAUDE_FAMILIES.join("|")}) (\\d+(?:\\.\\d+)*)$`)
 const NON_STABLE_ID = /(?:^|[-_])(preview|beta|experimental|fast|latest|deprecated)(?:$|[-_])/i
 const DATED_ID = /-\d{8}$|-\d{4}-\d{2}-\d{2}$/
 

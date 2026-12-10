@@ -129,7 +129,7 @@ test("closed windows are narrowed, preserving inferred boundaries and unknown va
     status: "ok", points: [point(2_000, value())], catalog: [{ secret: "x" }], cumulative: { observations: 9 },
     windows: [windowRow({ lastObservedAt: 901_000, nextObservedAt: 902_000, apiValue: { ...unpricedAged, secret: "x" }, maxed: { capturedAt: 901_000, value: { ...aged, secret: "x" }, secret: "x" }, finalEstimate: { ...estimate, boundaryPoint: { private: true }, secret: "x" }, secret: "x" }),
       windowRow({ deadlineCrossed: true, resetsAt: 2_500, resetEstimated: true, apiValue: unpriced })],
-    nextCursor: "2000", metadata: { rawRetentionMs: 100, rawSince: 5, pageSize: 2, rangeAppliesTo: "windows", closedRetention: "indefinite", secret: "x" },
+    nextCursor: "2000", metadata: { rawRetentionMs: 100, rawSince: 5, pageSize: 2, rangeAppliesTo: "windows", closedRetention: "bounded", closedWindowRetentionMs: 365 * 86_400_000, maxClosedWindowsPerSeries: 1_000, secret: "x" },
   } })
   const response = await get("kind=windows&sourceID=codex&windowName=weekly&from=1&to=3000&cursor=1&limit=2")
   assert.equal(response.status, 200)
@@ -149,7 +149,7 @@ test("closed windows are narrowed, preserving inferred boundaries and unknown va
   assert.equal("catalog" in body, false)
   assert.equal(body.nextCursor, "2000")
   assert.equal(body.dropped, 0)
-  assert.deepEqual(body.metadata, { rawRetentionMs: 100, rawSince: 5, pageSize: 2, rangeAppliesTo: "windows", closedRetention: "indefinite" })
+  assert.deepEqual(body.metadata, { rawRetentionMs: 100, rawSince: 5, pageSize: 2, rangeAppliesTo: "windows", closedRetention: "bounded", closedWindowRetentionMs: 365 * 86_400_000, maxClosedWindowsPerSeries: 1_000 })
 })
 
 test("a saved estimate crosses the gateway only in its validated shape", async (t) => {

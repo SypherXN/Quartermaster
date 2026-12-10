@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { registerAgentRouting } from "../src/agent-routing.ts"
-import { expandPlans, parseConfig, type ModelRef } from "../src/config.ts"
+import { expandPlan, expandPlans, parseConfig, type ModelRef } from "../src/config.ts"
 import {
-  orderCategoryByWeightedPace, orderCategoryByWeightedPriority, prioritizeProviders,
+  orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
+  orderCategoryByWeightedPriority, prioritizeProviders,
 } from "../src/decision.ts"
 import { quotaFreshHeadroom } from "../src/eligibility.ts"
 import { QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY } from "../src/quota-estimates.ts"
@@ -842,4 +843,183 @@ test("the routing preview matches live selection order with provider priority", 
   ])
   assert.equal(chosen(selectAgentModel(config, "reviewer", [first, second, third], open, 100)), "provider-b",
     "live selection follows the preview, slot order first")
+})
+
+test("expandPlan passes providerPriority as a tie-breaker for weighted and window-protection strategies without hard-reordering", () => {
+  const config = parseConfig({
+    categories: {
+      wp: { models: ["provider-a/m", "provider-b/m"], pick: { by: "weighted-pace" } },
+      wpr: { models: ["provider-a/m", "provider-b/m"], pick: { by: "weighted-priority", weights: { "provider-a/m": 1, "provider-b/m": 1 } } },
+      prot: { models: ["provider-a/m", "provider-b/m"], pick: { by: "window-protection" } },
+      resetSoonest: { models: ["provider-a/m", "provider-b/m"], pick: { by: "reset-soonest" } },
+      paceCat: { models: ["provider-a/m", "provider-b/m"], pick: { by: "pace" } },
+      plain: { models: ["provider-a/m", "provider-b/m"] },
+    },
+    plans: {
+      wp: ["@wp"],
+      wpr: ["@wpr"],
+      prot: ["@prot"],
+      resetPlan: ["@resetSoonest"],
+      pacePlan: ["@paceCat"],
+      plainPlan: ["@plain"],
+    },
+    providerPriority: ["provider-a"],
+  })
+
+  // When provider-b has clearly higher weight/pace, providerPriority ("provider-a") must NOT hard-reorder it.
+  const bWinsOrder = (category: (typeof config.categories)[string], priority?: readonly string[]) => {
+    const bFirst = (m: { providerID: string }) => m.providerID === "provider-b" ? 100 : 1
+    switch (category.pick?.by) {
+      case "weighted-pace":
+        return orderCategoryByWeightedPace(category, bFirst, "seed", undefined, priority)
+      case "weighted-priority":
+        return orderCategoryByWeightedPriority(category, bFirst, "seed", undefined, priority)
+      case "window-protection":
+        return orderCategoryByProtectedPace(category, bFirst, priority)
+      case "reset-soonest":
+        return orderCategory(category, (m) => ({ resetsAt: m.providerID === "provider-b" ? 100 : 200 }))
+      case "pace":
+        return orderCategoryByPace(category, bFirst)
+      default:
+        return category.models
+    }
+  }
+
+  assert.deepEqual(
+    expandPlan(config.plans.wp, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-b", "provider-a"],
+    "weighted-pace is not hard-reordered by providerPriority",
+  )
+  assert.deepEqual(
+    expandPlan(config.plans.wpr, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-b", "provider-a"],
+    "weighted-priority is not hard-reordered by providerPriority",
+  )
+  assert.deepEqual(
+    expandPlan(config.plans.prot, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-b", "provider-a"],
+    "window-protection is not hard-reordered by providerPriority",
+  )
+  // Non-weighted categories still apply prioritizeProviders as before.
+  assert.deepEqual(
+    expandPlan(config.plans.resetPlan, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-a", "provider-b"],
+    "reset-soonest category still applies prioritizeProviders",
+  )
+  assert.deepEqual(
+    expandPlan(config.plans.pacePlan, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-a", "provider-b"],
+    "pace category still applies prioritizeProviders",
+  )
+  assert.deepEqual(
+    expandPlan(config.plans.plainPlan, config.categories, bWinsOrder, config.providerPriority).map((m) => m.providerID),
+    ["provider-a", "provider-b"],
+    "plain category still applies prioritizeProviders",
+  )
+
+  // When scores/paces are unknown/tied, providerPriority ("provider-b") breaks ties inside all three strategies.
+  const tiedOrder = (category: (typeof config.categories)[string], priority?: readonly string[]) => {
+    const unknown = () => undefined
+    switch (category.pick?.by) {
+      case "weighted-pace":
+        return orderCategoryByWeightedPace(category, unknown, "seed", undefined, priority)
+      case "weighted-priority":
+        return orderCategoryByWeightedPriority(category, unknown, "seed", undefined, priority)
+      case "window-protection":
+        return orderCategoryByProtectedPace(category, unknown, priority)
+      default:
+        return category.models
+    }
+  }
+  for (const planID of ["wp", "wpr", "prot"] as const) {
+    assert.deepEqual(
+      expandPlan(config.plans[planID], config.categories, tiedOrder, ["provider-b"]).map((m) => m.providerID),
+      ["provider-b", "provider-a"],
+      `${planID} breaks ties using providerPriority`,
+    )
+  }
+})
+
+test("agent-routing respects weighted-pace over providerPriority when headroom differs, and breaks ties when usage is unknown", async (t) => {
+  const at = 5_000 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+  ]
+  const config = parseConfig({
+    categories: { fast: { models: ["codex/gpt-5.4", "go/glm-5"], pick: { by: "weighted-pace" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    providerPriority: ["codex"],
+  })
+  // Give go 100% headroom and codex 1% headroom so go overwhelmingly wins the weighted draw.
+  const usage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 99, state: "ok", resetsAt: at + 60 * MIN }]),
+    go: providerSource(at, [{ name: "5h", usedPercent: 0, state: "ok", resetsAt: at + 60 * MIN }]),
+  })
+  const h = await harness(config, models, { usage })
+  try {
+    let goSelected = 0
+    for (let index = 0; index < 20; index++) {
+      const id = `wp-prio-${index}`
+      h.sessions[id] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      if ((await h.routing.diagnoseSession(id))?.recommendation.selected?.providerID === "go") goSelected++
+    }
+    assert.ok(goSelected > 15, `expected go to win most draws despite providerPriority: ["codex"], saw ${goSelected}/20`)
+  } finally {
+    await h.routing.dispose()
+  }
+
+  // When usage is unavailable (unknown weights), providerPriority breaks the tie toward "go".
+  const tiedConfig = parseConfig({
+    categories: { fast: { models: ["codex/gpt-5.4", "go/glm-5"], pick: { by: "weighted-pace" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    providerPriority: ["go"],
+  })
+  const hTied = await harness(tiedConfig, models, { usage: { status: "unavailable", reason: "rpc-error" } })
+  try {
+    hTied.sessions["tied-1"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    assert.equal(
+      (await hTied.routing.diagnoseSession("tied-1"))?.recommendation.selected?.providerID,
+      "go",
+      "providerPriority breaks the tie when weighted-pace weights are unknown",
+    )
+  } finally {
+    await hTied.routing.dispose()
+  }
+})
+
+test("active sticky model stays first over providerPriority in a weighted-pace category", () => {
+  const unpreferred: ModelRef = { providerID: "provider-b", modelID: "m" }
+  const preferred: ModelRef = { providerID: "provider-a", modelID: "m" }
+  const config = parseConfig({
+    categories: { fast: { models: ["provider-a/m", "provider-b/m"], pick: { by: "weighted-pace" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    providerPriority: ["provider-a"],
+  })
+  const open = new Map<string, ModelEligibility>([
+    [modelKey(preferred), { status: "available" }],
+    [modelKey(unpreferred), { status: "available" }],
+  ])
+  const order = (category: (typeof config.categories)[string], priority?: readonly string[]) =>
+    orderCategoryByWeightedPace(category, () => undefined, "seed", undefined, priority)
+  const selection = selectAgentModel(
+    config,
+    "reviewer",
+    [preferred, unpreferred],
+    open,
+    100,
+    undefined,
+    undefined,
+    order,
+    { model: unpreferred, lastActiveAt: 90 },
+  )
+  assert.equal(selection.status, "selected")
+  assert.equal(selection.model.providerID, "provider-b", "sticky model stays selected over providerPriority")
+  assert.equal(selection.reason.code, "category-sticky")
 })

@@ -30,8 +30,8 @@
     "check": "npm run build && npm run typecheck && npm test"
   },
   "dependencies": {
-    "@opencode/client": "2.0.23",
-    "@opencode/plugin": "2.0.23"
+    "@opencode/client": "2.5.1",
+    "@opencode/plugin": "2.5.1"
   },
   "devDependencies": {
     "@types/node": "^24",

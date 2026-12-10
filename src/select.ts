@@ -190,8 +190,8 @@ export function selectAgentModel(
   const baseOrder: PlanOrder = order ?? ((category) => category.models)
   const activeSticky = sticky && now - sticky.lastActiveAt < STICKY_IDLE_MS ? sticky.model : undefined
   const activeKey = activeSticky === undefined ? undefined : exactModelKey(activeSticky)
-  const stickyOrder: PlanOrder = activeKey === undefined ? baseOrder : (category) => {
-    const members = baseOrder(category)
+  const stickyOrder: PlanOrder = activeKey === undefined ? baseOrder : (category, providerPriority) => {
+    const members = baseOrder(category, providerPriority)
     const index = members.findIndex((member) => exactModelKey(member) === activeKey)
     return index <= 0 ? members : [members[index], ...members.slice(0, index), ...members.slice(index + 1)]
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  modelsDevPricesFromData, readModelsDevPrices, resetModelsDevCache,
+  CLAUDE_FAMILIES, modelsDevPricesFromData, readModelsDevPrices, resetModelsDevCache,
 } from "../src/telemetry/models-dev.ts"
 import {
   pricesFromModels, quotaPricesFromModels, readQuotaPriceTable, resetPriceCache,
@@ -330,4 +330,28 @@ test("google-agy-acp models price from public models.dev google/anthropic rows a
   assert.equal(quota.get("google-agy-acp/claude-opus-5-5-medium")?.[0].cacheWrite, 5)
   assert.equal(quota.get("google-agy-acp/claude-sonnet-5-5-high")?.[0].input, 2)
   assert.equal(quota.has("google-agy-acp/gemini-pro-orchestrator-neon"), false)
+})
+
+test("one Claude family list drives catalog parsing and rolling alias lookup", () => {
+  assert.deepEqual([...CLAUDE_FAMILIES], ["Opus", "Sonnet", "Haiku", "Fable"])
+  const models: Record<string, unknown> = {}
+  for (const family of CLAUDE_FAMILIES) {
+    models[family] = {
+      id: `claude-${family.toLowerCase()}-9`, name: `Claude ${family} 9.1`, cost: { input: 9, output: 0 },
+    }
+  }
+  // No version, or a lowercased catalog name, is not a stable family.
+  models.noVersion = { id: "claude-opus-nover", name: "Claude Opus", cost: { input: 1, output: 0 } }
+  models.lowercase = { id: "claude-opus-lower", name: "claude opus 9", cost: { input: 1, output: 0 } }
+  const api = modelsDevPricesFromData({ anthropic: { models } })
+  assert.ok(api)
+  assert.equal(api.families?.size, CLAUDE_FAMILIES.length)
+  const host: CatalogModelLike[] = CLAUDE_FAMILIES.map((family) => ({
+    providerID: "claude-agent", id: family.toLowerCase(), modelID: family.toLowerCase(), name: family,
+  }))
+  const quota = quotaPricesFromModels(host, api)
+  for (const family of CLAUDE_FAMILIES) {
+    assert.equal(api.families?.get(family)?.version.join("."), "9.1", family)
+    assert.equal(quota.get(`claude-agent/${family.toLowerCase()}`)?.[0].input, 9, family)
+  }
 })

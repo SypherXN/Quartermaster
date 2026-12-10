@@ -186,7 +186,7 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
    stale readings, changing windows and insufficient history suppress projections.
    A separate archive keeps observed window readings and their cutoff forecasts for
    90 days; older readings roll into cumulative statistics per usage source and window.
-   Closed windows and their saved estimates are kept indefinitely.
+   Closed windows and their saved estimates are kept for up to 365 days and 1000 per series.
    This records observations while Quartermaster is running, not continuous provider
    history: missing observations and unknown resets are not reconstructed.
 - **Health:** `localEndpoints` opts local providers into credential-free,
@@ -196,13 +196,12 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   to 300000; `localHealthTimeoutMs` to 2000; `probeIntervalMs` to 300000;
   `probeMaxBackoffMs` to 1800000.
 - **Preferred providers:** `providerPriority` lists provider IDs, most preferred
-  first (default `[]`). It applies inside each category after that category's
-  `pick.by` strategy: models on a listed provider move ahead of the category's
-  other models, in the order the list names those providers, so two preferred
-  providers follow the list. Plan slot order is unchanged, so a later category
-  never jumps an earlier one. Use it to spend banked quota deliberately. It
-  never changes eligibility or cooldowns, and a listed model still falls
-  through to the next model when ineligible. An empty list changes nothing.
+  first (default `[]`). Inside `in-order`, `reset-soonest`, and `pace`
+  categories it moves listed providers ahead of other models, whereas inside
+  `weighted-pace`, `weighted-priority`, and `window-protection` categories it
+  acts as a tie-breaker (ahead of `pick.path`) so quota and weight signals still
+  govern selection. Plan slot order, eligibility, and cooldowns are unchanged,
+  and an empty list changes nothing.
 - **Shared rate limits:** `sharedRateLimits` lists groups of fully qualified
   model IDs that share one limit bucket. A temporary rate limit or confirmed
   quota error on any member cools the whole group for `providerCooldownMs`.
@@ -439,8 +438,11 @@ does not backfill times when Quartermaster was not running.
 ordered by `lastObservedAt` with a strictly-after timestamp cursor; here `from`,
 `to` and `cursor` all apply to `lastObservedAt`. Such a page has no raw points,
 no cumulative row and no catalog, and it never folds or deletes anything. Closed
-rows are kept indefinitely, while the raw diagnostic points remain on the
-90-day fold. Each row carries observed boundary evidence, `nextObservedAt` and
+rows are bounded to 365 days and 1000 per series; they are pruned during
+retention maintenance on record and points reads, never on a `kind: "windows"`
+read. Metadata reports `closedRetention: "bounded"` with
+`closedWindowRetentionMs` and `maxClosedWindowsPerSeries`. The raw diagnostic
+points remain on the 90-day fold. Each row carries observed boundary evidence, `nextObservedAt` and
 the optional `instanceAnchorAt` (the first durable observation of that cycle,
 never a claimed provider start). `finalEstimate` is the full frozen
 API-equivalent value; only its `projectedFullUSD` is an amount, and an
@@ -477,8 +479,9 @@ twice. Plugin reports remain unverified.
 
 Folding uses a recoverable journal and durable event-ID markers to prevent
 interrupted writes or replayed events from double-counting. The markers contain
-no event contents and remain after raw records expire. This assumes one active
-ledger writer per storage domain.
+no event contents. Fold tombstones are retained for 90 days (capped at 50,000),
+and retired per-session lifetime rows compact after 90 days into aggregate rows
+without a session ID. This assumes one active ledger writer per storage domain.
 
 There is no quota forecast warm-up for recorded Usage values. They are API-price
 equivalents, not bills; configured estimates, host-reported amounts, and budget
@@ -553,11 +556,13 @@ observation clock. A window without a projection is saved as unavailable with it
 reason, never as zero and never with the subtotal or a maxed snapshot. Saving
 freezes the dollars: later records, deletions, price changes and alias upgrades
 do not reprice a closed window, and work in the uncertain boundary gap stays
-unallocated. Closed windows are kept indefinitely and are not limited to 90 days;
-raw observations still fold after 90 days. `quotaHistory` serves both families
+unallocated. Closed windows are kept for up to 365 days and 1000 per series, not just 90 days
+(pruned during retention maintenance on record and points reads, never on
+`kind: "windows"` reads); raw observations still fold after 90 days. `quotaHistory` serves both families
 with `kind: "points" | "windows"` (windows need one `sourceID` and `windowName`),
 uses ascending `lastObservedAt` timestamp cursors for windows, and marks the
-closed history as indefinite in its metadata. Older cumulative USD totals add
+closed history as bounded in its metadata (`closedRetention: "bounded"`,
+`closedWindowRetentionMs`, `maxClosedWindowsPerSeries`). Older cumulative USD totals add
 only closed reset segments' known subtotals and remain marked incomplete; maxed
 snapshots and full-allowance projections are non-additive statistics. Overlapping
 windows cover the same work, so never add their estimates. Valuation never

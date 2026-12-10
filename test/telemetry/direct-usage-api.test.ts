@@ -388,3 +388,70 @@ test("malformed money fails closed and is never deleted", async () => {
   await assert.rejects(ledger.snapshot())
   assert.equal(storage.values.has(validKey), true)
 })
+
+test("prunes direct-usage fold tombstones after tombstoneRetentionMs and maxTombstones while blocking replay inside the window", async () => {
+  const storage = new MemoryStorage()
+  let clock = 1_000_000_000
+  const ledger = new DirectUsageLedger(storage as unknown as StorageDomain, {
+    now: () => clock,
+    retentionMs: 50,
+    tombstoneRetentionMs: DAY_MS,
+    maxTombstones: 2,
+  })
+  const tombstones = () => [...storage.values.keys()].filter((key) => key.startsWith(TOMBSTONE))
+
+  await ledger.record(input("d1", 100))
+  await ledger.record(input("d2", 100))
+  clock += DAY_MS
+  await ledger.snapshot()
+  assert.equal(tombstones().length, 2)
+
+  // Within tombstoneRetentionMs: replay is blocked.
+  clock += DAY_MS - 1
+  const blocked = await ledger.record(input("d1", 100))
+  assert.equal(blocked.replaced, true)
+  assert.equal((await ledger.snapshot()).lifetime[0]?.records, 2)
+
+  // Past tombstoneRetentionMs: old tombstones are pruned.
+  clock += 2
+  await ledger.snapshot()
+  assert.equal(tombstones().length, 0)
+
+  // Cap pruning: keeps only the 2 newest tombstones.
+  await ledger.record(input("c1", 100))
+  clock += DAY_MS
+  await ledger.record(input("c2", 100))
+  await ledger.record(input("c3", 100))
+  clock += DAY_MS
+  await ledger.snapshot()
+  assert.equal(tombstones().length, 2)
+  assert.equal(tombstones().some((key) => key.includes("c1")), false)
+  assert.equal(tombstones().some((key) => key.includes("c2")), true)
+  assert.equal(tombstones().some((key) => key.includes("c3")), true)
+
+  // Replay of kept tombstone c2 is still blocked.
+  await ledger.record(input("c2", 100))
+  assert.equal((await ledger.snapshot()).lifetime[0]?.records, 5)
+})
+
+test("legacy direct-usage tombstones without foldedAt are evicted before newer timestamped ones and survivors are stamped", async () => {
+  const storage = new MemoryStorage()
+  let clock = 1_000_000_000
+  const ledger = new DirectUsageLedger(storage as unknown as StorageDomain, {
+    now: () => clock,
+    retentionMs: 50,
+    tombstoneRetentionMs: 10 * DAY_MS,
+    maxTombstones: 2,
+  })
+  await ledger.record(input("recent-1", 100))
+  storage.values.set(`${TOMBSTONE}legacy-a`, { version: 1 })
+  storage.values.set(`${TOMBSTONE}legacy-b`, { version: 1 })
+
+  clock += DAY_MS
+  await ledger.snapshot()
+
+  const recentTombstoneKey = `${TOMBSTONE}${encodeURIComponent(JSON.stringify(["project-a", "opr", "recent-1"]))}`
+  assert.equal(storage.values.has(`${TOMBSTONE}legacy-a`), false)
+  assert.equal(storage.values.has(recentTombstoneKey), true)
+  assert.deepEqual(storage.values.get(`${TOMBSTONE}legacy-b`), { version: 1, foldedAt: clock })
+})

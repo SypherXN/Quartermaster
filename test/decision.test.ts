@@ -3,7 +3,7 @@ import test from "node:test"
 import type { CategoryDef, ModelRef } from "../src/config.ts"
 import {
   orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
-  orderCategoryByWeightedPriority, priorityWeight,
+  orderCategoryByWeightedPriority, prioritizeProviders, priorityWeight,
 } from "../src/decision.ts"
 
 const model = (providerID: string, modelID: string): ModelRef => ({ providerID, modelID })
@@ -245,5 +245,144 @@ test("window protection keeps the pace ranking and only claims its own strategy"
   assert.deepEqual(
     orderCategoryByProtectedPace(category(protectedCategory.models, { by: "pace" }), pace({})),
     protectedCategory.models,
+  )
+})
+
+test("variant duplicates take their own priority step instead of the first entry's weight", () => {
+  const high: ModelRef = { providerID: "a", modelID: "x", variant: "high" }
+  const low: ModelRef = { providerID: "a", modelID: "x", variant: "low" }
+  const listed = category([high, low, model("b", "y")], { by: "weighted-priority" })
+  assert.deepEqual(
+    listed.models.map((entry) => priorityWeight(listed, entry)),
+    [1, 0.5, 0.25],
+    "the second variant is position 1, not a copy of position 0",
+  )
+  const plain = category([model("a", "x"), model("a", "y")], { by: "weighted-priority" })
+  assert.deepEqual(plain.models.map((entry) => priorityWeight(plain, entry)), [1, 0.5])
+
+  // An explicit weight is keyed by provider/model, so both variants share it.
+  const weighted = category([high, low], { by: "weighted-priority", weights: { "a/x": 3 } })
+  assert.deepEqual(weighted.models.map((entry) => priorityWeight(weighted, entry)), [3, 3])
+})
+
+test("provider:family matching lowercases the provider and ignores empty segments", () => {
+  const gemini: ModelRef = { providerID: "Google-Agy-ACP", modelID: "gemini-4-neon" }
+  const claude: ModelRef = { providerID: "Google-Agy-ACP", modelID: "claude-opus-5-5" }
+  assert.deepEqual(
+    prioritizeProviders([claude, gemini], ["google-agy-acp:gemini"]).map((entry) => entry.modelID),
+    ["gemini-4-neon", "claude-opus-5-5"],
+    "the provider segment matches case-insensitively",
+  )
+  assert.deepEqual(
+    prioritizeProviders([claude, gemini], [":gemini", "google-agy-acp:"]).map((entry) => entry.modelID),
+    ["claude-opus-5-5", "gemini-4-neon"],
+    "empty provider or family segments never match",
+  )
+})
+
+test("window-protection uses providerPriority only to break pace ties, ahead of pick.path", () => {
+  const protectedCategory = category(
+    [model("risky", "a"), model("safe", "b")],
+    { by: "window-protection", path: ["risky"] },
+  )
+  assert.deepEqual(
+    orderCategoryByProtectedPace(protectedCategory, pace({ risky: 0.12, safe: 0.3 }), ["risky"]).map((entry) => entry.providerID),
+    ["safe", "risky"],
+    "higher pace still wins even when providerPriority prefers the lower-pace provider",
+  )
+
+  const tied = category(
+    [model("a", "gemini-4-neon"), model("b", "x"), model("a", "claude-opus-5-5")],
+    { by: "window-protection", path: ["b", "a"] },
+  )
+  assert.deepEqual(
+    orderCategoryByProtectedPace(tied, pace({ a: 0.25, b: 0.25 }), ["a:claude_gpt", "b"]).map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["a/claude-opus-5-5", "b/x", "a/gemini-4-neon"],
+    "equal paces break ties by providerPriority (including providerID:family) before pick.path",
+  )
+  assert.deepEqual(
+    orderCategoryByProtectedPace(tied, pace({}), ["a:claude_gpt"]).map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["a/claude-opus-5-5", "b/x", "a/gemini-4-neon"],
+    "unknown paces tie and break by providerPriority before pick.path",
+  )
+})
+
+test("weighted-pace and weighted-priority use providerPriority as a tie-breaker between and within groups", () => {
+  const unknownPace = category(
+    [model("a", "x"), model("b", "y"), model("c", "z")],
+    { by: "weighted-pace", path: ["a", "b", "c"] },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPace(unknownPace, pace({}), "seed", undefined, ["c", "b"]).map((entry) => entry.providerID),
+    ["c", "b", "a"],
+    "unknown weights tie on Infinity score and break by providerPriority before pick.path",
+  )
+
+  const sameGroup = category(
+    [model("google-agy-acp", "gemini-4-neon"), model("google-agy-acp", "claude-opus-5-5")],
+    { by: "weighted-pace" },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPace(sameGroup, pace({ "google-agy-acp": 50 }), "seed", undefined, ["google-agy-acp:claude_gpt"])
+      .map((entry) => entry.modelID),
+    ["claude-opus-5-5", "gemini-4-neon"],
+    "within a single weighted-pace group, providerID:family breaks member order",
+  )
+
+  const groupKey = (entry: Pick<ModelRef, "providerID" | "modelID">) =>
+    entry.modelID.startsWith("claude") ? `${entry.providerID}:claude_gpt` : `${entry.providerID}:gemini`
+  const unknownFamilies = category(
+    [model("google-agy-acp", "gemini-4-neon"), model("google-agy-acp", "claude-opus-5-5")],
+    { by: "weighted-priority" },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(unknownFamilies, pace({}), "seed", groupKey, ["google-agy-acp:claude_gpt"])
+      .map((entry) => entry.modelID),
+    ["claude-opus-5-5", "gemini-4-neon"],
+    "unknown weighted-priority groups tie on Infinity score and break by providerID:family",
+  )
+
+  const equalSiblingWeights = category(
+    [model("google-agy-acp", "gemini-4-neon"), model("google-agy-acp", "claude-opus-5-5")],
+    { by: "weighted-priority", weights: { "google-agy-acp/gemini-4-neon": 2, "google-agy-acp/claude-opus-5-5": 2 } },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(equalSiblingWeights, pace({ "google-agy-acp": 50 }), "seed", undefined, ["google-agy-acp:claude_gpt"])
+      .map((entry) => entry.modelID),
+    ["claude-opus-5-5", "gemini-4-neon"],
+    "equal-weight siblings within a weighted-priority group break ties by providerPriority",
+  )
+
+  const unequalSiblingWeights = category(
+    [model("google-agy-acp", "gemini-4-neon"), model("google-agy-acp", "claude-opus-5-5")],
+    { by: "weighted-priority", weights: { "google-agy-acp/gemini-4-neon": 5, "google-agy-acp/claude-opus-5-5": 1 } },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(unequalSiblingWeights, pace({ "google-agy-acp": 50 }), "seed", undefined, ["google-agy-acp:claude_gpt"])
+      .map((entry) => entry.modelID),
+    ["gemini-4-neon", "claude-opus-5-5"],
+    "higher resolved weight in weighted-priority still beats a providerPriority-preferred sibling",
+  )
+
+  const tiedMixedGroup = category(
+    [model("a", "gemini-4-neon"), model("a", "llama-3"), model("b", "x")],
+    { by: "weighted-pace" },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPace(tiedMixedGroup, pace({}), "seed", undefined, ["a:gemini", "b"])
+      .map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["a/gemini-4-neon", "b/x", "a/llama-3"],
+    "tied weighted-pace groups rank individual candidates by providerPriority without promoting unranked siblings",
+  )
+
+  const tiedMixedPriority = category(
+    [model("a", "gemini-4-neon"), model("a", "llama-3"), model("b", "x")],
+    { by: "weighted-priority" },
+  )
+  assert.deepEqual(
+    orderCategoryByWeightedPriority(tiedMixedPriority, pace({}), "seed", undefined, ["a:gemini", "b"])
+      .map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["a/gemini-4-neon", "b/x", "a/llama-3"],
+    "tied weighted-priority groups rank individual candidates by providerPriority without promoting unranked siblings",
   )
 })

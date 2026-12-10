@@ -159,12 +159,15 @@ The seed includes session, agent, plan and clock hour. Repeating diagnostics
 with the same context and evidence does not consume a turn or change a scheduler
 counter. Without a session ID, calls share the agent/plan/hour draw; they are not
 independent draws per RPC. Missing, zero or invalid weights follow positive
-weights, using `pick.path` and then file order as fallbacks.
+weights, breaking ties by `providerPriority`, then `pick.path`, and then file
+order.
 
 Weighted pace, weighted priority and window protection all require
 authenticated, error-free quota observations no older than five minutes, with
-finite percentages from 0 to 100 and future resets. Eligibility, pins and
-exclusive reservations still apply.
+finite percentages from 0 to 100 and future resets, and use `providerPriority`
+only as a tie-breaker ahead of `pick.path` (whereas `in-order`, `reset-soonest`,
+and `pace` use `providerPriority` as a hard provider ordering). Eligibility, pins
+and exclusive reservations still apply.
 
 ## Weighted priority: prefer the list, still follow usage
 

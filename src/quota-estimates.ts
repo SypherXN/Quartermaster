@@ -14,15 +14,30 @@ const MIN_SPAN_MS = 15 * 60_000
 const MAX_SAMPLES = 120
 const MAX_SERIES = 32
 
-const WINDOW_FAMILY_SUFFIX = /_(?:daily|weekly|monthly|\d+[hd])$/i
+// The one canonical window-name pattern: an optional `<prefix>_` and a cadence.
+const WINDOW_NAME = /^(?:(.+)_)?(daily|weekly|monthly|\d+[hd])$/i
+
+/** Split a window name into its optional prefix and lower-cased cadence suffix. */
+export function parseWindowName(name: string): { prefix?: string; cadence: string } | undefined {
+  if (typeof name !== "string") return undefined
+  const match = WINDOW_NAME.exec(name)
+  return match ? { prefix: match[1], cadence: match[2].toLowerCase() } : undefined
+}
 
 /** Derive a model family from a window name; Codex tier labels are not families. */
 export function windowFamily(name: string): string | undefined {
-  if (typeof name !== "string") return undefined
-  const match = WINDOW_FAMILY_SUFFIX.exec(name)
-  if (!match) return undefined
-  const family = name.slice(0, match.index).toLowerCase()
+  const family = parseWindowName(name)?.prefix?.toLowerCase()
   return !family || family === "primary" || family === "secondary" ? undefined : family
+}
+
+/** Weekly and monthly allowances, including the `7d` and `30d` spellings. */
+export function isLongWindow(name: string): boolean {
+  const cadence = parseWindowName(name)?.cadence
+  return cadence === "weekly" || cadence === "monthly" || cadence === "7d" || cadence === "30d"
+}
+
+export function isMonthlyWindow(name: string): boolean {
+  return parseWindowName(name)?.cadence === "monthly"
 }
 
 /** True when the model ID contains a token of the family (e.g. `gemini` or `claude_gpt`). */

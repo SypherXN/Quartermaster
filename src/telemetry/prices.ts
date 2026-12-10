@@ -1,6 +1,6 @@
 // Catalog pricing for token costs. The host exposes prices only through the
 // async model catalog, so the report reads them through a short-lived cache.
-import { peekModelsDevPrices, readModelsDevPrices, type ModelsDevPrices } from "./models-dev.ts"
+import { CLAUDE_FAMILIES, peekModelsDevPrices, readModelsDevPrices, type ModelsDevPrices } from "./models-dev.ts"
 
 export interface CatalogPrice {
   // null means the price applies regardless of context size.
@@ -137,9 +137,10 @@ const QUOTA_PRICE_EQUIVALENTS: readonly QuotaPriceEquivalent[] = [
   { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-hydrogen-medium", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
 ]
 
-const ROLLING_CLAUDE_FAMILIES: ReadonlyMap<string, string> = new Map([
-  ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"],
-])
+// Rolling alias ids are the lowercased family name (the same list models-dev parses).
+const ROLLING_CLAUDE_FAMILIES: ReadonlyMap<string, string> = new Map(
+  CLAUDE_FAMILIES.map((family) => [family.toLowerCase(), family]),
+)
 const AGY_EFFORT_SUFFIX = /-(?:low|medium|high|xhigh)$/
 
 const hasPositivePrice = (rows: readonly CatalogPrice[] | undefined): rows is readonly CatalogPrice[] =>

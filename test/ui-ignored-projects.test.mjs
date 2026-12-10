@@ -207,7 +207,7 @@ test("Apply posts the edited paths with every other draft option preserved", asy
   assert.deepEqual(harness.requests(), ["/api/options"], "a second click must not start another save")
   harness.respond({
     ok: true,
-    json: async () => ({ revision: 2, options: harness.body().options, writable: true, path: "fixture/settings.jsonc" }),
+    json: async () => ({ revision: 2, options: harness.body().options, writable: true }),
   })
   await pending
   assert.deepEqual(harness.body(), {

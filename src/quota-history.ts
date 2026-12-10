@@ -15,13 +15,16 @@ import type { UsageReadResult, UsageSourceID, UsageWindow, UsageWindowState } fr
  * (sourceID + windowName), so the archive costs one small head row, one row per
  * observation, and at most one folded row per series.
  *
- * Closed windows are a separate, never-folded family. When a new observation
+ * Closed windows are a separate, never-folded family, bounded to 365 days and
+ * 1000 per series by retention maintenance. When a new observation
  * suggests a boundary (a percent drop or a crossed reset deadline),
  * one small row freezes what was last seen of that window, so past windows
  * survive reset and the 90-day raw fold. Only the observations on either side
  * of a boundary are known: no start or end time is invented.
  */
 export const QUOTA_HISTORY_RETENTION_MS = 90 * 86_400_000
+export const QUOTA_CLOSED_WINDOW_RETENTION_MS = 365 * 86_400_000
+export const QUOTA_CLOSED_WINDOWS_MAX_PER_SERIES = 1_000
 export const QUOTA_HISTORY_MAX_PAGE = 1_000
 export const QUOTA_HISTORY_DEFAULT_LIMIT = 200
 /**
@@ -198,8 +201,10 @@ export interface QuotaHistoryMetadata {
   /** "windows": from, to and cursor apply to each row's lastObservedAt. */
   rangeAppliesTo: "points" | "windows"
   retentionMaintenance: "folds before every read; batches hourly on record"
-    | "closed windows are kept indefinitely; a window query never folds or deletes"
-  closedRetention?: "indefinite"
+    | "closed windows are pruned by age and per-series cap during retention maintenance; a window query never folds or deletes"
+  closedRetention?: "bounded"
+  closedWindowRetentionMs?: number
+  maxClosedWindowsPerSeries?: number
 }
 
 export interface QuotaHistoryQuery {
@@ -725,11 +730,18 @@ function addToCumulative(row: StoredCumulative, point: QuotaHistoryPoint): void 
   addApiValueTotals(row, point)
 }
 
+export interface QuotaHistoryOptions {
+  closedWindowRetentionMs?: number
+  maxClosedWindowsPerSeries?: number
+}
+
 export class QuotaHistory {
   private readonly storage: Storage
   private readonly clock: () => number
   private readonly measuredBetween?: QuotaMeasuredBetween
   private readonly recordScan?: QuotaRecordScan
+  private readonly closedWindowRetentionMs: number
+  private readonly maxClosedWindowsPerSeries: number
   private heads = new Map<string, Head>()
   private missing = new Set<string>()
   // Last observation clock already valued per series, so a cached clock is seeded once.
@@ -739,11 +751,19 @@ export class QuotaHistory {
   // One entry per series; a different anchor or observation clock replaces it.
   private readonly openMeasuredCache = new Map<string, { at: number; measured: QuotaHistorySavedMeasurement }>()
 
-  constructor(storage: Storage, now: () => number = Date.now, measuredBetween?: QuotaMeasuredBetween, recordScan?: QuotaRecordScan) {
+  constructor(
+    storage: Storage,
+    now: () => number = Date.now,
+    measuredBetween?: QuotaMeasuredBetween,
+    recordScan?: QuotaRecordScan,
+    options: QuotaHistoryOptions = {},
+  ) {
     this.storage = storage
     this.clock = now
     this.measuredBetween = measuredBetween
     this.recordScan = recordScan
+    this.closedWindowRetentionMs = Math.max(1, options.closedWindowRetentionMs ?? QUOTA_CLOSED_WINDOW_RETENTION_MS)
+    this.maxClosedWindowsPerSeries = Math.max(0, Math.floor(options.maxClosedWindowsPerSeries ?? QUOTA_CLOSED_WINDOWS_MAX_PER_SERIES))
   }
 
   /**
@@ -976,8 +996,10 @@ export class QuotaHistory {
               pointScope: "one source and window per query",
               cumulativeBasis: "not applicable to closed-window queries",
               rangeAppliesTo: "windows",
-              retentionMaintenance: "closed windows are kept indefinitely; a window query never folds or deletes",
-              closedRetention: "indefinite",
+              retentionMaintenance: "closed windows are pruned by age and per-series cap during retention maintenance; a window query never folds or deletes",
+              closedRetention: "bounded",
+              closedWindowRetentionMs: this.closedWindowRetentionMs,
+              maxClosedWindowsPerSeries: this.maxClosedWindowsPerSeries,
             },
           }
         } catch {
@@ -1414,10 +1436,6 @@ export class QuotaHistory {
    * An unreadable store aborts (the caller read the point strictly); a missing or
    * malformed previous point leaves its value absent, because a missing value is
    * not zero. The row is never rewritten once stored.
-   *
-   * ponytail: closed windows are never pruned. A series adds at most one small row
-   * per observed boundary (including rolling declines). Add an explicit archival
-   * retention policy if that growth becomes material.
    */
   private async settleWindow(
     head: Head,
@@ -1532,8 +1550,45 @@ export class QuotaHistory {
 
   private async compactLocked(now: number): Promise<void> {
     const cutoff = now - QUOTA_HISTORY_RETENTION_MS
+    const windowCutoff = now - this.closedWindowRetentionMs
     for (const { head } of await this.scanHeads()) {
       await this.foldSeries(head, cutoff, now)
+      await this.pruneWindows(head, windowCutoff)
+    }
+  }
+
+  private async pruneWindows(head: Head, cutoff: number): Promise<void> {
+    const prefix = windowPrefix(head.sourceID, head.windowName)
+    const kept: Array<{ key: string; at: number }> = []
+    const removeKeys: string[] = []
+    let after: string | undefined
+    while (true) {
+      const page = await this.scanPage(prefix, after)
+      for (const entry of page.entries) {
+        const row = asWindow(entry.value)
+        if (!row || entry.key !== windowKey(row.sourceID, row.windowName, row.lastObservedAt)) {
+          continue
+        }
+        if (row.lastObservedAt === head.lastObservedAt) {
+          continue
+        }
+        if (row.lastObservedAt < cutoff) {
+          removeKeys.push(entry.key)
+        } else {
+          kept.push({ key: entry.key, at: row.lastObservedAt })
+        }
+      }
+      if (!page.next || page.next === after) break
+      after = page.next
+      await yieldToHost()
+    }
+    if (kept.length > this.maxClosedWindowsPerSeries) {
+      kept.sort((a, b) => a.at - b.at || a.key.localeCompare(b.key))
+      const excess = kept.length - this.maxClosedWindowsPerSeries
+      for (let i = 0; i < excess; i++) removeKeys.push(kept[i]!.key)
+    }
+    for (const key of removeKeys) {
+      await this.storage.remove!(key)
     }
   }
 

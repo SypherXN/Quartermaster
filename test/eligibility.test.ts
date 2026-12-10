@@ -13,6 +13,11 @@ import { normalizeUsageSnapshot } from "../src/usage.ts"
 /** A reading that carries a snapshot, so tests can read and adjust it without narrowing. */
 type UsageOk = Extract<UsageReadResult, { status: "ok" }>
 
+// A fresh observation clock for the fixture helpers. Eligibility now reads
+// freshness at the routing clock, so a source built without an explicit time must
+// be current relative to the default `Date.now()`.
+const CHECKED_AT = Date.now()
+
 const registry: ModelRef[] = [
   { providerID: "opencode-go", modelID: "paid-one" },
   { providerID: "opencode-go", modelID: "paid-two" },
@@ -24,7 +29,7 @@ const registry: ModelRef[] = [
 function source(availability: UsageSource["availability"], nextAvailableAt: number | null = null): UsageSource {
   return {
     authenticated: true,
-    checkedAt: 1_000,
+    checkedAt: CHECKED_AT,
     stale: false,
     error: null,
     windows: availability === "limited"
@@ -41,7 +46,7 @@ function usage(go: UsageSource["availability"], codex: UsageSource["availability
   return {
     status: "ok",
     snapshot: {
-      updatedAt: 1_000,
+      updatedAt: CHECKED_AT,
       sources: {
         go: source(go, nextAvailableAt),
         codex: source(codex),
@@ -67,7 +72,7 @@ function withGoWindows(windows: UsageSource["windows"], stale = false): UsageOk 
 
 test("pace is limited by the tightest window, and finished ones stop constraining", () => {
   const minute = 60_000
-  const at = 1_000 * minute
+  const at = CHECKED_AT
   const reading = withGoWindows([
     // Roomy short window: 96% left over 40 minutes, so 2.4% a minute.
     { name: "rolling", usedPercent: 4, state: "ok", resetsAt: at + 40 * minute },
@@ -432,11 +437,19 @@ test("window protection only trusts fresh authenticated observations", () => {  
     assert.equal(quotaFreshHeadroom(sources, reading, at)(model), undefined, JSON.stringify(over))
   }
 
-  // The new strategies demand a fresh clock; the older pace strategy keeps its
-  // previous stale-flag-only rule.
+  // All quota strategies demand a fresh observation within the TTL, even when stale is false.
   const old = readingAt(at, { go: freshSourceAt(at - 6 * MINUTE, [window]) })
   assert.equal(quotaFreshHeadroom(sources, old, at)(model), undefined)
-  assert.equal(quotaPaces(sources, old, at)(model), (100 - 80) / 60)
+  assert.equal(quotaPaces(sources, old, at)(model), undefined)
+
+  // Aged stale: false evidence loses to fresh evidence in plain pace.
+  const mixedFreshness = readingAt(at, {
+    go: freshSourceAt(at - 6 * MINUTE, [{ name: "block", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]),
+    codex: freshSourceAt(at, [{ name: "block", usedPercent: 80, state: "ok", resetsAt: at + 60 * MINUTE }]),
+  })
+  const mixedPace = quotaPaces({ "opencode-go": "go", openai: "codex" }, mixedFreshness, at)
+  assert.equal(mixedPace({ providerID: "opencode-go", modelID: "go-model" }), undefined)
+  assert.equal(mixedPace({ providerID: "openai", modelID: "codex-model" }), (100 - 80) / 60)
 })
 
 test("the evidence strategies drop malformed numeric windows instead of ranking NaN", () => {
@@ -486,7 +499,7 @@ test("window families isolate independent buckets on multi-family sources", () =
 
   // The aggregate says "limited" when Claude/GPT is full, but Gemini still has room.
   const claudeFull = acpReading({ gemini5h: 10, geminiWeekly: 1.07, claude5h: 100, claudeWeekly: 50 })
-  const claudeFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], claudeFull)
+  const claudeFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], claudeFull, at)
   assert.equal(claudeFullEligibility.get(modelKey(gemini))?.status, "available")
   assert.equal(claudeFullEligibility.get(modelKey(claude))?.status, "limited")
   assert.equal(claudeFullEligibility.get(modelKey(gpt))?.status, "limited")
@@ -501,12 +514,12 @@ test("window families isolate independent buckets on multi-family sources", () =
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(claude), 50)
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(gpt), 50)
   assert.equal(quotaFreshHeadroom(sources, claudeFull, at)(unmatched), 50)
-  assert.equal(quotaClocks(sources, claudeFull)(gemini)?.resetsAt, at + 4 * 60 * MINUTE)
-  assert.equal(quotaClocks(sources, claudeFull)(claude)?.resetsAt, at + 2 * 60 * MINUTE)
+  assert.equal(quotaClocks(sources, claudeFull, at)(gemini)?.resetsAt, at + 4 * 60 * MINUTE)
+  assert.equal(quotaClocks(sources, claudeFull, at)(claude)?.resetsAt, at + 2 * 60 * MINUTE)
 
   // Mirror case: Gemini 5h at 100% blocks only Gemini (and unmatched fallback).
   const geminiFull = acpReading({ gemini5h: 100, geminiWeekly: 20, claude5h: 6.66, claudeWeekly: 3.33 })
-  const geminiFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], geminiFull)
+  const geminiFullEligibility = buildQuotaEligibility(acpRegistry, sources, [], geminiFull, at)
   assert.equal(geminiFullEligibility.get(modelKey(gemini))?.status, "limited")
   assert.equal(geminiFullEligibility.get(modelKey(claude))?.status, "available")
   assert.equal(geminiFullEligibility.get(modelKey(gpt))?.status, "available")
@@ -549,7 +562,7 @@ test("an unreadable window gives no headroom but never blocks or disappears from
   assert.equal(quotaProtectedPaces(sources, reading, new QuotaEstimates(), at)(model), undefined)
   // ... but plan eligibility stays available (no fresh limit evidence); the module
   // gate intentionally remains conservative.
-  assert.equal(buildQuotaEligibility([model], sources, [], reading).get(modelKey(model))?.status, "available")
+  assert.equal(buildQuotaEligibility([model], sources, [], reading, at).get(modelKey(model))?.status, "available")
   assert.deepEqual(moduleUsageDecision(model, sources, [], reading), { quota: "unknown", skip: "usage-unavailable" })
 
   // state unknown with a percentage is still no evidence; at 100% the limit wins.
@@ -557,11 +570,11 @@ test("an unreadable window gives no headroom but never blocks or disappears from
     go: freshSourceAt(at, [{ name: "weekly", usedPercent: 10, state: "unknown", resetsAt: at + 60 * MINUTE }], { availability: "unknown" }),
   })
   assert.equal(quotaFreshHeadroom(sources, partial, at)(model), undefined)
-  assert.equal(buildQuotaEligibility([model], sources, [], partial).get(modelKey(model))?.status, "available")
+  assert.equal(buildQuotaEligibility([model], sources, [], partial, at).get(modelKey(model))?.status, "available")
   const full = readingAt(at, {
     go: freshSourceAt(at, [{ name: "weekly", usedPercent: 100, state: "unknown", resetsAt: at + 60 * MINUTE }], { availability: "unknown" }),
   })
-  assert.equal(buildQuotaEligibility([model], sources, [], full).get(modelKey(model))?.status, "limited")
+  assert.equal(buildQuotaEligibility([model], sources, [], full, at).get(modelKey(model))?.status, "limited")
 
   // End to end: the unreadable provider is ranked last, not skipped, and a plan
   // holding only it still selects it.
@@ -571,7 +584,7 @@ test("an unreadable window gives no headroom but never blocks or disappears from
     codex: freshSourceAt(at, [{ name: "weekly", usedPercent: 20, state: "ok", resetsAt: at + 60 * MINUTE }]),
   })
   const bothSources = { "opencode-go": "go", openai: "codex" }
-  const eligibility = buildQuotaEligibility([model, healthy], bothSources, [], both)
+  const eligibility = buildQuotaEligibility([model, healthy], bothSources, [], both, at)
   const headroom = quotaFreshHeadroom(bothSources, both, at)
   assert.equal(headroom(model), undefined)
   assert.equal(headroom(healthy), 80)
@@ -586,7 +599,7 @@ test("an unreadable window gives no headroom but never blocks or disappears from
       availability: "limited",
     }),
   })
-  assert.equal(buildQuotaEligibility([model], sources, [], limitedReading).get(modelKey(model))?.status, "limited")
+  assert.equal(buildQuotaEligibility([model], sources, [], limitedReading, at).get(modelKey(model))?.status, "limited")
 })
 
 test("an ok window still bounds headroom when a matched window is unreadable", () => {
@@ -603,7 +616,7 @@ test("an ok window still bounds headroom when a matched window is unreadable", (
   // The ok window bounds the figure; the unreadable one is not treated as empty.
   assert.equal(quotaFreshHeadroom(sources, reading, at)(model), 60)
   assert.equal(quotaProtectedPaces(sources, reading, new QuotaEstimates(), at)(model), 60 / 120)
-  assert.equal(buildQuotaEligibility([model], sources, [], reading).get(modelKey(model))?.status, "available")
+  assert.equal(buildQuotaEligibility([model], sources, [], reading, at).get(modelKey(model))?.status, "available")
 })
 
 test("an unreadable sibling family does not affect a healthy family", () => {
@@ -617,7 +630,7 @@ test("an unreadable sibling family does not affect a healthy family", () => {
       { name: "claude_gpt_weekly", usedPercent: null, state: "unknown", resetsAt: null },
     ], { availability: "unknown" }),
   })
-  const eligibility = buildQuotaEligibility([gemini, claude], sources, [], reading)
+  const eligibility = buildQuotaEligibility([gemini, claude], sources, [], reading, at)
 
   // Family scoping keeps the unknown claude_gpt window out of Gemini's decision.
   assert.equal(eligibility.get(modelKey(gemini))?.status, "available")
@@ -693,7 +706,7 @@ test("window families are case-insensitive and leave non-family sources unchange
       { name: "secondary_7d", usedPercent: 20, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
     ]),
   })
-  assert.equal(buildQuotaEligibility([openaiModel], openaiSources, [], codexReading).get(modelKey(openaiModel))?.status, "limited")
+  assert.equal(buildQuotaEligibility([openaiModel], openaiSources, [], codexReading, at).get(modelKey(openaiModel))?.status, "limited")
   // Only the ok secondary_7d window contributes headroom now (F2); eligibility
   // above still marks the model limited on the rate-limited primary_5h window.
   assert.equal(quotaFreshHeadroom(openaiSources, codexReading, at)(openaiModel), 80)
@@ -707,12 +720,12 @@ test("window families are case-insensitive and leave non-family sources unchange
     ]),
   })
   assert.equal(
-    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading)
+    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading, at)
       .get(modelKey(mixedCase))?.status,
     "available",
   )
   assert.equal(
-    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading)
+    buildQuotaEligibility([mixedCase, openaiModel], { "google-agy-acp": "codex", openai: "codex" }, [], caseReading, at)
       .get(modelKey(openaiModel))?.status,
     "limited",
   )
@@ -726,7 +739,7 @@ test("window families are case-insensitive and leave non-family sources unchange
       { name: "monthly", usedPercent: 10, state: "ok", resetsAt: at + 30 * 24 * 60 * MINUTE },
     ]),
   })
-  assert.equal(buildQuotaEligibility([goModel], { "opencode-go": "go" }, [], goReading).get(modelKey(goModel))?.status, "limited")
+  assert.equal(buildQuotaEligibility([goModel], { "opencode-go": "go" }, [], goReading, at).get(modelKey(goModel))?.status, "limited")
   // Only ok windows contribute headroom now (F2): the rate-limited rolling window
   // is skipped, so the ok monthly (90% left) bounds it. Eligibility still limits it.
   assert.equal(quotaFreshHeadroom({ "opencode-go": "go" }, goReading, at)(goModel), 90)
@@ -768,4 +781,107 @@ test("quota groups split a multi-family source and leave single-family sources a
     "an absent source falls back to the provider ID",
   )
   assert.equal(quotaGroupKey({ "google-agy-acp": "antigravity" }, undefined)(model("google-agy-acp", "gemini-4")), "google-agy-acp")
+})
+
+test("a single prefixed family stays isolated alongside provider-wide windows", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "google-agy-acp": "antigravity" }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon" }
+  const llama: ModelRef = { providerID: "google-agy-acp", modelID: "llama-4-maverick" }
+  const reading = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_5h", usedPercent: 100, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "rolling", usedPercent: 20, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  const eligibility = buildQuotaEligibility([gemini, llama], sources, [], reading, at)
+  // The prefixed window binds only the model that matches its family ...
+  assert.equal(eligibility.get(modelKey(gemini))?.status, "limited")
+  assert.equal(eligibility.get(modelKey(llama))?.status, "available")
+  // ... while the provider-wide window still constrains both.
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(gemini), 0)
+  assert.equal(quotaFreshHeadroom(sources, reading, at)(llama), 80)
+
+  // The provider-wide window binds the matching model even when its own family
+  // window is not exhausted.
+  const providerFull = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+      { name: "rolling", usedPercent: 100, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  const providerFullEligibility = buildQuotaEligibility([gemini, llama], sources, [], providerFull, at)
+  assert.equal(
+    providerFullEligibility.get(modelKey(gemini))?.status,
+    "limited",
+    "the provider-wide window still constrains a matching model",
+  )
+  assert.equal(providerFullEligibility.get(modelKey(llama))?.status, "limited")
+
+  // One family and no provider-wide window is still a single bucket: unchanged.
+  const familyOnly = readingAt(at, {
+    antigravity: freshSourceAt(at, [
+      { name: "gemini_5h", usedPercent: 100, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  assert.equal(
+    buildQuotaEligibility([gemini, llama], sources, [], familyOnly, at).get(modelKey(llama))?.status,
+    "limited",
+    "a single-family source with no provider-wide window keeps every window",
+  )
+})
+
+test("reset-soonest ignores a window whose reset already passed", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "opencode-go": "go" }
+  const model: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const reading = readingAt(at, {
+    go: freshSourceAt(at, [
+      { name: "rolling", usedPercent: 95, state: "ok", resetsAt: at - 30 * MINUTE },
+      { name: "weekly", usedPercent: 20, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  assert.equal(
+    quotaClocks(sources, reading, at)(model)?.resetsAt,
+    at + 60 * MINUTE,
+    "the window that already reset is not the most urgent",
+  )
+  const allPast = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "rolling", usedPercent: 95, state: "ok", resetsAt: at - 30 * MINUTE }]),
+  })
+  assert.equal(
+    quotaClocks(sources, allPast, at)(model),
+    undefined,
+    "a provider with only already-reset windows has no impending clock",
+  )
+  // A reset exactly at the clock is already due: ignored, never treated as soonest.
+  const atBoundary = readingAt(at, {
+    go: freshSourceAt(at, [
+      { name: "rolling", usedPercent: 95, state: "ok", resetsAt: at },
+      { name: "weekly", usedPercent: 20, state: "ok", resetsAt: at + 60 * MINUTE },
+    ]),
+  })
+  assert.equal(quotaClocks(sources, atBoundary, at)(model)?.resetsAt, at + 60 * MINUTE)
+  const onlyBoundary = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "rolling", usedPercent: 95, state: "ok", resetsAt: at }]),
+  })
+  assert.equal(quotaClocks(sources, onlyBoundary, at)(model), undefined, "resetsAt === now is already reset")
+})
+
+test("an aged observation stops blocking even when the snapshot still says stale:false", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "opencode-go": "go" }
+  const model: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const fresh = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 100, state: "ok", resetsAt: at + 60 * MINUTE }]),
+  })
+  assert.equal(buildQuotaEligibility([model], sources, [], fresh, at).get(modelKey(model))?.status, "limited")
+  // The snapshot's `stale` flag was frozen at read time. Past the five-minute
+  // window the routing clock must treat the evidence as unusable, not keep blocking.
+  const agedAt = at + 6 * MINUTE
+  assert.equal(
+    buildQuotaEligibility([model], sources, [], fresh, agedAt).get(modelKey(model))?.status,
+    "available",
+  )
+  assert.equal(quotaClocks(sources, fresh, agedAt)(model), undefined, "an aged observation has no clock either")
 })

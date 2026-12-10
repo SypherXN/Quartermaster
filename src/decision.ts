@@ -44,21 +44,30 @@ export function orderCategory(category: CategoryDef, clock: QuotaLookup): readon
     .map(({ model }) => model)
 }
 
+const UNRANKED_PRIORITY = Number.MAX_SAFE_INTEGER
+
+function providerPriorityRanker(providerPriority: readonly string[]): (model: ModelRef) => number {
+  if (providerPriority.length === 0) return () => UNRANKED_PRIORITY
+  const bareRank = new Map(providerPriority.map((providerID, index) => [providerID, index]))
+  return (model) => familyPlace(model, providerPriority) ?? bareRank.get(model.providerID) ?? UNRANKED_PRIORITY
+}
+
 /**
  * Models listed in `providerPriority` come first, ranked by list position.
  * The earliest matching `providerID:family` entry overrides a bare `providerID`
  * for that model: it takes the family entry's position, not the bare entry's.
  * Equal ranks and unlisted models keep their relative order. `expandPlan`
- * applies this per category, so plan slot order never changes.
+ * applies this per category (except weighted/window-protection strategies,
+ * which use it as a tie-breaker), so plan slot order never changes.
  */
 export function prioritizeProviders(models: readonly ModelRef[], providerPriority: readonly string[]): ModelRef[] {
   if (providerPriority.length === 0) return models.slice()
-  const rank = new Map(providerPriority.map((providerID, index) => [providerID, index]))
+  const rank = providerPriorityRanker(providerPriority)
   const preferred: Array<{ model: ModelRef; rank: number; index: number }> = []
   const rest: ModelRef[] = []
   models.forEach((model, index) => {
-    const place = familyPlace(model, providerPriority) ?? rank.get(model.providerID)
-    if (place === undefined) rest.push(model)
+    const place = rank(model)
+    if (place === UNRANKED_PRIORITY) rest.push(model)
     else preferred.push({ model, rank: place, index })
   })
   preferred.sort((left, right) => left.rank - right.rank || left.index - right.index)
@@ -67,10 +76,12 @@ export function prioritizeProviders(models: readonly ModelRef[], providerPriorit
 
 /** Index of the earliest `providerID:family` entry this model matches, if any. */
 function familyPlace(model: ModelRef, providerPriority: readonly string[]): number | undefined {
+  const providerID = model.providerID.toLowerCase()
   for (let index = 0; index < providerPriority.length; index++) {
     const entry = providerPriority[index]!
     const colon = entry.indexOf(":")
-    if (colon <= 0 || entry.slice(0, colon) !== model.providerID) continue
+    if (colon <= 0 || colon === entry.length - 1) continue
+    if (entry.slice(0, colon).toLowerCase() !== providerID) continue
     if (modelMatchesFamily(model.modelID, entry.slice(colon + 1))) return index
   }
   return undefined
@@ -95,22 +106,35 @@ export function orderCategoryByPace(category: CategoryDef, pace: QuotaPace): rea
 }
 
 /** `window-protection`: the same pace ranking, already scaled by its factor. */
-export function orderCategoryByProtectedPace(category: CategoryDef, pace: QuotaPace): readonly ModelRef[] {
-  return orderByPace(category, pace, "window-protection")
+export function orderCategoryByProtectedPace(
+  category: CategoryDef,
+  pace: QuotaPace,
+  providerPriority: readonly string[] = [],
+): readonly ModelRef[] {
+  return orderByPace(category, pace, "window-protection", providerPriority)
 }
 
-function orderByPace(category: CategoryDef, pace: QuotaPace, strategy: "pace" | "window-protection"): readonly ModelRef[] {
+function orderByPace(
+  category: CategoryDef,
+  pace: QuotaPace,
+  strategy: "pace" | "window-protection",
+  providerPriority: readonly string[] = [],
+): readonly ModelRef[] {
   if (category.pick?.by !== strategy) return category.models
   const path = new Map((category.pick.path ?? []).map((provider, index) => [provider, index]))
+  const rank = providerPriorityRanker(providerPriority)
   const far = Number.MAX_SAFE_INTEGER
   return category.models
-    .map((model) => ({ model, pace: pace(model) }))
+    .map((model) => ({ model, pace: pace(model), priority: rank(model) }))
     .sort((left, right) => {
       if (left.pace !== right.pace) {
         if (left.pace === undefined) return 1
         if (right.pace === undefined) return -1
         return right.pace - left.pace
       }
+      // Tie-break order (shared across weighted-pace, weighted-priority, and
+      // window-protection): providerPriority rank, then pick.path, then file order.
+      if (left.priority !== right.priority) return left.priority - right.priority
       return (path.get(left.model.providerID) ?? far) - (path.get(right.model.providerID) ?? far)
     })
     .map(({ model }) => model)
@@ -153,17 +177,18 @@ export function weightedProviderScore(seed: string, providerID: string, weight: 
  * is not part of the weight: a per-minute rate would let a freshly reset 5-hour
  * block outbid a monthly allowance by roughly a hundredfold. True weighted
  * rendezvous, not a sort that would always name the same winner. Unknown, zero,
- * negative and non-finite weights always rank last; ties fall to `pick.path`,
- * then to the file's order, and models on the winning provider keep the order
- * the category declares.
+ * negative and non-finite weights always rank last; ties fall to
+ * `providerPriority`, then `pick.path`, then to the file's order (and
+ * `providerPriority` also orders siblings within a provider group).
  */
 export function orderCategoryByWeightedPace(
   category: CategoryDef,
   weight: (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined,
   seed: string,
   groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
+  providerPriority: readonly string[] = [],
 ): readonly ModelRef[] {
-  return orderCategoryByProviderWeight(category, "weighted-pace", (model) => weight(model), seed, groupKey)
+  return orderCategoryByProviderWeight(category, "weighted-pace", (model) => weight(model), seed, groupKey, providerPriority)
 }
 
 /** Each step down the list keeps half the weight of the one above it. */
@@ -173,13 +198,16 @@ const PRIORITY_STEP = 0.5
  * A model's `weighted-priority` weight before headroom is applied: its `pick.weights`
  * number when the category sets them (an unlisted model keeps 1), otherwise half
  * the weight of the entry above it, so the first model races twice as hard as
- * the second and four times as hard as the third.
+ * the second and four times as hard as the third. The step is counted by exact
+ * entry: a second variant of a model already listed is its own position, not a
+ * copy of the first.
  */
-export function priorityWeight(category: CategoryDef, model: Pick<ModelRef, "providerID" | "modelID">): number {
+export function priorityWeight(category: CategoryDef, model: Pick<ModelRef, "providerID" | "modelID" | "variant">): number {
   const weights = category.pick?.weights
   const key = `${model.providerID}/${model.modelID}`
   if (weights !== undefined) return Object.hasOwn(weights, key) ? weights[key]! : 1
-  const index = category.models.findIndex((entry) => entry.providerID === model.providerID && entry.modelID === model.modelID)
+  const index = category.models.findIndex((entry) =>
+    entry.providerID === model.providerID && entry.modelID === model.modelID && entry.variant === model.variant)
   return PRIORITY_STEP ** Math.max(0, index)
 }
 
@@ -188,13 +216,16 @@ export function priorityWeight(category: CategoryDef, model: Pick<ModelRef, "pro
  * (softened, and boosted by any monthly deficit) multiplied by the model's place
  * in the category. Usage still moves the pick -- a preferred provider whose
  * headroom is nearly gone loses -- but a later entry needs a clearly larger
- * headroom to overtake the ones written above it.
+ * headroom to overtake the ones written above it. Within a provider group,
+ * larger resolved weights (explicit or positional) still order siblings ahead
+ * of `providerPriority` tie-breaking.
  */
 export function orderCategoryByWeightedPriority(
   category: CategoryDef,
   weight: (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined,
   seed: string,
   groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
+  providerPriority: readonly string[] = [],
 ): readonly ModelRef[] {
   return orderCategoryByProviderWeight(
     category,
@@ -205,6 +236,7 @@ export function orderCategoryByWeightedPriority(
     },
     seed,
     groupKey,
+    providerPriority,
   )
 }
 
@@ -214,46 +246,55 @@ function orderCategoryByProviderWeight(
   weight: (model: ModelRef) => number | undefined,
   seed: string,
   groupKey: (model: Pick<ModelRef, "providerID" | "modelID">) => string = (model) => model.providerID,
+  providerPriority: readonly string[] = [],
 ): readonly ModelRef[] {
   if (category.pick?.by !== by) return category.models
   const path = new Map((category.pick.path ?? []).map((provider, index) => [provider, index]))
+  const rank = providerPriorityRanker(providerPriority)
   const far = Number.MAX_SAFE_INTEGER
-  const groups = new Map<string, { members: ModelRef[]; index: number }>()
-  for (const model of category.models) {
+  const groups = new Map<string, { members: Array<{ model: ModelRef; declaredIndex: number }>; index: number }>()
+  category.models.forEach((model, declaredIndex) => {
     const key = groupKey(model)
     const group = groups.get(key)
-    if (group) group.members.push(model)
-    else groups.set(key, { members: [model], index: groups.size })
-  }
+    if (group) group.members.push({ model, declaredIndex })
+    else groups.set(key, { members: [{ model, declaredIndex }], index: groups.size })
+  })
   return [...groups]
-    .map(([key, group]) => {
-      const weighted = group.members.map((model) => ({ model, weight: validWeight(weight(model)) }))
-      // In weighted-priority, emit members in descending resolved-weight order
-      // (preserving declared order on ties) so the model emitted first matches
-      // the strongest weight that scored the group.
-      const members = by === "weighted-priority"
-        ? weighted
-            .slice()
-            .sort((left, right) => (right.weight ?? 0) - (left.weight ?? 0))
-            .map((entry) => entry.model)
-        : group.members
-      return {
-        key,
-        providerID: group.members[0]!.providerID,
-        members,
-        index: group.index,
-        // One group races once, on its strongest member: a group carrying a
-        // preferred model must not be penalised by the one written below it.
-        score: weightedProviderScore(seed, key, strongest(weighted.map((entry) => entry.weight))),
-      }
+    .flatMap(([key, group]) => {
+      const weighted = group.members.map(({ model, declaredIndex }) => ({
+        model,
+        declaredIndex,
+        weight: validWeight(weight(model)),
+        priority: rank(model),
+      }))
+      // One group races once, on its strongest member: a group carrying a
+      // preferred model must not be penalised by the one written below it.
+      const groupScore = weightedProviderScore(seed, key, strongest(weighted.map((entry) => entry.weight)))
+      const pathRank = path.get(key) ?? path.get(group.members[0]!.model.providerID) ?? far
+      return weighted.map((entry) => ({
+        ...entry,
+        groupScore,
+        pathRank,
+        groupIndex: group.index,
+      }))
     })
     .sort((left, right) => {
-      if (left.score !== right.score) return left.score < right.score ? -1 : 1
-      const byPath = (path.get(left.key) ?? path.get(left.providerID) ?? far) -
-        (path.get(right.key) ?? path.get(right.providerID) ?? far)
-      return byPath !== 0 ? byPath : left.index - right.index
+      if (left.groupScore !== right.groupScore) return left.groupScore < right.groupScore ? -1 : 1
+      // In weighted-priority, stronger resolved weights still outrank weaker
+      // siblings; on unknown weights (groupScore Infinity), weight is undefined
+      // everywhere so ties fall straight to providerPriority.
+      if (by === "weighted-priority") {
+        const byWeight = (right.weight ?? 0) - (left.weight ?? 0)
+        if (byWeight !== 0) return byWeight
+      }
+      // Tie-break order (shared across weighted-pace, weighted-priority, and
+      // window-protection): per-candidate providerPriority rank, then pick.path,
+      // then group/declared file order.
+      if (left.priority !== right.priority) return left.priority - right.priority
+      if (left.pathRank !== right.pathRank) return left.pathRank - right.pathRank
+      return left.groupIndex !== right.groupIndex ? left.groupIndex - right.groupIndex : left.declaredIndex - right.declaredIndex
     })
-    .flatMap((entry) => entry.members)
+    .map((entry) => entry.model)
 }
 
 function validWeight(weight: number | undefined): number | undefined {

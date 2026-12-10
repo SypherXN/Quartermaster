@@ -1,6 +1,6 @@
 import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
-import { QUOTA_BLOCK_PERCENT, freshObservationAt, modelMatchesFamily, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
+import { QUOTA_BLOCK_PERCENT, freshObservationAt, isMonthlyWindow, modelMatchesFamily, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
 import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
@@ -18,9 +18,14 @@ const PACE_HORIZON_MINUTES = 7 * 24 * 60
 export type ModuleQuota = "unknown" | "available" | "limited"
 
 /**
- * Filter a source's windows to the families matching `modelID` when the source
- * has two or more distinct window families and at least one matches; otherwise
- * return all windows.
+ * Filter a source's windows to the families matching `modelID`.
+ *
+ * A source with no families, or with one family and no provider-wide window, is
+ * a single bucket and keeps every window. When one prefixed family sits beside a
+ * provider-wide (unprefixed) window, the family stays isolated: only a model
+ * that matches it sees its windows, and every model keeps the provider-wide ones.
+ * Two or more families keep the original filter: a matching model is narrowed to
+ * its family, and an unmatched model keeps every window.
  */
 function modelWindows(source: UsageSource, modelID: string): readonly UsageWindow[] {
   const families = new Set<string>()
@@ -29,12 +34,24 @@ function modelWindows(source: UsageSource, modelID: string): readonly UsageWindo
     if (family !== undefined) families.add(family)
     return family
   })
-  if (families.size < 2) return source.windows
+  if (families.size === 0) return source.windows
 
   const matched = new Set<string>()
   for (const family of families) {
     if (modelMatchesFamily(modelID, family)) matched.add(family)
   }
+
+  const providerWide = windowFamilies.includes(undefined)
+  if (families.size === 1 && providerWide) {
+    return matched.size === 0
+      ? source.windows.filter((_, index) => windowFamilies[index] === undefined)
+      : source.windows.filter((_, index) => {
+        const family = windowFamilies[index]
+        return family === undefined || matched.has(family)
+      })
+  }
+
+  if (families.size < 2) return source.windows
   if (matched.size === 0) return source.windows
   return source.windows.filter((_, index) => {
     const family = windowFamilies[index]
@@ -94,6 +111,7 @@ export function buildQuotaEligibility(
   usageSources: QuartermasterConfig["usageSources"],
   quotaExemptModels: readonly string[],
   usage: UsageReadResult | undefined,
+  now = Date.now(),
 ): ReadonlyMap<string, ModelEligibility> {
   const exemptions = new Set(quotaExemptModels)
   const result = new Map<string, ModelEligibility>()
@@ -113,11 +131,13 @@ export function buildQuotaEligibility(
     // unreadable window gives no headroom, so it ranks last instead of vanishing.
     // (moduleUsageDecision intentionally stays stricter: plan eligibility and
     // module gating differ.) Source state stays observable through
-    // status/diagnoseSession (src/agent-routing.ts).
+    // status/diagnoseSession (src/agent-routing.ts). Freshness is evaluated at the
+    // routing clock, not the snapshot's frozen `stale` flag, so an observation
+    // that ages out stops blocking even while the snapshot still says stale:false.
     const source = sourceID === undefined || usage?.status !== "ok"
       ? undefined
       : usage.snapshot.sources[sourceID]
-    const status = source && !source.stale && quotaExhausted(source, modelWindows(source, model.modelID))
+    const status = source && freshObservationAt(source, now) !== undefined && quotaExhausted(source, modelWindows(source, model.modelID))
       ? "limited" : "available"
     result.set(modelKey(model), { status })
   }
@@ -127,20 +147,24 @@ export function buildQuotaEligibility(
 
 /**
  * Each model's urgency clock: the provider window that resets first, so the
- * decision plans can spend quota before it expires. Stale evidence and
- * untracked providers report nothing and sort last.
+ * decision plans can spend quota before it expires. A window whose reset already
+ * passed constrains nothing and is ignored. Stale evidence and untracked
+ * providers report nothing and sort last.
  */
 export function quotaClocks(
   usageSources: QuartermasterConfig["usageSources"],
   usage: UsageReadResult | undefined,
+  now = Date.now(),
 ): (model: Pick<ModelRef, "providerID" | "modelID">) => QuotaClock | undefined {
   return (model) => {
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
-    if (!source || source.stale) return undefined
+    if (!source || freshObservationAt(source, now) === undefined) return undefined
     let clock: QuotaClock | undefined
     for (const window of modelWindows(source, model.modelID)) {
-      if (typeof window.resetsAt !== "number") continue
+      // A reset in the past already happened: it constrains nothing and must not
+      // read as the most urgent impending reset.
+      if (typeof window.resetsAt !== "number" || !(window.resetsAt > now)) continue
       if (
         clock === undefined ||
         window.resetsAt < (clock.resetsAt as number) ||
@@ -227,7 +251,6 @@ function strictHeadroom(windows: readonly UsageWindow[], now: number): number | 
  */
 const MONTHLY_RESERVE_HOURS = 168
 const MONTHLY_RESERVE_PERCENT = 50
-const MONTHLY_WINDOW_NAME = /^(?:.+_)?monthly$/i
 
 /** Monthly percentage that should already be spent at this many hours to reset. */
 function requiredMonthlyPercent(remainingHours: number): number {
@@ -245,7 +268,7 @@ function strictMonthlyDeficit(windows: readonly UsageWindow[], now: number): num
   let seen = false
   let deficit = 0
   for (const window of windows) {
-    if (typeof window.name !== "string" || !MONTHLY_WINDOW_NAME.test(window.name)) continue
+    if (typeof window.name !== "string" || !isMonthlyWindow(window.name)) continue
     const percent = window.usedPercent
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
@@ -279,7 +302,7 @@ export function quotaPaces(
   return (model) => {
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
     const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
-    if (!source || source.stale) return undefined
+    if (!source || freshObservationAt(source, now) === undefined) return undefined
     return sourcePace(modelWindows(source, model.modelID), now)
   }
 }

@@ -1,5 +1,5 @@
 import type { QuartermasterConfig, TokenRateConfig } from "./config.ts"
-import { freshObservationAt, modelMatchesFamily, windowFamily } from "./quota-estimates.ts"
+import { freshObservationAt, isLongWindow, modelMatchesFamily, windowFamily } from "./quota-estimates.ts"
 import { selectPrice, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow } from "./usage.ts"
@@ -42,12 +42,8 @@ export const LONG_WINDOW_MIN_DELTA_PERCENT = 0.5
 export const RESET_DROP_PERCENT = 2
 export const MAX_VALUE_OBSERVATION_GAP_MS = 15 * 60_000
 
-const LONG_WINDOW_NAME = /^(?:.+_)?(weekly|monthly|7d|30d)$/i
-
 /** Weekly and monthly allowances share the shorter projection floor. */
-export function isLongWindow(windowName: string): boolean {
-  return LONG_WINDOW_NAME.test(windowName)
-}
+export { isLongWindow }
 
 /** The live projection floor for one window. The proof floor is window-independent. */
 export function quotaValueFloors(windowName: string): { spanMs: number; deltaPercent: number } {

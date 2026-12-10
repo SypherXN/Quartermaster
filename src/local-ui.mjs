@@ -2,13 +2,13 @@ import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { Service } from "@opencode/client/service"
-import { applyDiscoveredQuartermasterOptions, readProjectQuartermasterOptions } from "./project-options.ts"
+import { applyDiscoveredQuartermasterOptions, ProjectConfigurationUnresolved, readProjectQuartermasterOptions } from "./project-options.ts"
 import { isIgnoredProjectDirectory } from "./config.ts"
 import { QUOTA_HISTORY_MAX_PAGE } from "./quota-history.ts"
 import { MIN_PROOF_DELTA_PERCENT, MIN_PROOF_SPAN_MS, quotaValueFloors } from "./quota-values.ts"
 import { spawn, spawnSync } from "node:child_process"
-import { createServer } from "node:http"
-import { connect as connectPort, isIP } from "node:net"
+import { createServer, request as httpRequest } from "node:http"
+import { isIP } from "node:net"
 import { tmpdir } from "node:os"
 import { basename, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -95,8 +95,27 @@ function optionsBody(loaded) {
     options: loaded.options,
     // A discovered settings path is writable here. The plugin reader still reports inherited files as read-only.
     writable: loaded.writable === true || typeof loaded.path === "string",
-    ...(typeof loaded.path === "string" ? { path: loaded.path } : {}),
   }
+}
+
+// A refusal the page can act on: the validators' wording about a config field,
+// the lock note, or an already-sanitized OpenCode upstream status message.
+// Anything else is an internal failure — a native error names the absolute path
+// it touched — and is replaced, so no filesystem layout or engine detail leaves
+// this process.
+const optionsRefusal = /^(?:Project config |Quartermaster |Effective Quartermaster |Relative plugin source |Expected exactly one |Duplicate "|Invalid configuration provenance|Receiving server configuration provenance|Project options update already in progress|OpenCode \/api\/|OpenCode host connection was refreshed|No OpenCode credential is available:|[A-Za-z][\w.\-[\]/]*: (?:expected|unknown|duplicate|not a model|required for |specify|model belongs|project budgets do not accept))/
+
+const optionsConflict = /^(?:Project config |Quartermaster |Effective Quartermaster |Relative plugin source |Expected exactly one |Duplicate "|Invalid configuration provenance|Receiving server configuration provenance|Configuration provenance |Project options update already in progress)/
+
+function optionsWriteStatus(error) {
+  if (error instanceof ProjectConfigurationUnresolved) return 409
+  const message = error instanceof Error ? error.message : ""
+  return optionsConflict.test(message) || message.endsWith(": unknown field") ? 409 : 400
+}
+
+function safeOptionsError(error, fallback) {
+  const message = error instanceof Error ? error.message : ""
+  return optionsRefusal.test(message) ? message : fallback
 }
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
@@ -231,14 +250,20 @@ async function errorBodyMessage(response) {
   }
 }
 
-// Enough of a failure to diagnose it: no embedded credentials, no second line,
-// bounded length.
+// Enough of a failure to diagnose it: no embedded credentials, no absolute
+// filesystem paths, no second line, bounded length.
 export function redactDetail(message) {
   return String(message)
     .replace(/\bauthorization\s*:\s*(?:bearer\s+)?\S+/gi, "authorization: [redacted]")
     .replace(/\bbearer\s+\S+/gi, "bearer [redacted]")
     .replace(/\/\/[^\s/@]+@/g, "//[redacted]@")
     .replace(/\b[^\s/@:]+:[^\s/@]+@/g, "[redacted]@")
+    .replace(/'(?:file:\/\/\/?[^'\r\n]*|[a-z]:[\\/][^'\r\n]*|\\\\[^'\r\n]+|\/(?!\/)[^'\r\n]+)'/gi, "'[redacted]'")
+    .replace(/"(?:file:\/\/\/?[^"\r\n]*|[a-z]:[\\/][^"\r\n]*|\\\\[^"\r\n]+|\/(?!\/)[^"\r\n]+)"/gi, "\"[redacted]\"")
+    .replace(/\bfile:\/\/[^\s'"`,;)}\]]+/gi, "[redacted]")
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s'"`,;)}\]]*/g, "[redacted]")
+    .replace(/\\\\[^\s'"`,;)}\]]+/g, "[redacted]")
+    .replace(/(?<![A-Za-z0-9_./\\\]-])\/(?!\/)[^\s'"`,;)}\]]+/g, "[redacted]")
     .replace(/[\r\n]+/g, " ")
     .slice(0, 200)
 }
@@ -870,6 +895,9 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       return send(res, 400, { error: "bad request" })
     }
 
+    if (req.method === "GET" && req.url === "/api/health") {
+      return send(res, 200, { ok: true, service: "quartermaster-local-ui" })
+    }
     if (req.method === "GET" && req.url === "/") {
       try {
         const html = await readFile(page)
@@ -889,7 +917,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         const loaded = await readProjectQuartermasterOptions(directory, readConfiguration)
         send(res, 200, optionsBody(loaded))
       } catch (error) {
-        send(res, 409, { error: error instanceof Error ? error.message : "options" })
+        send(res, 409, { error: safeOptionsError(error, "Project options could not be read") })
       }
       return
     }
@@ -899,16 +927,22 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         sendBodyFailure(req, res, received, "options are too large")
         return
       }
+      let body
       try {
-        const body = JSON.parse(received.body.toString())
-        if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.revision !== "number" || !body.options || typeof body.options !== "object" || Array.isArray(body.options))
-          return send(res, 400, { error: "expected options and revision" })
+        body = JSON.parse(received.body.toString())
+      } catch {
+        return send(res, 400, { error: "Project options could not be updated" })
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body) || typeof body.revision !== "number" || !body.options || typeof body.options !== "object" || Array.isArray(body.options))
+        return send(res, 400, { error: "expected options and revision" })
+      try {
         await applyDiscoveredQuartermasterOptions({ directory, options: body.options, revision: body.revision, readConfiguration })
         const loaded = await readProjectQuartermasterOptions(directory, readConfiguration)
         send(res, 200, optionsBody(loaded))
       } catch (error) {
-        const message = error instanceof Error ? error.message : "options"
-        send(res, /unknown field|JSON|unterminated|Expected|refusing/.test(message) ? 409 : 400, { error: message })
+        send(res, optionsWriteStatus(error), {
+          error: safeOptionsError(error, "Project options could not be updated"),
+        })
       }
       return
     }
@@ -956,7 +990,10 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         const result = await rpc("pruneUnlisted", { confirm: "delete-unlisted", projects })
         return send(res, 200, { ok: true, ...result })
       } catch (error) {
-        return send(res, 502, { error: error instanceof Error ? error.message : "prune failed" })
+        // Anything here is internal (an upstream RPC or a filesystem failure that
+        // names a path): it goes to stderr for diagnosis, never to the page.
+        console.error(`[quartermaster] prune-unlisted failed: ${error instanceof Error ? error.message : String(error)}`)
+        return send(res, 502, { error: "Prune failed" })
       }
     }
     if (req.method === "GET" && (req.url === "/api/quota-history" || req.url?.startsWith("/api/quota-history?"))) {
@@ -1009,7 +1046,9 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
           cumulative: windowsQuery ? null : historyCumulative(result.cumulative),
           ...(metadata && wholeNumber(metadata.rawRetentionMs) && wholeNumber(metadata.rawSince) && wholeNumber(metadata.pageSize)
              ? { metadata: { rawRetentionMs: metadata.rawRetentionMs, rawSince: metadata.rawSince, pageSize: metadata.pageSize,
-                 ...(metadata.closedRetention === "indefinite" ? { closedRetention: "indefinite" } : {}),
+                 ...(metadata.closedRetention === "bounded" ? { closedRetention: "bounded" } : {}),
+                 ...(wholeNumber(metadata.closedWindowRetentionMs) ? { closedWindowRetentionMs: metadata.closedWindowRetentionMs } : {}),
+                 ...(wholeNumber(metadata.maxClosedWindowsPerSeries) ? { maxClosedWindowsPerSeries: metadata.maxClosedWindowsPerSeries } : {}),
                  ...(metadata.rangeAppliesTo === "windows" || metadata.rangeAppliesTo === "points" ? { rangeAppliesTo: metadata.rangeAppliesTo } : {}) } } : {}),
         })
       } catch {
@@ -1179,18 +1218,67 @@ export function localUiListenError(error) {
   return error?.code === "EADDRINUSE" ? "running" : "error"
 }
 
+function isConnectionRefused(error) {
+  const cause = error?.cause
+  return error?.code === "ECONNREFUSED" ||
+    cause?.code === "ECONNREFUSED" ||
+    (Array.isArray(error?.errors) && error.errors.some((item) => item?.code === "ECONNREFUSED")) ||
+    (Array.isArray(cause?.errors) && cause.errors.some((item) => item?.code === "ECONNREFUSED"))
+}
+
 function probeLocalUiPort(port) {
   return new Promise((resolveProbe) => {
-    const socket = connectPort({ host: "127.0.0.1", port })
-    const finish = (open) => {
-      socket.removeAllListeners()
-      socket.destroy()
-      resolveProbe(open)
+    let settled = false
+    const finish = (status) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveProbe(status)
     }
-    socket.setTimeout(300)
-    socket.once("connect", () => finish(true))
-    socket.once("timeout", () => finish(false))
-    socket.once("error", () => finish(false))
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port,
+      path: "/api/health",
+      method: "GET",
+      headers: { host: `127.0.0.1:${port}`, accept: "application/json" },
+      agent: false,
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        req.destroy()
+        return finish("foreign")
+      }
+      const chunks = []
+      let bytes = 0
+      res.on("data", (chunk) => {
+        bytes += chunk.length
+        if (bytes > 4096) {
+          res.destroy()
+          req.destroy()
+          return finish("foreign")
+        }
+        chunks.push(chunk)
+      })
+      res.on("end", () => {
+        try {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+          finish(body?.ok === true && body?.service === "quartermaster-local-ui" ? "running" : "foreign")
+        } catch {
+          finish("foreign")
+        }
+      })
+      res.on("close", () => finish("foreign"))
+      res.on("error", () => finish("foreign"))
+    })
+    const timer = setTimeout(() => {
+      finish("closed")
+      req.destroy()
+    }, 500)
+    timer.unref?.()
+    req.on("error", (error) => {
+      finish(isConnectionRefused(error) ? "closed" : "foreign")
+    })
+    req.end()
   })
 }
 
@@ -1311,7 +1399,9 @@ async function startLocalUiProcess({ projectDirectory, env, spawnImpl, connect, 
   if (env.QUARTERMASTER_LOCAL_UI === "0") return "disabled"
   const port = Number(env.QUARTERMASTER_LOCAL_UI_PORT ?? 4175)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid local UI port")
-  if (await connect(port)) return "running"
+  const initial = await connect(port)
+  if (initial === true || initial === "running") return "running"
+  if (initial === "foreign") throw new Error(`Port 127.0.0.1:${port} is in use by another process (not Quartermaster local UI)`)
   if (ownedChild) {
     const stale = ownedChild
     ownedChild = undefined
@@ -1341,7 +1431,10 @@ async function startLocalUiProcess({ projectDirectory, env, spawnImpl, connect, 
   ownedChild = child
   try {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      if (await connect(port)) return "started"
+      const status = await connect(port)
+      if (status === true || status === "running") return "started"
+      if (status === "foreign") throw new Error(`Port 127.0.0.1:${port} is in use by another process (not Quartermaster local UI)`)
+      if (child.exitCode != null) break
       await sleep(100)
     }
     throw new Error(failure.trim() || `local UI did not accept connections on 127.0.0.1:${port}`)

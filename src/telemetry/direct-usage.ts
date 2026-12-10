@@ -15,6 +15,7 @@ const FOLD_JOURNAL_KEY = "quartermaster:direct-usage:fold-journal:v1"
 const FOLD_BATCH = 1_000
 const DAY_MS = 86_400_000
 const RETENTION_MS = 90 * DAY_MS
+export const DIRECT_USAGE_MAX_TOMBSTONES = 50_000
 const PAGE_SIZE = 1_000
 const MAX_ID = 128
 const MAX_MODEL = 256
@@ -446,9 +447,19 @@ function addFrozenApiCost(row: DirectUsageLifetime, record: DirectUsageRecord): 
   row.apiRecords = addCount(row.apiRecords ?? 0, 1)
 }
 
+function asTombstone(value: unknown): { version: 1; foldedAt?: number } | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const item = value as { version?: unknown; foldedAt?: unknown }
+  if (item.version !== 1) return undefined
+  if (item.foldedAt === undefined) return { version: 1 }
+  return count(item.foldedAt) ? { version: 1, foldedAt: item.foldedAt as number } : undefined
+}
+
 export interface DirectUsageLedgerOptions {
   now?: () => number
   retentionMs?: number
+  tombstoneRetentionMs?: number
+  maxTombstones?: number
   /** Resolve a model's API price table once, before the first durable write. */
   apiPrice?: (providerID: string, modelID: string) => Promise<readonly CatalogPrice[] | null | undefined>
 }
@@ -460,6 +471,8 @@ export class DirectUsageLedger {
   private readonly storage: StorageDomain
   private readonly now: () => number
   private readonly retentionMs: number
+  private readonly tombstoneRetentionMs: number
+  private readonly maxTombstones: number
   private readonly apiPrice?: DirectUsageLedgerOptions["apiPrice"]
 
   constructor(storage: StorageDomain, now?: () => number, retentionMs?: number)
@@ -473,6 +486,8 @@ export class DirectUsageLedger {
     this.storage = storage
     this.now = options.now ?? Date.now
     this.retentionMs = Math.max(1, options.retentionMs ?? RETENTION_MS)
+    this.tombstoneRetentionMs = Math.max(1, options.tombstoneRetentionMs ?? this.retentionMs)
+    this.maxTombstones = Math.max(0, Math.floor(options.maxTombstones ?? DIRECT_USAGE_MAX_TOMBSTONES))
     this.apiPrice = options.apiPrice
   }
 
@@ -640,8 +655,9 @@ export class DirectUsageLedger {
     for (const target of journal.targets) {
       await this.storage.set(target.key, target.row as unknown as Schema.Json)
     }
+    const foldedAt = this.now()
     for (const marker of journal.tombstones) {
-      await this.storage.set(marker, { version: 1 } as unknown as Schema.Json)
+      await this.storage.set(marker, { version: 1, foldedAt } as unknown as Schema.Json)
     }
     for (const key of journal.rawKeys) await this.storage.remove(key)
     await this.storage.remove(FOLD_JOURNAL_KEY)
@@ -700,6 +716,44 @@ export class DirectUsageLedger {
     }
     await this.foldLifetime(expired)
     for (const key of invalid) await this.storage.remove(key)
+    await this.pruneTombstonesLocked(now)
     this.lastPrunedAt = now
+  }
+
+  private async pruneTombstonesLocked(now: number): Promise<void> {
+    const cutoff = now - this.tombstoneRetentionMs
+    const entries = await this.scan(TOMBSTONE_PREFIX)
+    const kept: Array<{ key: string; foldedAt: number | undefined }> = []
+    const removeKeys: string[] = []
+    for (const { key, value } of entries) {
+      const marker = asTombstone(value)
+      if (!marker) {
+        // Fail closed: an unparseable marker may still guard against replay double-counting, so treat it like a legacy marker (restamp and keep).
+        kept.push({ key, foldedAt: undefined })
+        continue
+      }
+      if (marker.foldedAt !== undefined && marker.foldedAt < cutoff) {
+        removeKeys.push(key)
+      } else {
+        kept.push({ key, foldedAt: marker.foldedAt })
+      }
+    }
+    let survivors = kept
+    if (kept.length > this.maxTombstones) {
+      kept.sort((a, b) => {
+        if (a.foldedAt === undefined && b.foldedAt !== undefined) return -1
+        if (a.foldedAt !== undefined && b.foldedAt === undefined) return 1
+        return (a.foldedAt ?? 0) - (b.foldedAt ?? 0) || a.key.localeCompare(b.key)
+      })
+      const excess = kept.length - this.maxTombstones
+      for (let i = 0; i < excess; i++) removeKeys.push(kept[i]!.key)
+      survivors = kept.slice(excess)
+    }
+    for (const key of removeKeys) await this.storage.remove(key)
+    for (const item of survivors) {
+      if (item.foldedAt === undefined) {
+        await this.storage.set(item.key, { version: 1, foldedAt: now } as unknown as Schema.Json)
+      }
+    }
   }
 }

@@ -12,9 +12,12 @@ const ROLLUP_PREFIX = "quartermaster:telemetry:rollup:v1:"
 const LIFETIME_PREFIX = "quartermaster:telemetry:lifetime:v1:"
 const TOMBSTONE_PREFIX = "quartermaster:telemetry:tombstone:v1:"
 const FOLD_JOURNAL_KEY = "quartermaster:telemetry:fold-journal:v1"
+const COMPACT_JOURNAL_KEY = "quartermaster:telemetry:compact-journal:v1"
 const FOLD_BATCH = 1_000
 const DAY_MS = 86_400_000
 export const TOKEN_LEDGER_RETENTION_MS = 90 * DAY_MS
+export const TOKEN_LEDGER_MAX_TOMBSTONES = 50_000
+export const TOKEN_LEDGER_MAX_LIFETIME_SESSIONS = 2_000
 const PAGE_SIZE = 1_000
 
 // One agent, provider, model, and variant inside a day's pruned rows. Plugin
@@ -53,7 +56,8 @@ export interface TokenRollup {
 
 // One all-time combination for a project. Same counters as a daily slice, no
 // day: a step past the raw window has no time identity left to filter on.
-// The session ids survive the fold so a retired session can still be listed.
+// The session ids survive the fold so a retired session can still be listed,
+// until 90-day session-row compaction merges it into the hostSessionID: null row.
 export interface TokenLifetime extends TokenRollupSlice {
   projectID: string | null
   hostSessionID: string | null
@@ -65,6 +69,8 @@ export interface TokenLifetime extends TokenRollupSlice {
   // Keyed to the model observed live. A later replay can revise usage to a
   // different model, leaving this row with timing but no accounting records.
   performance?: PerformanceHistogram
+  /** Timestamp of the most recent fold into this lifetime row. */
+  lastFoldedAt?: number
 }
 
 const sliceIdentity = (item: Pick<TokenRollupSlice, "agentID" | "providerID" | "modelID" | "variant">) =>
@@ -256,6 +262,8 @@ function asLifetime(value: unknown): TokenLifetime | undefined {
   if (apiCost !== undefined && apiCost.pricedRecords + apiCost.unpricedRecords !== (apiRecords as number)) return undefined
   const performance = slice.providerID && slice.modelID
     ? asPerformanceHistogram((value as { performance?: unknown }).performance) : undefined
+  const lastFoldedAt = (value as { lastFoldedAt?: unknown }).lastFoldedAt
+  if (lastFoldedAt !== undefined && !countable(lastFoldedAt)) return undefined
   return {
     projectID: projectID as string | null,
     hostSessionID: (session.hostSessionID as string | null | undefined) ?? null,
@@ -265,6 +273,7 @@ function asLifetime(value: unknown): TokenLifetime | undefined {
     ...(apiRecords === undefined ? {} : { apiRecords: apiRecords as number }),
     ...(apiUnknownRecords === undefined ? {} : { apiUnknownRecords: apiUnknownRecords as number }),
     ...(performance === undefined ? {} : { performance }),
+    ...(lastFoldedAt === undefined ? {} : { lastFoldedAt }),
   }
 }
 
@@ -378,6 +387,10 @@ function addFrozenApiCost(row: TokenLifetime, record: TokenTelemetryRecord): voi
 export interface TokenLedgerOptions {
   now?: () => number
   retentionMs?: number
+  tombstoneRetentionMs?: number
+  maxTombstones?: number
+  sessionLifetimeRetentionMs?: number
+  maxLifetimeSessionRows?: number
   /** Called with raw records that destructive maintenance removed. */
   onRemove?: (records: readonly TokenTelemetryRecord[]) => void
   /** Resolve a model's API price table once, before the first durable write. */
@@ -472,6 +485,97 @@ async function scanAll(storage: StorageDomain, prefix: string = PREFIX) {
 
 const tombstoneKey = (hostEventID: string) => `${TOMBSTONE_PREFIX}${encodeURIComponent(hostEventID)}`
 
+function asTombstone(value: unknown): { version: 1; foldedAt?: number } | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const item = value as { version?: unknown; foldedAt?: unknown }
+  if (item.version !== 1) return undefined
+  if (item.foldedAt === undefined) return { version: 1 }
+  return countable(item.foldedAt) ? { version: 1, foldedAt: item.foldedAt } : undefined
+}
+
+function mergeLifetimeRow(target: TokenLifetime, source: TokenLifetime): void {
+  const prevTargetRecords = target.records
+  target.records = addStored(target.records, source.records)
+  target.observedTokens = addStored(target.observedTokens, source.observedTokens)
+  target.unknownTokenRecords = addStored(target.unknownTokenRecords, source.unknownTokenRecords)
+  target.partialRecords = addStored(target.partialRecords, source.partialRecords)
+  target.input = addStored(target.input, source.input)
+  target.output = addStored(target.output, source.output)
+  target.cacheRead = addStored(target.cacheRead, source.cacheRead)
+  target.cacheWrite = addStored(target.cacheWrite, source.cacheWrite)
+  target.reasoning = addStored(target.reasoning, source.reasoning)
+  target.unknownCacheRecords = addStored(target.unknownCacheRecords, source.unknownCacheRecords)
+  if (Number.isFinite(target.hostCostUSD + source.hostCostUSD)) {
+    target.hostCostUSD += source.hostCostUSD
+  }
+  target.hostCostMissing = addStored(target.hostCostMissing, source.hostCostMissing)
+
+  if (target.apiRecords !== undefined || source.apiRecords !== undefined) {
+    const tApi = target.apiRecords ?? 0
+    const tUnk = target.apiRecords !== undefined ? (target.apiUnknownRecords ?? 0) : prevTargetRecords
+    const sApi = source.apiRecords ?? 0
+    const sUnk = source.apiRecords !== undefined ? (source.apiUnknownRecords ?? 0) : source.records
+    target.apiRecords = tApi + sApi
+    target.apiUnknownRecords = tUnk + sUnk
+    if (target.apiCost || source.apiCost) {
+      const a = target.apiCost
+      const b = source.apiCost
+      target.apiCost = {
+        input: (a?.input ?? 0) + (b?.input ?? 0),
+        output: (a?.output ?? 0) + (b?.output ?? 0),
+        cacheRead: (a?.cacheRead ?? 0) + (b?.cacheRead ?? 0),
+        cacheWrite: (a?.cacheWrite ?? 0) + (b?.cacheWrite ?? 0),
+        total: (a?.total ?? 0) + (b?.total ?? 0),
+        pricedRecords: (a?.pricedRecords ?? 0) + (b?.pricedRecords ?? 0),
+        unpricedRecords: (a?.unpricedRecords ?? 0) + (b?.unpricedRecords ?? 0),
+        partialRecords: (a?.partialRecords ?? 0) + (b?.partialRecords ?? 0),
+        cacheUnpricedRecords: (a?.cacheUnpricedRecords ?? 0) + (b?.cacheUnpricedRecords ?? 0),
+        ...((a?.pricedTokens !== undefined || b?.pricedTokens !== undefined)
+          ? { pricedTokens: (a?.pricedTokens ?? 0) + (b?.pricedTokens ?? 0) } : {}),
+        ...((a?.unpricedTokens !== undefined || b?.unpricedTokens !== undefined)
+          ? { unpricedTokens: (a?.unpricedTokens ?? 0) + (b?.unpricedTokens ?? 0) } : {}),
+        ...((a?.unknownTokenRecords !== undefined || b?.unknownTokenRecords !== undefined)
+          ? { unknownTokenRecords: (a?.unknownTokenRecords ?? 0) + (b?.unknownTokenRecords ?? 0) } : {}),
+      }
+    }
+  }
+  if (source.performance) {
+    addPerformance(target.performance ??= { version: 1 }, source.performance)
+  }
+  if (source.lastFoldedAt !== undefined) {
+    target.lastFoldedAt = Math.max(target.lastFoldedAt ?? 0, source.lastFoldedAt)
+  }
+}
+
+interface CompactJournal {
+  version: 1
+  targets: Array<{ key: string; row: TokenLifetime }>
+  removeKeys: string[]
+}
+
+function asCompactJournal(value: unknown): CompactJournal | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const journal = value as Partial<CompactJournal>
+  if (journal.version !== 1 || !Array.isArray(journal.targets) || !Array.isArray(journal.removeKeys) ||
+    journal.targets.length === 0 || journal.removeKeys.length === 0) return undefined
+  const targets: CompactJournal["targets"] = []
+  const targetKeys = new Set<string>()
+  for (const target of journal.targets) {
+    if (typeof target !== "object" || target === null || typeof target.key !== "string" ||
+      !target.key.startsWith(LIFETIME_PREFIX)) return undefined
+    const row = asLifetime(target.row)
+    if (!row || target.key !== lifetimeKey(row.projectID, row) || targetKeys.has(target.key)) return undefined
+    targetKeys.add(target.key)
+    targets.push({ key: target.key, row })
+  }
+  const removeKeys = new Set<string>()
+  for (const key of journal.removeKeys) {
+    if (typeof key !== "string" || !key.startsWith(LIFETIME_PREFIX) || targetKeys.has(key) || removeKeys.has(key)) return undefined
+    removeKeys.add(key)
+  }
+  return { version: 1, targets, removeKeys: [...removeKeys] }
+}
+
 interface FoldJournal {
   version: 1
   targets: Array<{ key: string; row: TokenLifetime }>
@@ -521,6 +625,10 @@ export class TokenLedger {
   private readonly storage: StorageDomain
   private readonly now: () => number
   private readonly retentionMs: number
+  private readonly tombstoneRetentionMs: number
+  private readonly maxTombstones: number
+  private readonly sessionLifetimeRetentionMs: number
+  private readonly maxLifetimeSessionRows: number
   private readonly onRemove?: (records: readonly TokenTelemetryRecord[]) => void
   private readonly apiPrice?: TokenLedgerOptions["apiPrice"]
 
@@ -528,6 +636,10 @@ export class TokenLedger {
     this.storage = storage
     this.now = options.now ?? Date.now
     this.retentionMs = Math.max(1, options.retentionMs ?? TOKEN_LEDGER_RETENTION_MS)
+    this.tombstoneRetentionMs = Math.max(1, options.tombstoneRetentionMs ?? this.retentionMs)
+    this.maxTombstones = Math.max(0, Math.floor(options.maxTombstones ?? TOKEN_LEDGER_MAX_TOMBSTONES))
+    this.sessionLifetimeRetentionMs = Math.max(1, options.sessionLifetimeRetentionMs ?? TOKEN_LEDGER_RETENTION_MS)
+    this.maxLifetimeSessionRows = Math.max(0, Math.floor(options.maxLifetimeSessionRows ?? TOKEN_LEDGER_MAX_LIFETIME_SESSIONS))
     this.onRemove = options.onRemove
     this.apiPrice = options.apiPrice
   }
@@ -791,22 +903,39 @@ export class TokenLedger {
    */
   private async recoverLocked(): Promise<void> {
     const value = await this.storage.get(FOLD_JOURNAL_KEY)
-    if (value === undefined) return
-    const journal = asJournal(value)
-    if (!journal) throw new Error("Malformed token fold journal")
-    await this.applyJournal(journal)
+    if (value !== undefined) {
+      const journal = asJournal(value)
+      if (!journal) throw new Error("Malformed token fold journal")
+      await this.applyJournal(journal)
+    }
+    const compactValue = await this.storage.get(COMPACT_JOURNAL_KEY)
+    if (compactValue !== undefined) {
+      const compact = asCompactJournal(compactValue)
+      if (!compact) throw new Error("Malformed token compact journal")
+      await this.applyCompactJournal(compact)
+    }
   }
 
   private async applyJournal(journal: FoldJournal): Promise<void> {
     for (const target of journal.targets) {
       await this.storage.set(target.key, target.row as unknown as Schema.Json)
     }
+    const foldedAt = this.now()
     for (const id of journal.tombstones) {
-      await this.storage.set(tombstoneKey(id), { version: 1 } as unknown as Schema.Json)
+      await this.storage.set(tombstoneKey(id), { version: 1, foldedAt } as unknown as Schema.Json)
     }
     for (const key of journal.rawKeys) await this.storage.remove(key)
     await this.storage.remove(FOLD_JOURNAL_KEY)
     // A fold rewrites raw rows into lifetime rows, so any derived view is stale.
+    this.written += 1
+  }
+
+  private async applyCompactJournal(journal: CompactJournal): Promise<void> {
+    for (const target of journal.targets) {
+      await this.storage.set(target.key, target.row as unknown as Schema.Json)
+    }
+    for (const key of journal.removeKeys) await this.storage.remove(key)
+    await this.storage.remove(COMPACT_JOURNAL_KEY)
     this.written += 1
   }
 
@@ -878,15 +1007,18 @@ export class TokenLedger {
         targets.set(key, row)
         return row
       }
+      const foldedAt = this.now()
       for (const record of batch) {
         const row = await targetFor(record, identityOf(record))
         addFrozenApiCost(row, record)
         addToSlice(row, record)
+        row.lastFoldedAt = Math.max(row.lastFoldedAt ?? 0, foldedAt)
         const performance = record.performance
         if (performance) {
           const { histogram, ...model } = performance
           const timing = await targetFor(record, model)
           addPerformance(timing.performance ??= { version: 1 }, histogram)
+          timing.lastFoldedAt = Math.max(timing.lastFoldedAt ?? 0, foldedAt)
         }
       }
       const journal: FoldJournal = {
@@ -926,9 +1058,157 @@ export class TokenLedger {
       }
     }
     await this.foldLifetime(folder)
-    for (const key of invalid) await this.storage.remove(key)
+    // Runs right after folding, before junk and tombstone maintenance.
     this.onRemove?.(folder)
+    for (const key of invalid) await this.storage.remove(key)
+    const prunedTombstones = await this.pruneTombstonesLocked(now)
+    const compactedLifetime = await this.compactLifetimeSessionsLocked(now)
     this.lastPrunedAt = now
-    if (folder.length > 0 || invalid.length > 0) this.written += 1
+    if (folder.length > 0 || invalid.length > 0 || prunedTombstones > 0 || compactedLifetime > 0) this.written += 1
+  }
+
+  private async pruneTombstonesLocked(now: number): Promise<number> {
+    const cutoff = now - this.tombstoneRetentionMs
+    const entries = await scanAll(this.storage, TOMBSTONE_PREFIX)
+    const kept: Array<{ key: string; foldedAt: number | undefined }> = []
+    const removeKeys: string[] = []
+    for (const { key, value } of entries) {
+      const marker = asTombstone(value)
+      if (!marker) {
+        // Fail closed: an unparseable marker may still guard against replay double-counting, so treat it like a legacy marker (restamp and keep).
+        kept.push({ key, foldedAt: undefined })
+        continue
+      }
+      if (marker.foldedAt !== undefined && marker.foldedAt < cutoff) {
+        removeKeys.push(key)
+      } else {
+        kept.push({ key, foldedAt: marker.foldedAt })
+      }
+    }
+    let survivors = kept
+    if (kept.length > this.maxTombstones) {
+      kept.sort((a, b) => {
+        if (a.foldedAt === undefined && b.foldedAt !== undefined) return -1
+        if (a.foldedAt !== undefined && b.foldedAt === undefined) return 1
+        return (a.foldedAt ?? 0) - (b.foldedAt ?? 0) || a.key.localeCompare(b.key)
+      })
+      const excess = kept.length - this.maxTombstones
+      for (let i = 0; i < excess; i++) removeKeys.push(kept[i]!.key)
+      survivors = kept.slice(excess)
+    }
+    for (const key of removeKeys) await this.storage.remove(key)
+    let stamped = 0
+    for (const item of survivors) {
+      if (item.foldedAt === undefined) {
+        // Legacy tombstone without timestamp: stamp surviving entry so it ages out after one retention window.
+        await this.storage.set(item.key, { version: 1, foldedAt: now } as unknown as Schema.Json)
+        stamped += 1
+      }
+    }
+    return removeKeys.length + stamped
+  }
+
+  private async compactLifetimeSessionsLocked(now: number): Promise<number> {
+    const cutoff = now - this.sessionLifetimeRetentionMs
+    const entries = await scanAll(this.storage, LIFETIME_PREFIX)
+    const byKey = new Map<string, TokenLifetime>()
+    const malformedKeys = new Set<string>()
+    const sessionRows: Array<{ key: string; row: TokenLifetime }> = []
+    for (const { key, value } of entries) {
+      const row = asLifetime(value)
+      // Skip unreadable rows (as readLifetime does) so one corrupt row cannot fail every ingest.
+      if (!row || key !== lifetimeKey(row.projectID, row)) {
+        malformedKeys.add(key)
+        continue
+      }
+      byKey.set(key, row)
+      if (row.hostSessionID !== null || row.parentSessionID !== null) {
+        sessionRows.push({ key, row })
+      }
+    }
+    if (sessionRows.length === 0) return 0
+
+    const toCompact: Array<{ key: string; row: TokenLifetime }> = []
+    const kept: Array<{ key: string; row: TokenLifetime }> = []
+    for (const item of sessionRows) {
+      if (item.row.lastFoldedAt !== undefined && item.row.lastFoldedAt < cutoff) {
+        toCompact.push(item)
+      } else {
+        kept.push(item)
+      }
+    }
+    let survivors = kept
+    if (kept.length > this.maxLifetimeSessionRows) {
+      kept.sort((a, b) => {
+        if (a.row.lastFoldedAt === undefined && b.row.lastFoldedAt !== undefined) return -1
+        if (a.row.lastFoldedAt !== undefined && b.row.lastFoldedAt === undefined) return 1
+        return (a.row.lastFoldedAt ?? 0) - (b.row.lastFoldedAt ?? 0) || a.key.localeCompare(b.key)
+      })
+      const excess = kept.length - this.maxLifetimeSessionRows
+      for (let i = 0; i < excess; i++) toCompact.push(kept[i]!)
+      survivors = kept.slice(excess)
+    }
+
+    for (let offset = 0; offset < toCompact.length; offset += FOLD_BATCH) {
+      const batch = toCompact.slice(offset, offset + FOLD_BATCH)
+      const targets = new Map<string, TokenLifetime>()
+      for (const { row: source } of batch) {
+        const targetKey = lifetimeKey(source.projectID, {
+          agentID: source.agentID,
+          providerID: source.providerID,
+          modelID: source.modelID,
+          variant: source.variant,
+          hostSessionID: null,
+          parentSessionID: null,
+        })
+        // Never overwrite an existing but unreadable aggregate target.
+        if (malformedKeys.has(targetKey)) throw new Error("Malformed token lifetime row")
+        let target = targets.get(targetKey) ?? byKey.get(targetKey)
+        if (!target) {
+          target = {
+            projectID: source.projectID,
+            hostSessionID: null,
+            parentSessionID: null,
+            agentID: source.agentID,
+            providerID: source.providerID,
+            modelID: source.modelID,
+            variant: source.variant,
+            records: 0,
+            observedTokens: 0,
+            unknownTokenRecords: 0,
+            partialRecords: 0,
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            reasoning: 0,
+            unknownCacheRecords: 0,
+            hostCostUSD: 0,
+            hostCostMissing: 0,
+          }
+        }
+        mergeLifetimeRow(target, source)
+        byKey.set(targetKey, target)
+        targets.set(targetKey, target)
+      }
+      const journal: CompactJournal = {
+        version: 1,
+        targets: [...targets].map(([key, row]) => ({ key, row })),
+        removeKeys: batch.map((item) => item.key),
+      }
+      const checked = asCompactJournal(journal)
+      if (!checked) throw new Error("Invalid token compact journal")
+      await this.storage.set(COMPACT_JOURNAL_KEY, checked as unknown as Schema.Json)
+      await this.applyCompactJournal(checked)
+    }
+    let stamped = 0
+    for (const item of survivors) {
+      if (item.row.lastFoldedAt === undefined) {
+        // Legacy session row without timestamp: stamp surviving entry so it ages out after one retention window.
+        await this.storage.set(item.key, { ...item.row, lastFoldedAt: now } as unknown as Schema.Json)
+        stamped += 1
+      }
+    }
+    return toCompact.length + stamped
   }
 }

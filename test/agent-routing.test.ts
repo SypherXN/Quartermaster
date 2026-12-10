@@ -1825,3 +1825,307 @@ test("qm-auto reset drops the category sticky preference", async () => {
     await harness.routing.dispose()
   }
 })
+
+test("quota eligibility is recomputed at the routing clock, not a cached stale flag", async () => {
+  const ageConfig = parseConfig({
+    plans: { local: ["provider-a/primary"] },
+    agents: { "qm-age": "local" },
+    usageSources: { "provider-a": "codex" },
+  })
+  const realNow = Date.now
+  const base = 1_800_000_000_000
+  let now = base
+  const checkedAt = new Date(base).toISOString()
+  const empty = { authenticated: true, checkedAt, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" }
+  const limited = normalizeUsageSnapshot({
+    schemaVersion: 1,
+    updatedAt: checkedAt,
+    models: { go: {} },
+    sources: {
+      go: empty,
+      codex: {
+        ...empty,
+        availability: "limited",
+        windows: [{ name: "weekly", usedPercent: 100, state: "rate-limited", resetsAt: new Date(base + 3_600_000).toISOString() }],
+      },
+      cursor: empty,
+    },
+  }, base)
+  assert.equal(limited.status, "ok")
+  if (limited.status !== "ok") return
+
+  const session = { agent: "qm-age", model: { providerID: "provider-b", id: "other" } }
+  const { editor } = editorWith({ "qm-age": { id: "qm-age" } })
+  Date.now = () => now
+  try {
+    const routing = await registerAgentRouting({
+      model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+      storage: {
+        get: async () => undefined,
+        set: async () => {},
+        remove: async () => {},
+        scan: async () => ({ entries: [] }),
+      },
+      // No refresh read: the routing snapshot is the one handed in below.
+      rpc: () => ({ status: async () => { throw new Error("cached snapshot only") } }),
+      agent: {
+        transform: async (callback: (editor: AgentEditor) => void) => {
+          callback(editor as AgentEditor)
+          return { dispose: async () => {} }
+        },
+        reload: async () => {},
+      },
+      session: { hook: async () => ({ dispose: async () => {} }), get: async () => ({ data: session }) },
+      location: { directory: "project-age", project: { id: "project-age" } },
+    } as never, ageConfig, limited)
+
+    // Fresh at setup: the confirmed limit blocks the only candidate.
+    assert.equal((await routing?.diagnoseSession("age"))?.recommendation.status, "no-eligible")
+    // Six minutes later the snapshot still says stale:false (it was frozen at read
+    // time), but the routing clock has left the freshness window, so it must stop blocking.
+    now = base + 6 * 60_000
+    const recovered = await routing?.diagnoseSession("age")
+    assert.equal(recovered?.recommendation.status, "selected")
+    assert.equal(recovered?.recommendation.selected?.modelID, "primary")
+    await routing?.dispose()
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test("an agent transform rerun after a quota observation ages out promotes the recovered primary", async () => {
+  const reloadConfig = parseConfig({
+    plans: { local: ["provider-a/primary"] },
+    agents: { "qm-reload": "local" },
+    usageSources: { "provider-a": "codex" },
+  })
+  const realNow = Date.now
+  const base = 1_800_000_000_000
+  let now = base
+  const checkedAt = new Date(base).toISOString()
+  const empty = { authenticated: true, checkedAt, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "available" }
+  const limited = normalizeUsageSnapshot({
+    schemaVersion: 1,
+    updatedAt: checkedAt,
+    models: { go: {} },
+    sources: {
+      go: empty,
+      codex: {
+        ...empty,
+        availability: "limited",
+        windows: [{ name: "weekly", usedPercent: 100, state: "rate-limited", resetsAt: new Date(base + 3_600_000).toISOString() }],
+      },
+      cursor: empty,
+    },
+  }, base)
+  assert.equal(limited.status, "ok")
+  if (limited.status !== "ok") return
+
+  const { editor, agents } = editorWith({ "qm-reload": { id: "qm-reload", model: { providerID: "provider-b", id: "other" } } })
+  let transform: ((editor: AgentEditor) => void) | undefined
+  Date.now = () => now
+  try {
+    const routing = await registerAgentRouting({
+      model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+      storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+      // No refresh read: only a host reload reruns the transform.
+      rpc: () => ({ status: async () => { throw new Error("cached snapshot only") } }),
+      agent: {
+        transform: async (callback: (editor: AgentEditor) => void) => {
+          transform = callback
+          callback(editor as AgentEditor)
+          return { dispose: async () => {} }
+        },
+        reload: async () => transform?.(editor as AgentEditor),
+      },
+      session: {
+        hook: async () => ({ dispose: async () => {} }),
+        get: async () => ({ data: { agent: "qm-reload", model: { providerID: "provider-b", id: "other" } } }),
+      },
+    } as never, reloadConfig, limited)
+
+    // Fresh at startup: the confirmed limit leaves the host model untouched.
+    assert.deepEqual(agents["qm-reload"].model, { providerID: "provider-b", id: "other" })
+    now = base + 6 * 60_000
+    // A host reload reruns the transform without a quota refresh; eligibility must
+    // be recomputed at the transform's clock, not the startup map.
+    await routing?.refreshBudgets()
+    assert.deepEqual(agents["qm-reload"].model, { providerID: "provider-a", id: "primary" })
+    await routing?.dispose()
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test("retry orders fallbacks from the refreshed snapshot so an expired reset window sinks", async () => {
+  const retryConfig = parseConfig({
+    categories: {
+      fast: {
+        models: ["provider-b/soon", "provider-a/later", "provider-c/current"],
+        pick: { by: "reset-soonest" },
+      },
+    },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { "provider-a": "codex", "provider-b": "go", "provider-c": "cursor" },
+  })
+  const realNow = Date.now
+  const base = 1_800_000_000_000
+  let now = base
+  let advanceOnModelList = false
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const raw = () => ({
+    schemaVersion: 1,
+    updatedAt: iso(now),
+    models: { go: {} },
+    sources: {
+      go: {
+        authenticated: true, checkedAt: iso(now), stale: false, error: null, nextAvailableAt: null, availability: "available",
+        windows: [{ name: "weekly", usedPercent: 20, state: "ok", resetsAt: iso(base + 60_000) }],
+      },
+      codex: {
+        authenticated: true, checkedAt: iso(now), stale: false, error: null, nextAvailableAt: null, availability: "available",
+        windows: [{ name: "weekly", usedPercent: 20, state: "ok", resetsAt: iso(base + 300_000) }],
+      },
+      cursor: {
+        authenticated: true, checkedAt: iso(now), stale: false, error: null, nextAvailableAt: null, availability: "available",
+        windows: [{ name: "weekly", usedPercent: 20, state: "ok", resetsAt: iso(base + 300_000) }],
+      },
+    },
+  })
+  const initial = normalizeUsageSnapshot(raw(), base)
+  assert.equal(initial.status, "ok")
+  if (initial.status !== "ok") return
+
+  const hooks: Record<string, Array<(input: { sessionID: string; kind?: string; agent?: string; model?: { providerID: string; id: string } }) => Promise<void>>> = {}
+  const session = { agent: "reviewer", model: { providerID: "provider-c", id: "current" } }
+  const switches: Array<{ providerID: string; id: string }> = []
+  Date.now = () => now
+  try {
+    const routing = await registerAgentRouting({
+      model: { list: async () => {
+        // The retry's availability refresh advances time past provider-b's reset.
+        if (advanceOnModelList) {
+          advanceOnModelList = false
+          now = base + 120_000
+        }
+        return { data: [
+          { providerID: "provider-b", id: "soon", enabled: true },
+          { providerID: "provider-a", id: "later", enabled: true },
+          { providerID: "provider-c", id: "current", enabled: true },
+        ] }
+      } },
+      storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+      rpc: () => ({ status: async () => raw() }),
+      agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      session: {
+        hook: async (name: string, callback: (typeof hooks)[string][number]) => {
+          hooks[name] ??= []
+          hooks[name].push(callback)
+          return { dispose: async () => {} }
+        },
+        get: async () => ({ data: session }),
+        switchModel: async ({ model }: { model: { providerID: string; id: string } }) => {
+          switches.push(model)
+          session.model = model
+        },
+      },
+    } as never, retryConfig, initial)
+
+    for (const callback of hooks["model.request"]) {
+      await callback({ sessionID: "s", kind: "primary", agent: "reviewer", model: { providerID: "provider-c", id: "current" } })
+    }
+    advanceOnModelList = true
+    // Now = base: provider-b's reset (base+60s) is still ahead, so the pre-refresh
+    // order puts it first. The retry's refresh moves the clock past it.
+    const event = {
+      sessionID: "s", agent: "reviewer", model: { providerID: "provider-c", id: "current" },
+      decision: { retry: true, delay: 100 }, error: { status: 429 },
+    }
+    await hooks.retry[0]!(event)
+    assert.deepEqual(session.model, { providerID: "provider-a", id: "later" },
+      "the window that expired during refresh is no longer the most urgent")
+    assert.ok(switches.every((model) => model.id !== "soon"), "an already-reset window must not win the retry")
+    await routing?.dispose()
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test("retry re-resolves live plan and categories after refresh mutates config", async () => {
+  const retryConfig = parseConfig({
+    categories: {
+      fast: { models: ["provider-c/current", "provider-b/old"] },
+    },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+  })
+  const hooks: Record<string, Array<(input: { sessionID: string; kind?: string; agent?: string; model?: { providerID: string; id: string } }) => Promise<void>>> = {}
+  const session = { agent: "reviewer", model: { providerID: "provider-c", id: "current" } }
+  const switches: Array<{ providerID: string; id: string }> = []
+  let mutateOnRefresh = false
+  let removeOnRefresh = false
+
+  const routing = await registerAgentRouting({
+    model: { list: async () => {
+      if (mutateOnRefresh) {
+        mutateOnRefresh = false
+        retryConfig.categories = {
+          renamed: { models: [
+            { providerID: "provider-c", modelID: "current" },
+            { providerID: "provider-a", modelID: "adopted" },
+          ] },
+        }
+        retryConfig.plans.review = [{ category: "renamed" }]
+      }
+      if (removeOnRefresh) {
+        removeOnRefresh = false
+        retryConfig.plans.review = []
+      }
+      return { data: [
+        { providerID: "provider-c", id: "current", enabled: true },
+        { providerID: "provider-b", id: "old", enabled: true },
+        { providerID: "provider-a", id: "adopted", enabled: true },
+      ] }
+    } },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: {
+      hook: async (name: string, callback: (typeof hooks)[string][number]) => {
+        hooks[name] ??= []
+        hooks[name].push(callback)
+        return { dispose: async () => {} }
+      },
+      get: async () => ({ data: session }),
+      switchModel: async ({ model }: { model: { providerID: string; id: string } }) => {
+        switches.push(model)
+        session.model = model
+      },
+    },
+  } as never, retryConfig)
+
+  for (const callback of hooks["model.request"]) {
+    await callback({ sessionID: "s1", kind: "primary", agent: "reviewer", model: { providerID: "provider-c", id: "current" } })
+  }
+  mutateOnRefresh = true
+  await hooks.retry[0]!({
+    sessionID: "s1", agent: "reviewer", model: { providerID: "provider-c", id: "current" },
+    decision: { retry: true, delay: 100 }, error: { status: 429 },
+  } as never)
+  assert.deepEqual(session.model, { providerID: "provider-a", id: "adopted" },
+    "retry must expand the post-refresh live plan and categories instead of throwing on removed pre-refresh bindings")
+
+  for (const callback of hooks["model.request"]) {
+    await callback({ sessionID: "s2", kind: "primary", agent: "reviewer", model: { providerID: "provider-a", id: "adopted" } })
+  }
+  session.model = { providerID: "provider-a", id: "adopted" }
+  removeOnRefresh = true
+  await hooks.retry[0]!({
+    sessionID: "s2", agent: "reviewer", model: { providerID: "provider-a", id: "adopted" },
+    decision: { retry: true, delay: 100 }, error: { status: 429 },
+  } as never)
+  assert.deepEqual(switches, [{ providerID: "provider-a", id: "adopted" }],
+    "retry stops cleanly without switching when live config removes the current model's plan")
+
+  await routing?.dispose()
+})

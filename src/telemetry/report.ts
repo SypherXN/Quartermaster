@@ -1181,8 +1181,9 @@ function summarizeSessions(
   const writeSplits = cacheWritesAfterCompaction(records, compactions, included)
   const parentOf = new Map<string, string | null>()
   for (const record of ranged) parentOf.set(record.hostSessionID, record.parentSessionID)
-  // Folded rows keep their session ids, so a retired session resolves to the
-  // same root as its children.
+  // Folded rows keep their session ids until a retired session passes 90 days
+  // and compacts to hostSessionID: null, so it resolves to the same root as
+  // its children while the id survives.
   for (const row of archived) {
     if (row.hostSessionID === null || parentOf.has(row.hostSessionID)) continue
     parentOf.set(row.hostSessionID, row.parentSessionID)

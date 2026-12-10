@@ -3,6 +3,7 @@ import test from "node:test"
 import type { Schema } from "effect"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import { TokenLedger } from "../../src/telemetry/ledger.ts"
+import { performanceSample } from "../../src/telemetry/performance.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
 
 class MemoryStorage implements StorageDomain {
@@ -257,4 +258,282 @@ test("recordsBetween reads completedAt in (from, through] without pruning or rem
   assert.deepEqual(rows.map((row) => row.hostEventID), ["inside", "at-through"])
   assert.equal(storage.values.size, 5, "a range read never prunes or deletes")
   assert.deepEqual(await ledger.recordsBetween(base + 3_000, base + 1_000), [], "a reversed range is empty")
+})
+
+test("prunes fold tombstones after tombstoneRetentionMs and maxTombstones while preserving replay protection within the window", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    tombstoneRetentionMs: DAY,
+    maxTombstones: 2,
+  })
+  const tombstoneKeys = () => [...storage.values.keys()].filter((key) => key.startsWith("quartermaster:telemetry:tombstone:v1:"))
+
+  await ledger.ingest(record("e1", "project-a", now - 200))
+  await ledger.ingest(record("e2", "project-a", now - 200))
+  now += DAY
+  await ledger.list()
+  assert.equal(tombstoneKeys().length, 2)
+
+  // Within tombstoneRetentionMs: replay is still blocked by tombstones.
+  now += DAY - 1
+  await ledger.ingest(record("e1", "project-a", now - 200))
+  assert.equal((await ledger.listLifetime({ projectID: "project-a" }))[0]?.records, 2)
+
+  // Past tombstoneRetentionMs: old tombstones are pruned.
+  now += 2
+  await ledger.list()
+  assert.equal(tombstoneKeys().length, 0)
+
+  // Cap pruning: folding 3 events in a later prune keeps only the 2 newest tombstones.
+  await ledger.ingest(record("c1", "project-a", now - 200))
+  now += DAY
+  await ledger.ingest(record("c2", "project-a", now - 200))
+  await ledger.ingest(record("c3", "project-a", now - 200))
+  now += DAY
+  await ledger.list()
+  assert.equal(tombstoneKeys().length, 2)
+  assert.equal(tombstoneKeys().some((key) => key.endsWith("c1")), false)
+  assert.equal(tombstoneKeys().some((key) => key.endsWith("c2")), true)
+  assert.equal(tombstoneKeys().some((key) => key.endsWith("c3")), true)
+
+  // Replay of kept tombstone c2 is still blocked.
+  await ledger.ingest(record("c2", "project-a", now - 200))
+  assert.equal((await ledger.listLifetime({ projectID: "project-a" }))[0]?.records, 5)
+})
+
+test("compacts old or excess lifetime session rows into sessionless aggregates without losing metrics", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: DAY,
+    maxLifetimeSessionRows: 2,
+  })
+  const lifetimeKeys = () => [...storage.values.keys()].filter((key) => key.startsWith("quartermaster:telemetry:lifetime:v1:"))
+
+  await ledger.ingest({ ...record("s1", "project-a", now - 200), hostSessionID: "sess-1" })
+  now += DAY
+  await ledger.ingest({ ...record("s2", "project-a", now - 200), hostSessionID: "sess-2" })
+  await ledger.ingest({ ...record("s3", "project-a", now - 200), hostSessionID: "sess-3" })
+  now += DAY
+  await ledger.list()
+
+  // sess-1 is past sessionLifetimeRetentionMs and compacted; sess-2 and sess-3 remain (<= maxLifetimeSessionRows).
+  const lifetime = await ledger.listLifetime({ projectID: "project-a" })
+  assert.equal(lifetime.reduce((sum, row) => sum + row.records, 0), 3)
+  assert.equal(lifetime.reduce((sum, row) => sum + row.observedTokens, 0), 36)
+  const sessionless = lifetime.find((row) => row.hostSessionID === null && row.parentSessionID === null)
+  assert.equal(sessionless?.records, 1)
+  assert.equal(lifetime.some((row) => row.hostSessionID === "sess-1"), false)
+  assert.equal(lifetimeKeys().length, 3)
+
+  // Exceeding maxLifetimeSessionRows compacts the oldest excess session rows.
+  await ledger.ingest({ ...record("s4", "project-a", now - 200), hostSessionID: "sess-4" })
+  await ledger.ingest({ ...record("s5", "project-a", now - 200), hostSessionID: "sess-5" })
+  now += DAY
+  await ledger.list()
+  const afterCap = await ledger.listLifetime({ projectID: "project-a" })
+  assert.equal(afterCap.reduce((sum, row) => sum + row.records, 0), 5)
+  assert.equal(afterCap.reduce((sum, row) => sum + row.observedTokens, 0), 60)
+  assert.equal(afterCap.filter((row) => row.hostSessionID !== null).length, 2)
+})
+
+test("compactLifetimeSessionsLocked fails closed on malformed sessionless aggregate at targetKey", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: DAY,
+    maxLifetimeSessionRows: 10,
+  })
+  await ledger.ingest({ ...record("s1", "project-a", now - 200), hostSessionID: "sess-1" })
+  now += DAY
+  await ledger.list()
+
+  const targetKey = `quartermaster:telemetry:lifetime:v1:${encodeURIComponent(JSON.stringify(["project-a", null, null, null, null, null, null]))}`
+  storage.values.set(targetKey, { corrupted: true } as unknown as Schema.Json)
+
+  now += DAY + 1
+  await assert.rejects(ledger.list(), /Malformed token lifetime row/)
+  assert.deepEqual(storage.values.get(targetKey), { corrupted: true })
+  assert.equal(
+    [...storage.values.keys()].some((key) => key.startsWith("quartermaster:telemetry:lifetime:v1:") && key.includes("sess-1")),
+    true,
+  )
+})
+
+test("a malformed unrelated lifetime row does not block pruning or compaction", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: DAY,
+    maxLifetimeSessionRows: 10,
+  })
+  await ledger.ingest({ ...record("s1", "project-a", now - 200), hostSessionID: "sess-1" })
+  const junkKey = "quartermaster:telemetry:lifetime:v1:junk"
+  storage.values.set(junkKey, { corrupted: true } as unknown as Schema.Json)
+  now += DAY
+  await ledger.list()
+  now += DAY + 1
+  await ledger.ingest({ ...record("s2", "project-a", now), hostSessionID: "sess-2" })
+  const lifetime = await ledger.listLifetime({ projectID: "project-a" })
+  assert.equal(lifetime.some((row) => row.hostSessionID === "sess-1"), false)
+  assert.equal(lifetime.reduce((sum, row) => sum + row.records, 0), 1)
+  assert.deepEqual(storage.values.get(junkKey), { corrupted: true })
+})
+
+test("a malformed tombstone is kept and restamped during pruning instead of deleted", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, { now: () => now, retentionMs: 100, tombstoneRetentionMs: DAY })
+  const prefix = "quartermaster:telemetry:tombstone:v1:"
+  storage.values.set(`${prefix}bad-version`, { version: 99, foldedAt: now - 10 * DAY } as unknown as Schema.Json)
+  storage.values.set(`${prefix}bad-time`, { version: 1, foldedAt: "nope" } as unknown as Schema.Json)
+  now += DAY
+  await ledger.list()
+  assert.deepEqual(storage.values.get(`${prefix}bad-version`), { version: 1, foldedAt: now })
+  assert.deepEqual(storage.values.get(`${prefix}bad-time`), { version: 1, foldedAt: now })
+})
+
+test("compactLifetimeSessionsLocked recovers pending COMPACT_JOURNAL_KEY without double-counting and preserves apiCost and performance", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: DAY,
+    maxLifetimeSessionRows: 10,
+  })
+  const priced: TokenTelemetryRecord = {
+    ...record("p1", "project-a", now - 200),
+    hostSessionID: "sess-priced",
+    providerID: "openai",
+    modelID: "gpt-5",
+    apiPrice: { recordedAt: now - 200, source: "catalog", prices: [{ tierSize: null, input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }] },
+    performance: {
+      providerID: "openai",
+      modelID: "gpt-5",
+      variant: null,
+      histogram: performanceSample(50, 500)!,
+    },
+  }
+  await ledger.ingest(priced)
+  now += DAY
+  await ledger.list()
+
+  // Simulate crash right after writing COMPACT_JOURNAL_KEY by failing the first target write during compaction.
+  const origSet = storage.set.bind(storage)
+  let wroteCompactJournal = false
+  storage.set = async (key: string, value: Schema.Json) => {
+    await origSet(key, value)
+    if (key === "quartermaster:telemetry:compact-journal:v1") {
+      wroteCompactJournal = true
+      storage.failNextSet = true
+    }
+  }
+  now += DAY + 1
+  await assert.rejects(ledger.list(), /synthetic write failure/)
+  assert.equal(wroteCompactJournal, true)
+  assert.equal(storage.values.has("quartermaster:telemetry:compact-journal:v1"), true)
+
+  // Restart with a fresh ledger instance and verify idempotent recovery preserves counts, apiCost, and performance.
+  storage.set = origSet
+  const restarted = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: DAY,
+    maxLifetimeSessionRows: 10,
+  })
+  const lifetime = await restarted.listLifetime({ projectID: "project-a" })
+  assert.equal(storage.values.has("quartermaster:telemetry:compact-journal:v1"), false)
+  assert.equal(lifetime.length, 1)
+  assert.equal(lifetime[0]?.hostSessionID, null)
+  assert.equal(lifetime[0]?.records, 1)
+  assert.equal(lifetime[0]?.apiCost?.pricedRecords, 1)
+  assert.equal(Object.values(lifetime[0]?.performance?.observedTtftMs ?? {}).reduce((a, b) => a + b, 0), 1)
+})
+
+test("legacy tombstones without foldedAt are evicted before newer timestamped ones and surviving legacy tombstones are stamped", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    tombstoneRetentionMs: 10 * DAY,
+    maxTombstones: 2,
+  })
+  const tombstonePrefix = "quartermaster:telemetry:tombstone:v1:"
+
+  await ledger.ingest(record("recent-1", "project-a", now))
+  storage.values.set(`${tombstonePrefix}legacy-a`, { version: 1 } as unknown as Schema.Json)
+  storage.values.set(`${tombstonePrefix}legacy-b`, { version: 1 } as unknown as Schema.Json)
+
+  now += DAY
+  await ledger.list()
+
+  // Cap of 2 keeps recent-1 (timestamped) + legacy-b (sorted after legacy-a), evicts legacy-a.
+  assert.equal(storage.values.has(`${tombstonePrefix}legacy-a`), false)
+  assert.equal(storage.values.has(`${tombstonePrefix}recent-1`), true)
+  assert.deepEqual(storage.values.get(`${tombstonePrefix}legacy-b`), { version: 1, foldedAt: now })
+})
+
+test("legacy lifetime session rows missing lastFoldedAt are evicted first under cap and surviving ones are stamped", async () => {
+  const storage = new MemoryStorage()
+  const DAY = 86_400_000
+  let now = 2_000_000_000_000
+  const ledger = new TokenLedger(storage, {
+    now: () => now,
+    retentionMs: 100,
+    sessionLifetimeRetentionMs: 10 * DAY,
+    maxLifetimeSessionRows: 2,
+  })
+  const legacyKey = (sessionID: string) =>
+    `quartermaster:telemetry:lifetime:v1:${encodeURIComponent(JSON.stringify(["project-a", null, null, null, null, sessionID, null]))}`
+  const legacyRow = (sessionID: string) => ({
+    projectID: "project-a",
+    hostSessionID: sessionID,
+    parentSessionID: null,
+    agentID: null,
+    providerID: null,
+    modelID: null,
+    variant: null,
+    records: 1,
+    observedTokens: 12,
+    unknownTokenRecords: 0,
+    partialRecords: 0,
+    input: 10,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 0,
+    reasoning: 0,
+    unknownCacheRecords: 0,
+    hostCostUSD: 0,
+    hostCostMissing: 0,
+  })
+
+  await ledger.ingest({ ...record("recent-s", "project-a", now), hostSessionID: "recent-sess" })
+  storage.values.set(legacyKey("leg-a"), legacyRow("leg-a") as unknown as Schema.Json)
+  storage.values.set(legacyKey("leg-b"), legacyRow("leg-b") as unknown as Schema.Json)
+
+  now += DAY
+  await ledger.list()
+
+  // Cap of 2 keeps recent-sess and leg-b, compacts leg-a, and stamps surviving leg-b with lastFoldedAt: now.
+  assert.equal(storage.values.has(legacyKey("leg-a")), false)
+  assert.equal(storage.values.has(legacyKey("recent-sess")), true)
+  assert.equal((storage.values.get(legacyKey("leg-b")) as { lastFoldedAt?: number } | undefined)?.lastFoldedAt, now)
 })

@@ -128,7 +128,7 @@ test("apply from Routing > Categories posts the whole draft with unrelated edits
   assert.equal(harness.nodes.get("#category-fields")?.disabled, true, "category editor locks while the save is pending")
   harness.respond({
     ok: true,
-    json: async () => ({ revision: 2, options: harness.body().options, writable: true, path: "fixture/settings.jsonc" }),
+    json: async () => ({ revision: 2, options: harness.body().options, writable: true }),
   })
   await pending
   assert.equal(harness.requests(), 1)

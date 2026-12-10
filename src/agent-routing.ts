@@ -258,12 +258,23 @@ export async function registerAgentRouting(
   let health = await localHealth.checkAll(registry.map((model) => model.providerID))
   let availabilityCheckedAt = Date.now()
   const instanceID = randomUUID()
-  let quotaEligibility = buildQuotaEligibility(registry, config.usageSources, config.quotaExemptModels, usage)
-  let eligibility = applyLocalHealth(registry, quotaEligibility, health)
+  let eligibility = applyLocalHealth(registry,
+    buildQuotaEligibility(registry, config.usageSources, config.quotaExemptModels, usage), health)
   const failures = new FailureCooldowns(config.providerCooldownMs, config.sharedRateLimits)
   const rateLimits = new RateLimitObservations()
   failures.restore(await ctx.storage.get(COOLDOWN_STORAGE_KEY), Date.now())
   eligibility = failures.apply(eligibility, registry, Date.now())
+  let injectedEligibility: ReadonlyMap<string, ModelEligibility> | undefined
+  // Rebuild quota eligibility on every read at the caller's clock: the snapshot's
+  // frozen `stale` flag ages out, so a cached map could keep blocking or allowing
+  // models after its observation left the freshness window. An injected map still
+  // wins. The same `now` must reach the clock, failures and category order so a
+  // reload, retry or diagnostic cannot mix two different observations.
+  const baseSnapshot = (now = Date.now()) => injectedEligibility ?? applyLocalHealth(
+    registry,
+    buildQuotaEligibility(registry, config.usageSources, config.quotaExemptModels, usage, now),
+    health,
+  )
   const pins = await AgentPins.load(config, registry, ctx.storage, ctx.location?.project?.id)
   const leases = new ExclusiveLeases()
   // Read `usage` at call time: refresh() replaces it when quota is re-read, and a
@@ -277,7 +288,7 @@ export async function registerAgentRouting(
   ): PlanOrder => {
     const bucket = Math.floor(now / STICKY_IDLE_MS)
     const seed = [context.sessionID ?? "", context.agentID ?? "", context.planID ?? "", String(bucket)].join("|")
-    return (category) => {
+    return (category, providerPriority = config.providerPriority) => {
       // Weight = sqrt(headroom) × (1 + monthlyDeficit / 25): the softened split
       // plus a push toward a provider behind its monthly reserve line.
       const weight = weightedHeadroom(
@@ -289,15 +300,15 @@ export async function registerAgentRouting(
       const groupKey = quotaGroupKey(config.usageSources, usage)
       switch (category.pick?.by) {
         case "weighted-pace":
-          return orderCategoryByWeightedPace(category, weight, seed, groupKey)
+          return orderCategoryByWeightedPace(category, weight, seed, groupKey, providerPriority)
         case "weighted-priority":
-          return orderCategoryByWeightedPriority(category, weight, seed, groupKey)
+          return orderCategoryByWeightedPriority(category, weight, seed, groupKey, providerPriority)
         case "window-protection":
-          return orderCategoryByProtectedPace(category, quotaProtectedPaces(config.usageSources, usage, estimates, now))
+          return orderCategoryByProtectedPace(category, quotaProtectedPaces(config.usageSources, usage, estimates, now), providerPriority)
         case "pace":
           return orderCategoryByPace(category, quotaPaces(config.usageSources, usage, now))
         default:
-          return orderCategory(category, quotaClocks(config.usageSources, usage))
+          return orderCategory(category, quotaClocks(config.usageSources, usage, now))
       }
     }
   }
@@ -309,7 +320,7 @@ export async function registerAgentRouting(
       config,
       agentID,
       registry,
-      failures.apply(baseSnapshot(), registry, now),
+      failures.apply(baseSnapshot(now), registry, now),
       now,
       pins.get(agentID),
       busyFor(sessionID),
@@ -323,7 +334,7 @@ export async function registerAgentRouting(
           editor,
           config,
           registry,
-          failures.apply(eligibility, registry, now),
+          failures.apply(baseSnapshot(now), registry, now),
           now,
           pins.snapshot(),
           budgetGate?.reasons(now),
@@ -344,17 +355,15 @@ export async function registerAgentRouting(
   let reloadTimer: ReturnType<typeof setTimeout> | undefined
   let reloadPromise: Promise<void> | undefined
   let refreshPromise: Promise<boolean> | undefined
-  let injectedEligibility: ReadonlyMap<string, ModelEligibility> | undefined
   let persistence = Promise.resolve()
 
   const fingerprint = (map: ReadonlyMap<string, ModelEligibility>) =>
     JSON.stringify([...map].sort(([a], [b]) => a.localeCompare(b)))
 
-  const baseSnapshot = () => injectedEligibility ?? applyLocalHealth(registry, quotaEligibility, health)
-
   const applyCurrent = async () => {
+    const now = Date.now()
     const before = fingerprint(eligibility)
-    eligibility = failures.apply(baseSnapshot(), registry, Date.now())
+    eligibility = failures.apply(baseSnapshot(now), registry, now)
     const changed = before !== fingerprint(eligibility)
     if (changed) await requestReload()
     return changed
@@ -398,11 +407,11 @@ export async function registerAgentRouting(
           if (Object.keys(config.usageSources).length > 0) usage = await readUsageStatus(ctx)
           await recordUsage(usage)
           health = await localHealth.checkAll(registry.map((model) => model.providerID))
-          quotaEligibility = buildQuotaEligibility(registry, config.usageSources, config.quotaExemptModels, usage)
         }
       }
-      eligibility = failures.apply(baseSnapshot(), registry, Date.now())
-      availabilityCheckedAt = Date.now()
+      const now = Date.now()
+      eligibility = failures.apply(baseSnapshot(now), registry, now)
+      availabilityCheckedAt = now
       const changed = registryChanged || before !== fingerprint(eligibility)
       if (changed) await requestReload()
       return changed
@@ -664,7 +673,7 @@ export async function registerAgentRouting(
       config,
       agentID,
       registry,
-      failures.apply(baseSnapshot(), registry, now),
+      failures.apply(baseSnapshot(now), registry, now),
       now,
       pins.get(agentID),
       busyFor(sessionID),
@@ -713,7 +722,7 @@ export async function registerAgentRouting(
     const recommendation = explainSelection(plan === undefined
       ? { status: "no-plan", reason: { code: "no-plan" }, skipped: [] }
       : selectAgentModel(
-        config, agentID ?? "", registry, failures.apply(baseSnapshot(), registry, now), now,
+        config, agentID ?? "", registry, failures.apply(baseSnapshot(now), registry, now), now,
         agentID ? pins.get(agentID) : undefined,
         (model) => leases.peekBlocks(sessionID, model),
         order,
@@ -872,8 +881,9 @@ export async function registerAgentRouting(
             if (Object.hasOwn(config.agents, input.agent)) {
               const plan = expandPlan(config.plans[config.agents[input.agent] ?? ""] ?? [], config.categories)
               // ponytail: validate the captured model only; native dequeue selection needs a host hook.
+              const now = Date.now()
               const valid = selectModel(plan?.filter((candidate) => modelKey(candidate) === modelKey(model)),
-                registry, failures.apply(baseSnapshot(), registry, Date.now()), Date.now(), busyFor(input.sessionID))
+                registry, failures.apply(baseSnapshot(now), registry, now), now, busyFor(input.sessionID))
               if (valid.status !== "selected") {
                 throw new Error("Quartermaster blocked a stale or ineligible model before provider dispatch; send again when the session is idle")
               }
@@ -937,16 +947,15 @@ export async function registerAgentRouting(
       if (!agentID || agentID !== event.agent || !Object.hasOwn(config.agents, agentID)) return
       const ownership = await ctx.storage.get(ownershipKey(event.sessionID)) as { mode?: unknown; agent?: unknown } | undefined
       if (ownership?.agent === agentID && ownership.mode === "manual") return
-      // Keep the strategy's order for the fallback. The membership check below
-      // only needs the set, but selection must see the same context seed as
-      // admission, or a retry could ignore the session's weighted draw.
-      const plan = expandPlan(
-        config.plans[config.agents[agentID] ?? ""] ?? [],
-        config.categories,
-        planOrderFor({ sessionID: event.sessionID, agentID, planID: config.agents[agentID] }),
-        config.providerPriority,
-      )
-      if (!current || !plan?.some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return
+      // Membership only before refresh: the fallback order is chosen from the
+      // refreshed snapshot below, so a reset-soonest window that expires during
+      // refresh cannot pin an already-reset model to the front. Selection must
+      // still see the same context seed as admission, so ordering happens after
+      // refresh with the clock used for eligibility.
+      const planID = config.agents[agentID] ?? ""
+      const planEntries = config.plans[planID] ?? []
+      const members = expandPlan(planEntries, config.categories)
+      if (!current || !members.some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return
       if (!sameSessionModel(modelRef(event.model), current)) return
 
       const failure = classifyRetryFailure(event.error, event.model.providerID, event.model.id)
@@ -972,23 +981,39 @@ export async function registerAgentRouting(
       }
 
       await refresh()
+      if (!Object.hasOwn(config.agents, agentID)) return
+      const livePlanID = config.agents[agentID] ?? ""
+      const livePlanEntries = config.plans[livePlanID] ?? []
+      if (!expandPlan(livePlanEntries, config.categories).some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return
 
       const attempted = attemptedModels.get(event.sessionID) ?? new Set([modelKey(modelRef(event.model))])
-      const retryPlan = plan?.filter((candidate) => !attempted.has(modelKey(candidate)))
       const retryPin = pins.get(agentID)
-      const retryCandidates = retryPin && !attempted.has(modelKey(retryPin))
-        ? [retryPin, ...(retryPlan ?? []).filter((candidate) => modelKey(candidate) !== modelKey(retryPin))]
-        : retryPlan
+      // One clock per selection: the category order and the eligibility/failure
+      // state must describe the same refreshed snapshot.
+      const retryCandidates = (now: number) => {
+        if (!Object.hasOwn(config.agents, agentID)) return []
+        const currentPlanID = config.agents[agentID] ?? ""
+        const currentPlanEntries = config.plans[currentPlanID] ?? []
+        if (!expandPlan(currentPlanEntries, config.categories).some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return []
+        const ordered = expandPlan(currentPlanEntries, config.categories,
+          planOrderFor({ sessionID: event.sessionID, agentID, planID: currentPlanID }, now), config.providerPriority)
+        const retryPlan = ordered.filter((candidate) => !attempted.has(modelKey(candidate)))
+        return retryPin && !attempted.has(modelKey(retryPin))
+          ? [retryPin, ...retryPlan.filter((candidate) => modelKey(candidate) !== modelKey(retryPin))]
+          : retryPlan
+      }
+      const now = Date.now()
       let selection = selectModel(
-        retryCandidates,
+        retryCandidates(now),
         registry,
-        failures.apply(baseSnapshot(), registry, Date.now()),
-        Date.now(),
+        failures.apply(baseSnapshot(now), registry, now),
+        now,
         busyFor(event.sessionID),
       )
       if (selection.status === "no-eligible" && selection.skipped.length > 0 && selection.skipped.every(({ reason }) => reason.code === "not-in-registry")) {
         await refresh()
-        selection = selectModel(retryCandidates, registry, failures.apply(baseSnapshot(), registry, Date.now()), Date.now(), busyFor(event.sessionID))
+        const later = Date.now()
+        selection = selectModel(retryCandidates(later), registry, failures.apply(baseSnapshot(later), registry, later), later, busyFor(event.sessionID))
       }
       if (selection.status !== "selected" || sameSessionModel(selection.model, current)) return
       const targetIsExclusive = exclusiveKeys.has(modelKey(selection.model))
@@ -1151,7 +1176,7 @@ export async function registerAgentRouting(
       }
     }
     const currentRegistry = registry
-    const currentEligibility = failures.apply(baseSnapshot(), currentRegistry, now)
+    const currentEligibility = failures.apply(baseSnapshot(now), currentRegistry, now)
     const pin = pins.get(agentID)
     const candidates = pin ? [pin, ...resolution.plan.filter((candidate) => modelKey(candidate) !== modelKey(pin))] : resolution.plan
     let selection = selectModel(candidates, currentRegistry, currentEligibility, now, busyFor(sessionID))
@@ -1170,7 +1195,7 @@ export async function registerAgentRouting(
       config,
       planID,
       registry,
-      failures.apply(baseSnapshot(), registry, now),
+      failures.apply(baseSnapshot(now), registry, now),
       now,
       (model) => leases.taken(model),
       planOrderFor({ planID }, now),

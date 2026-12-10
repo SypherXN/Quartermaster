@@ -586,7 +586,7 @@ function mirrorStatus(node){
   })
 }
 function lockOptions(locked){if(optionsFields)optionsFields.disabled=locked;if(poolFields)poolFields.disabled=locked;if(categoryFields)categoryFields.disabled=locked;paintAccess()}
-let revision, saved, draft, settingsPath=''
+let revision, saved, draft
 let canWrite=false, settingsRead=false
 function ownCopy(value){
   if(Array.isArray(value))return value.map(item=>ownCopy(item))
@@ -3661,7 +3661,7 @@ function renderBoard(){
   priorityInput.addEventListener('input',()=>{draft.providerPriority=normalizeProviderPriority(priorityInput.value.split(/\r?\n/))})
   mounts.providerPriority.replaceChildren(h('div',{class:'plan settings-card'},
     h('label',{class:'field wide',for:'provider-priority-input'},h('span',{text:'Preferred providers'}),priorityInput),
-    h('p',{class:'hint',id:'provider-priority-hint',text:'Provider IDs tried first inside each category, most preferred first. Plan slot and category order stay unchanged, so a later category never jumps an earlier one. One provider per line; blank lines and repeats are dropped. An empty list changes nothing.'})))
+    h('p',{class:'hint',id:'provider-priority-hint',text:'List provider IDs, most preferred first. This order comes first in In order, Reset soonest, and Balanced pace, and only breaks ties in Weighted pace, Weighted by headroom and priority, and Window protection. Plan slot and category order stay unchanged. One provider per line; blank lines and repeats are dropped. An empty list changes nothing.'})))
   const configuredAllowances=draft.planAllowances&&typeof draft.planAllowances==='object'&&!Array.isArray(draft.planAllowances)?draft.planAllowances:{}
   const allowanceLines=Object.entries(configuredAllowances).map(([id,usd])=>`${id}: ${usd}`)
   const tierSelect=h('select',{id:'go-allowance-tier','aria-describedby':'go-allowance-tier-hint',onChange:()=>{if(tierSelect.value)draft.goAllowanceTier=tierSelect.value;else delete draft.goAllowanceTier}},
@@ -4120,8 +4120,7 @@ function renderModules(container){
   paintModuleFilter()
 }
 function loadedMessage(){
-  const where=settingsPath?` File: ${settingsPath}.`:''
-   return canWrite?`Loaded the winning settings.${where} Review the chains, then apply.`:`Loaded the winning settings.${where} Read-only: there is no settings file to update. Download a draft to take a JSON copy.`
+  return canWrite?'Loaded the winning settings. Review the chains, then apply.':'Loaded the winning settings. Read-only: there is no settings file to update. Download a draft to take a JSON copy.'
 }
 async function loadOptions(){
   if(!optionsFields||optionsFields.disabled)return
@@ -4134,7 +4133,6 @@ async function loadOptions(){
     revision=body.revision
     saved=body.options
     canWrite=body.writable===true
-    settingsPath=typeof body.path==='string'?body.path:''
     show(saved)
     settingsRead=true
     paintProjectLabel()
@@ -4182,7 +4180,6 @@ async function applyChanges(){
     revision=body.revision
     saved=body.options
     canWrite=body.writable===true
-    if(typeof body.path==='string')settingsPath=body.path
     show(saved)
     if(capsChanged){modelRatesGeneration++;modelRatesCache.clear();paintUsage()}
     optionsStatus.textContent='Applied. The current session is unchanged. The next assignment uses these options.'

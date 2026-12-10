@@ -330,7 +330,11 @@ window is still there for an exact `since`/`until` filter. When a record passes
 variant, then deleted. That row keeps the record, observed-token and
 unknown-token counts, the input, output, reasoning and cache split, partial and
 unknown-cache counts, and the host USD sum plus the count of steps with no host
-cost. `cacheHitRate` is `cacheRead / (cacheRead + cacheWrite)`. It is null when
+cost. Fold tombstones that guard against replay double-counting are kept for 90
+days (capped at 50,000; unreadable markers are restamped and kept, not
+deleted). A retired session's lifetime row keeps its session IDs for 90 days
+after its last fold, then compacts into the aggregate `hostSessionID: null` row
+for the same project, agent, provider, model and variant. `cacheHitRate` is `cacheRead / (cacheRead + cacheWrite)`. It is null when
 any included step left cache unknown, or when there is no cache to divide.
 
 Host-step and direct-call pruning runs on the first read or write after startup,

@@ -163,7 +163,13 @@ export const parseProjectConfig = (text: string) => {
       if (!" \t\r\n".includes(blanked[index])) previous = blanked[index]
     }
   }
-  return JSON.parse(normalized) as unknown
+  try {
+    return JSON.parse(normalized) as unknown
+  } catch (error) {
+    // The reader's own prefix keeps a syntax error out of the raw engine wording,
+    // which is meaningless to the page (and the gateway only relays known refusals).
+    throw new Error(`Project config is not valid JSON: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 const endString = (text: string, index: number) => {
@@ -387,7 +393,7 @@ const effectiveEntry = async (directory: string, readConfiguration: Configuratio
 async function withOptionsLock<T>(lock: string, work: () => Promise<T>) {
   // ponytail: fail closed after a crash; remove the lock only after all writers stop.
   await mkdir(lock).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "EEXIST") throw new Error("Project options update already in progress")
+    if (error.code === "EEXIST") throw new Error("Project options update already in progress; if no apply is running, delete .quartermaster-options.lock")
     throw error
   })
   try {

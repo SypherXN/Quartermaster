@@ -62,7 +62,7 @@ export interface CategoryPick {
    * exhausts before reset.
    */
   by?: "in-order" | "reset-soonest" | "pace" | "weighted-pace" | "weighted-priority" | "window-protection"
-  /** Provider IDs, most preferred first, used to break a tie the clock cannot. */
+  /** Provider IDs, most preferred first, used to break a tie the clock cannot (after `providerPriority` on tie-break strategies). */
   path?: string[]
   /**
    * `weighted-priority` weights, keyed `providerID/modelID`. A model not listed
@@ -85,8 +85,12 @@ export interface PlanCategoryRef {
 export type PlanEntry = ModelRef | PlanCategoryRef
 export type GoAllowanceTier = "go" | "go-plus" | "go-teams"
 
-/** Decides a category's member order for one request. */
-export type PlanOrder = (category: CategoryDef) => readonly ModelRef[]
+/**
+ * Decides a category's member order for one request. Strategy-unaware orders
+ * omit `providerPriority` tie-breaking on tie-break categories, and sticky
+ * orders run before `expandPlan` skips post-strategy reordering.
+ */
+export type PlanOrder = (category: CategoryDef, providerPriority?: readonly string[]) => readonly ModelRef[]
 
 export interface QuartermasterConfig {
   plans: Record<string, PlanEntry[]>
@@ -122,8 +126,10 @@ export interface QuartermasterConfig {
   /** Directory exclusions for the local dashboard view only; never deletes history. */
   ignoredProjectDirectories: string[]
   /**
-   * Provider IDs that must be tried first within each category, most preferred
-   * first. Plan slot and category order are never changed.
+   * Provider IDs, most preferred first. Reorders `in-order`, `reset-soonest`,
+   * and `pace` categories; breaks ties ahead of `pick.path` on `weighted-pace`,
+   * `weighted-priority`, and `window-protection`. Plan slot and category order
+   * are never changed.
    */
   providerPriority: string[]
 }
@@ -201,6 +207,7 @@ function categoryFrom(value: unknown, path: string): CategoryDef {
   for (const key of Object.keys(pick)) {
     if (key !== "by" && key !== "path" && key !== "weights") throw new Error(`${path}.pick.${key}: unknown field`)
   }
+  // Keep TIE_BREAK_STRATEGIES below in sync when adding strategies that consume providerPriority.
   const pickStrategies = ["in-order", "reset-soonest", "pace", "weighted-pace", "weighted-priority", "window-protection"] as const
   const by = pick.by === undefined ? undefined : pick.by as (typeof pickStrategies)[number]
   if (by !== undefined && !pickStrategies.includes(by)) {
@@ -277,10 +284,14 @@ function plansFrom(value: unknown, categories: Record<string, CategoryDef>): Rec
   }))
 }
 
+/** Strategies from `pickStrategies` that consume `providerPriority` as a tie-breaker instead of a hard reorder. */
+const TIE_BREAK_STRATEGIES = new Set(["weighted-pace", "weighted-priority", "window-protection"])
+
 /**
  * Flatten category references in place. `order` decides a category's member
  * order for this call; the default keeps the order the file lists. A non-empty
- * `providerPriority` reorders each category's members, never the plan slots.
+ * `providerPriority` reorders each category's members, never the plan slots;
+ * weighted and window-protection strategies receive it as a tie-break input.
  */
 export function expandPlan(
   plan: readonly PlanEntry[],
@@ -291,11 +302,19 @@ export function expandPlan(
   const seen = new Set<string>()
   const models: ModelRef[] = []
   for (const entry of plan) {
-    // Priority applies inside each category, after its pick strategy, so a
-    // category never moves relative to its plan slot.
-    const members = "category" in entry
-      ? prioritizeProviders(order(categories[entry.category]), providerPriority)
-      : [entry]
+    let members: readonly ModelRef[]
+    if ("category" in entry) {
+      const category = categories[entry.category]
+      const ordered = order(category, providerPriority)
+      // Priority applies inside each category, after its pick strategy, so a
+      // category never moves relative to its plan slot. Strategies that consume
+      // providerPriority as a tie-breaker must not be hard-reordered here.
+      members = category.pick?.by && TIE_BREAK_STRATEGIES.has(category.pick.by)
+        ? ordered
+        : prioritizeProviders(ordered, providerPriority)
+    } else {
+      members = [entry]
+    }
     for (const model of members) {
       const key = modelKey(model)
       if (seen.has(key)) continue
@@ -663,6 +682,11 @@ function providerPriorityList(value: unknown): string[] {
       throw new Error(`providerPriority[${index}]: expected a non-empty provider ID`)
     }
     const id = entry.trim()
+    // Reject whitespace inside an entry (e.g. `provider: gemini`) and any
+    // colon form other than a single non-empty `providerID:family` pair.
+    if (!/^[^:\s]+(?::[^:\s]+)?$/.test(id)) {
+      throw new Error(`providerPriority[${index}]: expected providerID or providerID:family`)
+    }
     if (seen.has(id)) return
     seen.add(id)
     out.push(id)
