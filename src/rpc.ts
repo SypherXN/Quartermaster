@@ -10,6 +10,7 @@ import type { ProviderErrorLedger } from "./telemetry/errors.ts"
 import type { TokenLedger } from "./telemetry/ledger.ts"
 import { MAX_ATTRIBUTION_SESSIONS, type PluginAttributionLedger } from "./telemetry/attribution.ts"
 import type { CompactionLedger } from "./telemetry/compaction.ts"
+import type { TurnLedger } from "./telemetry/turns.ts"
 import type { WindowLedger } from "./telemetry/window.ts"
 import { type DirectUsageLedger } from "./telemetry/direct-usage.ts"
 import { buildQuartermasterReport, REPORT_MAX_OFFSET, REPORT_MAX_PAGE_SIZE, type QuartermasterReport, type ReportQuery } from "./telemetry/report.ts"
@@ -33,6 +34,7 @@ export type ReportingServices = {
   directUsageLedger?: DirectUsageLedger
   compactionLedger?: CompactionLedger
   windowLedger?: WindowLedger
+  turnLedger?: TurnLedger
   budgets: readonly TokenBudgetConfig[] | undefined
   tokenRates: QuartermasterConfig["tokenRates"]
   plans?: Readonly<Record<string, readonly ModelRef[]>>
@@ -678,7 +680,9 @@ export async function registerQuartermasterRpc(
       // write that lands mid-build is newer than the content. Stamping the later
       // revision would claim knowledge the report does not contain. If the build
       // itself folds, the next poll rebuilds once; that is the accepted cost.
-      const revision = reporting.tokenLedger.revision
+      // Both counters only grow, so their sum changes whenever either ledger does.
+      const tokenRevision = reporting.tokenLedger.revision
+      const revision = tokenRevision === undefined ? undefined : tokenRevision + (reporting.turnLedger?.revision ?? 0)
       // `generatedAt` and `freshness` repeat on a memo hit: the same ledger state
       // is described by the same report, and the page polls for the figures.
       const memoKey = JSON.stringify([limit, offset, query.since ?? null, query.until ?? null,
@@ -730,7 +734,8 @@ export async function registerQuartermasterRpc(
       }
       if (!reporting) throw call.error("unavailable", "Quartermaster reporting is not configured.", { reason: "telemetry-unavailable" })
       const removed = await reporting.tokenLedger.removeProject(input.projectID)
-      return { apiVersion: QUARTERMASTER_API_VERSION, status: "ok", ...removed }
+      const turns = reporting.turnLedger ? await reporting.turnLedger.removeProject(input.projectID) : {}
+      return { apiVersion: QUARTERMASTER_API_VERSION, status: "ok", ...removed, ...turns }
     },
     async pruneUnlisted(input, call) {
       if (!isRecord(input) || input.confirm !== "delete-unlisted") {
@@ -744,7 +749,8 @@ export async function registerQuartermasterRpc(
       const known = input.projects as string[]
       const removed = await reporting.tokenLedger.removeUnlisted(known)
       const compactions = reporting.compactionLedger ? await reporting.compactionLedger.removeUnlisted(known) : {}
-      return { apiVersion: QUARTERMASTER_API_VERSION, status: "ok", ...removed, ...compactions }
+      const turns = reporting.turnLedger ? await reporting.turnLedger.removeUnlisted(known) : {}
+      return { apiVersion: QUARTERMASTER_API_VERSION, status: "ok", ...removed, ...compactions, ...turns }
     },
     async readOptions(_input, call) {
       if (!optionsDirectory) throw call.error("unavailable", "Project options are unavailable.", { reason: "no-project" })

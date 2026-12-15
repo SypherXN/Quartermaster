@@ -3,7 +3,7 @@ import test from "node:test"
 import { readFile } from "node:fs/promises"
 import { createContext, runInContext } from "node:vm"
 
-test("model performance shows independent coverage, measured zero, old reports and ranges", async () => {
+test("model performance shows only medians and distinguishes measured zero from unknown", async () => {
   const page = await readFile(new URL("../web/index.html", import.meta.url), "utf8")
   const script = page.match(/<script>([\s\S]*?)<\/script>/)[1]
   const nodes = new Map()
@@ -36,20 +36,23 @@ test("model performance shows independent coverage, measured zero, old reports a
   render([model("p/m", { medianOutputTokensPerSecond: 0, outputTokensPerSecondSamples: 2,
     medianObservedTtftMs: 150, p95ObservedTtftMs: 300, observedTtftSamples: 1 }),
   model("p/old"), { dimension: "provider", value: "p" }, model("", {})])
-  assert.deepEqual(rows()[0].slice(-5), ["0 tok/s", "2", "150 ms", "300 ms", "1"])
-  assert.deepEqual(rows()[1].slice(-5), ["—", "—", "—", "—", "—"])
+  assert.deepEqual(rows()[0].slice(-2), ["0 tok/s", "150 ms"])
+  assert.deepEqual(rows()[1].slice(-2), ["—", "—"])
   assert.equal(rows().length, 2)
-  assert.match(text(nodes.get("#models-table")), /dispatch to the end of the provider response body.*includes startup and stream transport, excludes tool settlement.*not pure decode speed.*missing boundary means no rate.*host, not an exact provider measurement.*approximate/i)
-  assert.match(text(nodes.get("#models-table")), /all history/)
+  const table = text(nodes.get("#models-table"))
+  assert.match(table, /Median effective output tok\/s Median time to first output/)
+  assert.doesNotMatch(table, /P95|samples|300 ms/i)
+  assert.match(table, /medians use host measurements and are approximate.*dispatch to the end of the provider response body.*excluding tool settlement.*first visible output.*A dash means unknown/)
+  assert.match(table, /all history/)
   render([model("p/m", { medianOutputTokensPerSecond: 10, outputTokensPerSecondSamples: 0,
-    medianObservedTtftMs: null, p95ObservedTtftMs: null, observedTtftSamples: 0 })], "24h")
-  assert.deepEqual(rows()[0].slice(-5), ["—", "0", "—", "—", "0"])
+    medianObservedTtftMs: 150, observedTtftSamples: 0 })], "24h")
+  assert.deepEqual(rows()[0].slice(-2), ["—", "—"])
   assert.match(text(nodes.get("#models-table")), /last 24 hours/)
   render([{ dimension: "provider", value: "p", records: 3, observedTokens: 10 },
     model("p/used"), { ...model("p/timing", { medianObservedTtftMs: 80, observedTtftSamples: 1 }), records: 0, observedTokens: 0 }])
   assert.equal(rows().length, 2)
   assert.match(rows()[1][0], /p\/timing.*timing only/)
-  assert.deepEqual(rows()[1].slice(-3), ["80 ms", "—", "1"])
+  assert.deepEqual(rows()[1].slice(-2), ["—", "80 ms"])
   assert.match(text(nodes.get("#models-stats")), /Models in use 1 /)
   runInContext('expandedProviders.add("p");paintProviders()', context)
   assert.match(text(nodes.get("#providers-table")), /p\/used/)

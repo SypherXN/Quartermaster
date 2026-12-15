@@ -288,6 +288,36 @@ test("report memoises a poll with no new telemetry and rebuilds after an ingest"
   assert.equal(refreshed.refresh, "reread")
 })
 
+test("report memo invalidates on a turn ledger revision; prunes remove matching turns", async () => {
+  const removed: string[] = []
+  const turnLedger = {
+    revision: 0,
+    list: async () => [],
+    removeProject: async (id: string) => { removed.push(`project:${id}`); return { turns: 2 } },
+    removeUnlisted: async (known: string[]) => { removed.push(`unlisted:${known.join(",")}`); return { turns: 3 } },
+  }
+  const tokenLedger = { revision: 0, list: async () => [], listRollups: async () => [],
+    removeProject: async () => ({ records: 0, lifetime: 0, rollups: 0, observedTokens: 0 }),
+    removeUnlisted: async () => ({ records: 0, lifetime: 0, rollups: 0, observedTokens: 0 }) }
+  const reporting = {
+    projectID: "project-a", tokenLedger, turnLedger,
+    errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
+    budgets: [], tokenRates: undefined, now: () => 123,
+  }
+  const testContext = context(undefined, reporting)
+  await testContext.register()
+  const client = testContext.client()
+  const first = await client.report({})
+  assert.equal(await client.report({}), first)
+  turnLedger.revision += 1
+  assert.notEqual(await client.report({}), first, "a turn ingest rebuilds the report")
+  const project = await client.pruneProject({ confirm: "delete-project", projectID: "project-x" })
+  assert.equal(project.turns, 2)
+  const unlisted = await client.pruneUnlisted({ confirm: "delete-unlisted", projects: ["project-a"] })
+  assert.equal(unlisted.turns, 3)
+  assert.deepEqual(removed, ["project:project-x", "unlisted:project-a"])
+})
+
 function memoFixture(options?: { reportMemoTtlMs?: number }) {
   let clock = 1
   const state = { builds: 0, ledger: { revision: 0, onList: undefined as undefined | (() => void),

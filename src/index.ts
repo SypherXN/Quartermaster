@@ -17,6 +17,7 @@ import { readCatalogSnapshot, readPriceTable, readQuotaPriceTable } from "./tele
 import { PluginAttributionLedger } from "./telemetry/attribution.ts"
 import { CompactionLedger } from "./telemetry/compaction.ts"
 import { DirectUsageLedger } from "./telemetry/direct-usage.ts"
+import { TurnLedger } from "./telemetry/turns.ts"
 import { WindowLedger } from "./telemetry/window.ts"
 import { QuotaValueTracker } from "./quota-values.ts"
 
@@ -250,6 +251,7 @@ export default Plugin.define({
       const directUsageLedger = new DirectUsageLedger(ctx.storage, { apiPrice: quotaPriceFor })
       const compactionLedger = new CompactionLedger(ctx.storage)
       const windowLedger = new WindowLedger(ctx.storage)
+      const turnLedger = new TurnLedger(ctx.storage)
       const projectID = ctx.location.project.id
       const modules = await ModuleCooldowns.load(config, ctx.storage, projectID, Date.now,
         directory ? () => adoptProjectQuartermasterOptions(config, directory, readConfiguration) : undefined,
@@ -280,6 +282,7 @@ export default Plugin.define({
           directUsageLedger,
           compactionLedger,
           windowLedger,
+          turnLedger,
           budgets: config.budgets,
           tokenRates: config.tokenRates,
           catalog: async () => {
@@ -300,7 +303,7 @@ export default Plugin.define({
             await readBudgetPricing(config.tokenRates ?? [], ctx),
           )
           if (changed) await routing?.refreshBudgets()
-        }, compactionLedger, windowLedger, projectID, (record) => quotaValues.addTokenRecord(record))
+        }, compactionLedger, windowLedger, projectID, (record) => quotaValues.addTokenRecord(record), turnLedger)
         let errorCollector
         try {
           errorCollector = typeof ctx.session?.hook === "function"

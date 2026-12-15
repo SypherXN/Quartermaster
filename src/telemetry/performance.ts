@@ -96,7 +96,10 @@ function percentile(bins: Histogram | undefined, rank: number): number | null {
 }
 
 export function summarizePerformance(hist?: PerformanceHistogram): ModelPerformance {
+  // A stored 0 rate means the step reported no output tokens (an absent measurement), not a zero decode speed.
   const rate = hist?.outputTokensPerSecond
+    ? Object.fromEntries(Object.entries(hist.outputTokensPerSecond).filter(([key]) => Number(key) > 0))
+    : undefined
   const ttft = hist?.observedTtftMs
   const outputTokensPerSecondSamples = sampleCount(rate)
   const observedTtftSamples = sampleCount(ttft)

@@ -5,6 +5,67 @@ import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import { consumeTokenEvents } from "../../src/telemetry/collector.ts"
 import { CompactionLedger } from "../../src/telemetry/compaction.ts"
 import { TokenLedger } from "../../src/telemetry/ledger.ts"
+import { TurnLedger } from "../../src/telemetry/turns.ts"
+import { WindowLedger } from "../../src/telemetry/window.ts"
+
+const E = 2_000_000_000_000
+
+test("a child reused twice persists two turns; steps, synthetic notices and unmatched deliveries add none", async () => {
+  const storage = new MemoryStorage()
+  const turnLedger = new TurnLedger(storage, () => 2_000_000_000_000)
+  const windowLedger = new WindowLedger(storage)
+  const ctx = {
+    event: {} as never,
+    storage,
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) =>
+        (sessionID === "child" ? { projectID: "project-a", parentID: "root", agent: "explorer" } : { projectID: "project-a", agent: "build" }) as never,
+      context: async () => [{ type: "user", text: "never persist this prompt" }, { type: "assistant", id: "message-a", agent: "explorer" }] as never,
+    },
+  }
+  const enq = (sessionID: string, inboxID: string, type: string) =>
+    ({ id: `e-${inboxID}`, type: "session.inbox.enqueued", created: 100, data: { sessionID, inboxID, item: { type, delivery: "steer", payload: { text: "never persist this prompt" } } } })
+  const del = (sessionID: string, inboxID: string, created: number) =>
+    ({ id: `d-${inboxID}`, type: "session.inbox.delivered", created, data: { sessionID, inboxID } })
+  await consumeTokenEvents(ctx, new TokenLedger(storage), events([
+    { type: "session.created", created: 1, data: { sessionID: "child", projectID: "project-a", parentID: "root" } },
+    enq("root", "r1", "user"), del("root", "r1", E + 110),
+    enq("child", "c1", "user"), del("child", "c1", E + 120),
+    { id: "step-ended", type: "session.step.ended", created: 125, data: { sessionID: "child", assistantMessageID: "message-a", tokens: { input: 4, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } },
+    enq("child", "c2", "user"), del("child", "c2", E + 130),
+    enq("root", "syn", "synthetic"), del("root", "syn", E + 140),
+    del("child", "missed", E + 150),
+  ]), new AbortController().signal, undefined, undefined, windowLedger, undefined, "fallback-project", undefined, turnLedger)
+
+  const rows = await turnLedger.list()
+  assert.deepEqual(rows.map((row) => [row.sessionID, row.inboxID, row.parentSessionID, row.agentID, row.projectID, row.deliveredAt]), [
+    ["root", "r1", null, "build", "project-a", E + 110],
+    ["child", "c1", "root", "explorer", "project-a", E + 120],
+    ["child", "c2", "root", "explorer", "project-a", E + 130],
+  ])
+  assert.doesNotMatch(JSON.stringify([...storage.values.entries()].filter(([key]) => key.includes(":turn:"))), /never persist/)
+  // The step still lands in the window ledger, but no prompt count is written from it.
+  const [window] = await windowLedger.list("project-a")
+  assert.equal(window?.prompts, undefined)
+  assert.equal(window?.promptsSince, undefined)
+})
+
+test("a turn falls back to session.created and the instance project when the session lookup fails", async () => {
+  const storage = new MemoryStorage()
+  const turnLedger = new TurnLedger(storage, () => 2_000_000_000_000)
+  const ctx = {
+    event: {} as never,
+    storage,
+    session: { get: async () => { throw new Error("gone") }, context: async () => [] as never },
+  }
+  const sequence = [
+    { type: "session.created", created: 1, data: { sessionID: "c", parentID: "p" } },
+    { type: "session.inbox.enqueued", created: 2, data: { sessionID: "c", inboxID: "i", item: { type: "user" } } },
+    { type: "session.inbox.delivered", created: E + 3, data: { sessionID: "c", inboxID: "i" } },
+  ]
+  await consumeTokenEvents(ctx, new TokenLedger(storage), events(sequence), new AbortController().signal, undefined, undefined, undefined, undefined, "fallback-project", undefined, turnLedger)
+  assert.deepEqual(await turnLedger.list(), [{ sessionID: "c", inboxID: "i", parentSessionID: "p", projectID: "fallback-project", agentID: null, deliveredAt: E + 3 }])
+})
 
 class MemoryStorage implements StorageDomain {
   values = new Map<string, Schema.Json>()

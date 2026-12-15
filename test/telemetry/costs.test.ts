@@ -219,3 +219,36 @@ test("estimateComponentCosts omits mixed-currency model details in both orders w
     { currency: "USD", estimatedAmount: 2 },
   ])
 })
+
+test("costs fall back to API-equivalent prices without mixing them into plan cost", () => {
+  const direct = pricesFromModels([{ providerID: "provider-a", modelID: "model-a", cost: [{ input: 2, output: 4 }] }])
+  const quota = new Map<string, CatalogPrice[]>([
+    ["provider-a/model-a", [{ tierSize: null, input: 99, output: 99, cacheRead: 0, cacheWrite: 0 }]],
+    ["provider-a/sub", [{ tierSize: null, input: 10, output: 20, cacheRead: 1, cacheReadKnown: true, cacheWrite: 0, cacheWriteKnown: false }]],
+  ])
+  const sub = row("sub", "sub", null, { input: 1_000_000, output: 1_000_000, reasoning: 0, cacheRead: 1_000_000, cacheWrite: 1_000_000 })
+  const records = [row("direct", "model-a", null, { ...counts(1_000_000) }), sub, row("none", "free-x", null, counts(500_000))]
+  const costs = estimateTokenCosts(records, [], direct, { fallbackPrices: quota })
+  assert.equal(costs.currencies.length, 1)
+  assert.equal(costs.currencies[0].estimatedAmount, 2)
+  assert.equal(costs.pricedRecords, 1)
+  const fallback = costs.apiEquivalentFallback!
+  assert.equal(fallback.pricedRecords, 1)
+  assert.equal(fallback.pricedTokens, 2_000_000)
+  assert.equal(fallback.estimatedAmount, 31)
+  assert.deepEqual(fallback.models.map((m) => [m.modelID, m.source, m.reason]), [["sub", "api-equivalent", "subscription"]])
+  assert.equal(costs.unpricedRecords, 1)
+  assert.deepEqual(costs.unpricedModels.map((m) => [m.modelID, m.reason, m.records, m.tokens]), [["free-x", "no-price", 1, 500_000]])
+  assert.ok(Math.abs(costs.unpricedTokenPercentage! - 100 * 500_000 / 3_500_000) < 1e-9)
+})
+
+test("without fallback prices costs stay direct-only and omit the fallback block", () => {
+  const quota = new Map<string, CatalogPrice[]>([["provider-a/sub", [{ tierSize: null, input: 10, output: 20, cacheRead: 0, cacheWrite: 0 }]]])
+  const records = [row("sub", "sub", null, counts(1000))]
+  const plain = estimateTokenCosts(records)
+  assert.equal("apiEquivalentFallback" in plain, false)
+  assert.equal(plain.unpricedRecords, 1)
+  assert.equal(plain.unpricedModels[0].modelID, "sub")
+  assert.equal(estimateTokenCosts(records, [], undefined, { fallbackPrices: quota }).unpricedRecords, 0)
+  assert.equal(estimateTokenCosts(records, [{ providerID: "provider-a", modelID: "sub", inputPerMillion: 1, outputPerMillion: 1, currency: "USD", source: "fixture", asOf: 100 }], undefined, { fallbackPrices: quota }).apiEquivalentFallback!.pricedRecords, 0)
+})

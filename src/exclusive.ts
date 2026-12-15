@@ -226,7 +226,12 @@ function readStep(event: unknown): { kind: "touch" | "release" | "finish" | "del
   const sessionID = (record.data as { sessionID?: unknown }).sessionID
   if (typeof sessionID !== "string" || sessionID.length === 0) return undefined
   if (record.type === "session.step.streamed") return { kind: "touch", sessionID }
-  if (record.type === "session.compaction.failed" || record.type === "session.compaction.ended") return { kind: "observe", sessionID }
+  if (
+    record.type === "session.compaction.failed"
+    || record.type === "session.compaction.ended"
+    || record.type === "session.step.started"
+    || record.type === "session.text.ended"
+  ) return { kind: "observe", sessionID }
   if (record.type === "session.step.ended" || record.type === "session.step.failed") return { kind: "release", sessionID }
   if (
     record.type === "session.execution.succeeded"

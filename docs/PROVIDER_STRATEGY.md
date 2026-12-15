@@ -66,6 +66,14 @@ cached `opencode-usage` snapshot, so ordering never polls a provider.
   `QUOTA_BLOCK_PERCENT` (100), or an earlier provider-reported limit, skips its
   models before ordering happens. The last 10% stays usable; ordering cannot
   override a provider's limit.
+  Antigravity's `antigravity` source is the one exception: its `gemini_*`
+  windows stop being eligible and report zero headroom at
+  `ANTIGRAVITY_GEMINI_BLOCK_PERCENT` (99.5), because that provider reports its
+  Gemini cap as ordinary assistant text just before the window reaches 100%.
+  A completed `google-agy-acp` assistant text starting with "individual quota
+  reached" also records a model-scoped temporary-rate-limit cooldown until the
+  compact "Resets in ..." duration it states (capped at 30 days), and falls
+  back on the next turn. Other sources and windows keep the 100 ceiling.
 
 ## The rule that uses every window: pace
 

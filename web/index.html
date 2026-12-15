@@ -127,6 +127,20 @@ p+p{margin-top:8px}
 .wh-mark{cursor:pointer}
 .wh-readout{font-size:12px;margin:8px 0 0;overflow-wrap:anywhere}
 .wh-error{color:#76581d}
+.wu-window{padding:16px 0;border-top:1px solid var(--line);min-width:0}
+.wu-window:first-of-type{border-top:0;padding-top:2px}
+.wu-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;margin-bottom:10px}
+.wu-head .mono{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.wu-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));border:1px solid var(--line);margin-bottom:12px}
+.wu-stat{padding:10px 12px;border-right:1px solid var(--line);min-width:0}
+.wu-stat:last-child{border-right:0}
+.wu-stat .eyebrow{display:block;font-size:10px}
+.wu-stat-value{display:block;font:20px/1.3 Georgia,serif;font-variant-numeric:tabular-nums}
+.wu-window button{margin-top:10px;min-height:36px}
+.wu-window button[aria-disabled=true]{opacity:.6;cursor:progress}
+.wu-window .hint{margin:8px 0 0}
+.wu-window .wh-details{margin-top:12px}
+.wu-window .wh-details .ledger-wrap{overflow-x:auto;margin-top:8px}
 .wh-region button{margin-top:10px;min-height:36px}
 .wh-region button[aria-disabled=true]{opacity:.6;cursor:progress}
 .wh-details{margin-top:12px;min-width:0}
@@ -142,13 +156,13 @@ p+p{margin-top:8px}
 .editor-intro{margin-bottom:24px}
 .editor-intro p{max-width:850px}
 .editor-section{padding:24px 0;border-top:1px solid var(--line)}
-.editor-section>label{font:700 21px Georgia,serif}
+.editor-section>label{font:700 21px/1.3 Georgia,serif;letter-spacing:-.4px}
 .editor-actions{display:flex;flex-wrap:wrap;gap:8px;padding:20px 0 0}
 .tab-strip{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .tab{display:inline-flex;align-items:center;padding:9px 15px;background:transparent;border:1px solid var(--line);border-radius:var(--radius);box-shadow:none;color:var(--muted);font:11px/1.5 var(--mono);letter-spacing:1.4px;text-transform:uppercase}
 .tab:hover:not(:disabled){background:var(--accent-soft);color:var(--ink)}
 .tab[aria-selected=true]{background:var(--surface);color:var(--ink);border-color:var(--accent);border-top:3px solid var(--green);padding-top:7px;font-weight:700;box-shadow:3px 3px 0 var(--green-soft)}
-.tab-panel{min-width:0}#quota-providers,#quota-estimates,#quota-efficiency{margin-top:24px}
+.tab-panel{min-width:0}#quota-providers,#quota-estimates,#quota-efficiency,#quota-windowusage{margin-top:24px}
 .plan{margin:12px 0;padding:20px;border:1px solid var(--line);border-left:4px solid #657653;border-radius:0;background:var(--surface)}
 .plan>strong{font-size:17px}
 .plan>span{color:var(--muted);font-size:12px}
@@ -172,9 +186,8 @@ p+p{margin-top:8px}
 .check{display:flex;gap:8px;align-items:center;padding:10px 0}
 .check input{width:auto;margin:0}
 .usage-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
-#routing-strategies,#routing-groups{gap:28px}
 #routing-panel-strategies #routing-strategies{margin-top:24px}
-#routing-panel-strategies .panel,#routing-panel-categories .panel{padding:26px}
+.usage-grid>.empty{grid-column:1/-1}
 .variants{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .variants .badge{margin:0;border-color:#9aa88a;background:transparent}
 .quota{padding-top:16px;margin-top:16px;border-top:1px solid var(--line)}
@@ -186,6 +199,8 @@ p+p{margin-top:8px}
 .no-margin{margin:0}
 .ledger-wrap{overflow-x:auto}
 .ledger{width:100%;border-collapse:collapse;font-size:12px}
+.ledger caption{text-align:left;caption-side:top}
+.ledger-wrap+.ledger-wrap{margin-top:24px}
 .ledger th{font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:left;font-weight:400;padding:8px 10px;border-bottom:2px solid var(--line);white-space:nowrap}
 .ledger td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle}
 .ledger .num{text-align:right;font-family:var(--mono)}
@@ -203,7 +218,8 @@ p+p{margin-top:8px}
 .ledger .ctx{display:flex;align-items:center;gap:8px;min-width:150px}
 .ledger .ctx .bar-track{flex:1;min-width:48px}
 .ledger .ctx span{font:11px var(--mono);white-space:nowrap}
-.range-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:16px 0}
+.range-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:24px 0}
+.tab-strip+fieldset .editor-actions{padding-top:24px}
 .range-bar button{font-size:12px;padding:6px 11px}
 .range-bar button[aria-pressed="true"]{background:var(--accent-soft);border-color:var(--accent);color:var(--ink);font-weight:700}
 .range-bar .range-active{font:11px var(--mono);color:var(--muted);margin-left:4px}
@@ -292,7 +308,7 @@ details.plan[open]>summary{margin-bottom:18px}
 .drop-target{box-shadow:inset 3px 0 var(--green)}
 .agent-card{display:grid;gap:12px;margin:0 0 10px;padding:14px 16px 12px;border:1px solid var(--line);border-left:4px solid #657653;background:var(--surface)}
 .agent-card-head{display:flex;align-items:center;gap:10px;min-width:0}
-.agent-card-head strong{flex:1;min-width:0;font:700 20px Georgia,serif;overflow-wrap:anywhere}
+.agent-card-head strong{flex:1;min-width:0;font:700 21px Georgia,serif;overflow-wrap:anywhere}
 .agent-card-head button{flex:none;font-size:11px;padding:6px 10px}
 .agent-card-fields{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(150px,.7fr);gap:12px;align-items:start}
 .agent-field{display:grid;gap:5px;min-width:0}
@@ -526,7 +542,7 @@ details.plan[open]>summary{margin-bottom:18px}
   </fieldset>
 </section>
 <section data-page="routing" hidden class="fade-in" aria-labelledby="routing-heading">
-   <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">04</span>Provider routing</div><h1 id="routing-heading">Routing.</h1><p>The routing strategies on offer, ranked against live provider quota.</p></div><button id="refresh-routing" type="button" class="head-action">↻ &nbsp; Refresh routing</button></div>
+   <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">04</span>Provider routing</div><h1 id="routing-heading">Routing.</h1><p>The routing strategies on offer, ranked against live provider quota.</p></div><button id="refresh-routing" type="button" class="primary head-action">↻ &nbsp; Refresh routing</button></div>
    <p id="routing-status" class="status-line" role="status" aria-live="polite">Routing reads the latest quota snapshot. Nothing here changes a plan.</p>
    <div class="tab-strip" role="tablist" aria-label="Routing views"><button type="button" class="tab" role="tab" id="routing-tab-strategies" aria-selected="true" aria-controls="routing-panel-strategies" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Strategies</button><button type="button" class="tab" role="tab" id="routing-tab-categories" aria-selected="false" aria-controls="routing-panel-categories" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Categories</button></div>
    <div class="tab-panel" id="routing-panel-strategies" role="tabpanel" aria-labelledby="routing-tab-strategies" tabindex="0">
@@ -542,7 +558,7 @@ details.plan[open]>summary{margin-bottom:18px}
    </div>
 </section>
 <section data-page="providers" hidden class="fade-in" aria-labelledby="providers-heading">
-  <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">05</span>Provider inventory</div><h1 id="providers-heading">Providers &amp; models.</h1><p>Browse OpenCode’s provider catalog. Compare capabilities and exact named variants. Catalog metadata does not establish connectivity.</p></div><button id="refresh-providers" type="button" class="head-action">↻ &nbsp; Refresh catalog</button></div>
+  <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">05</span>Provider inventory</div><h1 id="providers-heading">Providers &amp; models.</h1><p>Browse OpenCode’s provider catalog. Compare capabilities and exact named variants. Catalog metadata does not establish connectivity.</p></div><button id="refresh-providers" type="button" class="primary head-action">↻ &nbsp; Refresh catalog</button></div>
   <p id="catalog-status" class="status-line" role="status" aria-live="polite">Refresh the catalog to see provider metadata. No inference calls are made.</p>
   <div class="shortlist-filter"><label class="check" for="preferred-filter"><input id="preferred-filter" type="checkbox" disabled>Preferred models only</label><button id="retry-preferences" type="button" class="shortlist-reload">Reload browser shortlist</button></div>
   <p id="preference-status" class="hint no-margin" role="status" aria-live="polite">Reading browser shortlist…</p>
@@ -563,11 +579,12 @@ details.plan[open]>summary{margin-bottom:18px}
   </fieldset>
 </section>
 <section data-page="quota" hidden class="fade-in" aria-labelledby="quota-heading">
-   <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">06</span>Provider quota</div><h1 id="quota-heading">Quota.</h1><p>Provider windows from the latest snapshot. A missing percent or reset stays unknown.</p></div><button id="refresh-quota" type="button" class="head-action">↻ &nbsp; Refresh quota</button></div>
-  <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button><button type="button" class="tab" role="tab" id="quota-tab-efficiency" aria-selected="false" aria-controls="quota-panel-efficiency" tabindex="-1"><span class="register-index" aria-hidden="true">03</span>Efficiency</button></div>
+   <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">06</span>Provider quota</div><h1 id="quota-heading">Quota.</h1><p>Provider windows from the latest snapshot. A missing percent or reset stays unknown.</p></div><button id="refresh-quota" type="button" class="primary head-action">↻ &nbsp; Refresh quota</button></div>
+  <div class="tab-strip" role="tablist" aria-label="Quota views"><button type="button" class="tab" role="tab" id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Usage</button><button type="button" class="tab" role="tab" id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Estimates</button><button type="button" class="tab" role="tab" id="quota-tab-efficiency" aria-selected="false" aria-controls="quota-panel-efficiency" tabindex="-1"><span class="register-index" aria-hidden="true">03</span>Efficiency</button><button type="button" class="tab" role="tab" id="quota-tab-windowusage" aria-selected="false" aria-controls="quota-panel-windowusage" tabindex="-1"><span class="register-index" aria-hidden="true">04</span>Window usage</button></div>
   <div class="tab-panel" id="quota-panel-usage" role="tabpanel" aria-labelledby="quota-tab-usage" tabindex="0"><div id="quota-providers" class="usage-grid"></div><p id="quota-status" class="status-line" role="status" aria-live="polite">Quota loads with this page.</p></div>
   <div class="tab-panel" id="quota-panel-estimates" role="tabpanel" aria-labelledby="quota-tab-estimates" tabindex="-1" hidden><div id="quota-estimates" class="usage-grid"></div></div>
   <div class="tab-panel" id="quota-panel-efficiency" role="tabpanel" aria-labelledby="quota-tab-efficiency" tabindex="-1" hidden><div id="quota-efficiency" class="usage-grid"></div></div>
+  <div class="tab-panel" id="quota-panel-windowusage" role="tabpanel" aria-labelledby="quota-tab-windowusage" tabindex="-1" hidden><div id="quota-windowusage" class="usage-grid"></div></div>
 </section>
 <footer class="footer"><span>QUARTERMASTER <span aria-hidden="true">/</span> MODEL SUPPLY OFFICE</span><span>Local data. Explicit actions. No background inference.</span></footer>
 </main></div></div>
@@ -669,11 +686,10 @@ function paintOverview(){
       stat('Observed tokens',report?number(total):'—',`All token classes · ${RANGES[activeRange].label}`),
       stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'))
     if(!rows.length){mount('#models-table',empty('No model data yet.','Refresh the workspace to read the ledger.'));return}
-    const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Median effective tok/s','num'],['Rate samples','num'],['Median first output','num'],['P95 first output','num'],['First output samples','num']]
+     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Median effective output tok/s','num'],['Median time to first output','num']]
     const body=rows.flatMap(item=>{
       const key=String(item.value), name=modelLabel(item), open=expandedModels.has(key)
       const perf=item.performance
-      const samples=value=>known(value)&&value>=0?number(value):'—'
       const metric=(value,count,unit)=>known(value)&&value>=0&&known(count)&&count>0?`${value.toLocaleString(undefined,{maximumFractionDigits:2})} ${unit}`:'—'
       const toggle=()=>{if(expandedModels.has(key))expandedModels.delete(key);else expandedModels.add(key);paintModels()}
       const line=h('tr',{class:'project-row'+(open?' row-open':''),tabindex:'0',role:'button','aria-expanded':String(open),onclick:toggle,onkeydown:event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle()}}},
@@ -685,10 +701,7 @@ function paintOverview(){
         h('td',{class:'num',text:typeof item.hostCostUSD==='number'?`${item.hostCostUSD.toFixed(2)} USD`:'—'}),
         h('td',{class:'num',text:apiCostText(item)}),
         h('td',{class:'num',text:metric(perf?.medianOutputTokensPerSecond,perf?.outputTokensPerSecondSamples,'tok/s')}),
-        h('td',{class:'num',text:samples(perf?.outputTokensPerSecondSamples)}),
-        h('td',{class:'num',text:metric(perf?.medianObservedTtftMs,perf?.observedTtftSamples,'ms')}),
-        h('td',{class:'num',text:metric(perf?.p95ObservedTtftMs,perf?.observedTtftSamples,'ms')}),
-        h('td',{class:'num',text:samples(perf?.observedTtftSamples)}))
+         h('td',{class:'num',text:metric(perf?.medianObservedTtftMs,perf?.observedTtftSamples,'ms')}))
       if(!open)return [line]
       // The split the ledger recorded for this model: what was read, what was written,
       // and what was spent thinking. Missing counters stay '—' rather than becoming 0.
@@ -719,7 +732,7 @@ function paintOverview(){
        return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[])))]
     })
     mount('#models-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
-      h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first. Expand a row for its input, output, cache and reasoning split. Effective output rate uses host-observed time from dispatch to the end of the provider response body. It includes startup and stream transport, excludes tool settlement, and is not pure decode speed. A missing boundary means no rate. Time to first visible output is observed by the host, not an exact provider measurement. Medians and P95 are approximate; sample counts are independent. A dash means unknown. A share of observed tokens is not a share of provider quota. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost.`}),
+       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first. Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost.`}),
       h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),
       h('tbody',{},...body))))
     const attention=document.querySelector('#models-attention')
@@ -755,7 +768,28 @@ function paintOverview(){
       h('caption',{class:'hint',text:'Every number below comes from catalog or config rates applied to recorded counters. The host total is what the provider itself reported; they are not the same measure.'}),
       h('thead',{},h('tr',{},h('th',{scope:'col',text:'Measure'}),h('th',{scope:'col',text:'Value'}))),
       h('tbody',{},...rows.map(([label,value])=>h('tr',{},h('td',{text:label}),h('td',{class:'num mono',text:value})))))
-    mount('#models-cost',h('div',{class:'ledger-wrap'},table))
+    // Older gateways omit both fields; malformed entries are skipped, never guessed at.
+    const modelName=item=>[item.providerID,item.modelID].filter(value=>typeof value==='string'&&value).join('/')||'unknown model'
+    const fallback=costs.apiEquivalentFallback&&typeof costs.apiEquivalentFallback==='object'&&costs.apiEquivalentFallback.basis==='api-equivalent-not-plan-cost'?costs.apiEquivalentFallback:null
+    const fallbackModels=fallback&&Array.isArray(fallback.models)?fallback.models.filter(item=>item&&typeof item==='object'&&typeof item.providerID==='string'&&known(item.estimatedAmount)):[]
+    const unpricedModels=Array.isArray(costs.unpricedModels)?costs.unpricedModels.filter(item=>item&&typeof item==='object'&&typeof item.providerID==='string'):[]
+    const blocks=[h('div',{class:'ledger-wrap'},table)]
+    if(fallback&&fallbackModels.length){
+      const cur=typeof fallback.currency==='string'&&fallback.currency?fallback.currency:'USD'
+      const amount=(value,currency)=>`≈ ${value.toFixed(2)} ${typeof currency==='string'&&currency?currency:cur}`
+      blocks.push(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
+        h('caption',{class:'hint',text:`Subscription models, priced at API rates for comparison only. This is an API-equivalent estimate, not what your plan cost, and it is not added to the estimated total above.${known(fallback.estimatedAmount)?` Estimate across these models: ${amount(fallback.estimatedAmount,cur)} from ${number(fallback.pricedRecords)} steps.`:''}`}),
+        h('thead',{},h('tr',{},h('th',{scope:'col',text:'Subscription model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'API-equivalent estimate'}))),
+        h('tbody',{},...fallbackModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?number(item.tokens):'—'}),h('td',{class:'num mono',text:amount(item.estimatedAmount,item.currency)})))))))
+    }
+    if(unpricedModels.length){
+      const why=item=>item.reason==='unknown-model'?'The step did not name a model, so no price can apply.':item.reason==='no-price'?'No price is configured or in the catalog for this model.':'No price available.'
+      blocks.push(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
+        h('caption',{class:'hint',text:'Models with no price. Their tokens are counted but add nothing to any estimate.'}),
+        h('thead',{},h('tr',{},h('th',{scope:'col',text:'Unpriced model'}),h('th',{scope:'col',text:'Why'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}))),
+        h('tbody',{},...unpricedModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{text:why(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?`${number(item.tokens)}${known(item.unknownTokenRecords)&&item.unknownTokenRecords>0?` · ${number(item.unknownTokenRecords)} steps with unknown tokens`:''}`:'—'})))))))
+    }
+    mount('#models-cost',...blocks)
   }
   function paintModelsCompaction(){
     const usage=currentReport?.compaction
@@ -967,6 +1001,13 @@ function coverageNote(){
  if(known(totals?.unknownTokenRecords)&&totals.unknownTokenRecords>0)parts.push(`${number(totals.unknownTokenRecords)} steps reported no token counts and stay out of the totals.`)
  return parts.join(' ')
 }
+// Only tracked tokens attributed to in-range delivered turns pair with counted turns;
+// full-history observedTokens would overstate sessions that predate turn tracking.
+const SESSION_TURN_COUNT_TITLE='Retained live-delivered user prompts in this range (up to 90 days / 10k per project; not steps or retries), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Pre-tracking and unobserved deliveries are excluded.'
+const SESSION_TURN_RATIO_TITLE='Estimated tracked tokens per retained live-delivered user prompt (up to 90 days / 10k per project; not steps, retries, or completed turns), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Steps map by completion time to the latest known turn, not exact linkage; pre-tracking and unobserved deliveries excluded; — means unavailable.'
+const AGENT_TURN_COUNT_TITLE='Retained live-delivered user prompts in this range (up to 90 days / 10k per project), including each prompt to a reused subagent and in-flight or zero-step deliveries on shown usage rows—not steps or retries. Pre-tracking, unobserved, and ambiguous-agent deliveries are excluded.'
+const AGENT_TURN_RATIO_TITLE='Estimated tracked tokens per retained live-delivered user prompt (up to 90 days / 10k per project; includes each prompt to a reused subagent and in-flight or zero-step deliveries on shown rows; not steps, retries, or completed turns). Steps map by completion time to the latest known turn, not exact linkage; pre-tracking, unobserved, and ambiguous-agent turns excluded; — means unavailable.'
+function tokensPerTurn(item){return known(item.prompts)&&item.prompts>=1&&known(item.trackedTokens)&&item.trackedTokens>0?number(item.trackedTokens/item.prompts):'—'}
 // A project or agent row opens its own sessions. The report carries one row per
 // root session, tagged with the project it was recorded under and its dominant
 // agent, so this is a join over what the report already returned.
@@ -974,15 +1015,17 @@ function sessionBlock(kind,id){
  const items=Array.isArray(currentReport?.sessions?.items)?currentReport.sessions.items:[]
  const rows=items.filter(item=>kind==='project'?item.projectID===id:item.agentID===id)
  if(!rows.length)return h('p',{class:'hint',text:`Sessions for this ${kind} are outside the ${number(items.length)} session rows this report carries.`})
- const cols=['Session','Messages','Tokens','Cache hit','Context','Child tokens','Cache write','Last seen']
+ const cols=['Session','Messages','Turns','Tokens','Tok/turn','Cache hit','Context','Child tokens','Cache write','Last seen']
  const body=rows.slice(0,25).map(item=>{
   const name=typeof item.sessionTitle==='string'&&item.sessionTitle?item.sessionTitle:`${String(item.sessionKey).slice(0,8)}…`
   const context=known(item.contextPercent)?`${Math.round(item.contextPercent)}%${item.contextLimit?` of ${compactCount(item.contextLimit)}`:''}`:'—'
   const child=known(item.childTokenShare)?`${Math.round(item.childTokenShare*100)}%`:'—'
   return h('tr',{},
    h('td',{class:'mono',title:String(item.sessionKey)},h('span',{text:name})),
-   h('td',{class:'num',text:number(item.messages)}),
-   h('td',{class:'num',text:number(item.observedTokens)}),
+    h('td',{class:'num',text:number(item.messages)}),
+    h('td',{class:'num',text:number(item.prompts)}),
+    h('td',{class:'num',text:number(item.observedTokens)}),
+    h('td',{class:'num',text:tokensPerTurn(item)}),
    h('td',{class:'num',text:cacheHitLabel(item)}),
    h('td',{class:'num',text:context}),
    h('td',{class:'num',text:child}),
@@ -992,7 +1035,7 @@ function sessionBlock(kind,id){
  const shown=Math.min(rows.length,25)
  return h('div',{class:'project-session-detail'},
   h('p',{class:'hint',text:`Sessions in this ${kind} · ${number(shown)} of ${number(rows.length)} the report carries. Cache write reads after-compaction + other.`}),
-  h('table',{class:'ledger'},h('thead',{},h('tr',{},...cols.map((label,index)=>h('th',{scope:'col',class:index>0&&index<7?'num':'',text:label})))),h('tbody',{},...body)))
+  h('table',{class:'ledger'},h('thead',{},h('tr',{},...cols.map((label,index)=>h('th',{scope:'col',class:index>0&&index<cols.length-1?'num':'',...(label==='Turns'?{title:SESSION_TURN_COUNT_TITLE}:label==='Tok/turn'?{title:SESSION_TURN_RATIO_TITLE}:{}),text:label})))),h('tbody',{},...body)))
 }
 function paintRange(){
  for(const button of document.querySelectorAll?.('#range-presets button[data-range]') ?? [])button.setAttribute('aria-pressed',String(button.getAttribute('data-range')===activeRange))
@@ -1061,7 +1104,7 @@ function paintAgents(){
   stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
   stat('Top agent',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of observed tokens`),
   stat('API equivalent',apiComponentTotal(usage),'All agents incl. unattributed · recorded API prices · not a bill'))
- const cols=[['Agent',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]
+ const cols=[['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]
  const body=rows.flatMap(item=>{
   const id=typeof item.agentID==='string'&&item.agentID?item.agentID:'unknown'
   const name=label(item)
@@ -1073,16 +1116,22 @@ function paintAgents(){
   const toggle=()=>{if(expandedAgents.has(id))expandedAgents.delete(id);else expandedAgents.add(id);paintAgents()}
   const line=h('tr',{class:'project-row'+(open?' row-open':''),tabindex:'0',role:'button','aria-expanded':String(open),onclick:toggle,onkeydown:event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle()}}},
    h('td',{class:'mono',title:id},h('span',{class:'caret','aria-hidden':'true',text:open?'▾':'▸'}),h('span',{text:name})),
-   h('td',{class:'num',text:number(item.sessions)}),h('td',{class:'num',text:number(item.records)}),h('td',{class:'num',text:number(item.observedTokens)}),h('td',{class:'num',text:apiCostText(item)}),
+   h('td',{class:'num',text:number(item.sessions)}),h('td',{class:'num',text:number(item.records)}),h('td',{class:'num',text:number(item.prompts)}),h('td',{class:'num',text:number(item.observedTokens)}),h('td',{class:'num',text:tokensPerTurn(item)}),h('td',{class:'num',text:apiCostText(item)}),
    h('td',{class:'mono models-cell',text:chips}),h('td',{text:known(item.lastObservedAt)&&item.lastObservedAt>0?new Date(item.lastObservedAt).toLocaleString():'—'}))
   if(!open)return [line]
-  const full=models.map(model=>h('tr',{},h('td',{class:'mono',text:`${model.providerID}/${model.modelID}`}),h('td',{class:'num',text:number(model.records)}),h('td',{class:'num',text:number(model.observedTokens)}),h('td',{class:'num',text:shareOf(model)===null?'—':`${shareOf(model)}%`})))
-  const agentShare=total>0&&known(item.observedTokens)?Math.round(item.observedTokens/total*100):null
-  const share=known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}% cached`:null
-  const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${number(item.records)} steps`,`${number(item.observedTokens)} tokens${agentShare===null?'':` · ${agentShare}% of all agents`}`,share,item.unknownTokenRecords?`${number(item.unknownTokenRecords)} steps with unknown tokens`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
-  const panel=h('div',{class:'project-detail'},h('p',{class:'hint',text:summary}),
-   ...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),
-   models.length?h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',text:'Model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of agent'}))),h('tbody',{},...full)):empty('No model detail for this agent.','Its tokens predate per-model attribution, so there is nothing truthful to list.'),
+   const turns=Number.isSafeInteger(item.prompts)&&item.prompts>=0?item.prompts:null
+   const full=models.map(model=>{
+    const average=turns>0&&known(model.trackedTokens)&&model.trackedTokens>=0?model.trackedTokens/turns:null
+    return h('tr',{},h('td',{class:'mono',text:`${model.providerID}/${model.modelID}`}),h('td',{class:'num',text:number(model.records)}),h('td',{class:'num',text:number(model.observedTokens)}),h('td',{class:'num',text:average>0&&average<0.01?'<0.01':number(average)}),h('td',{class:'num',text:shareOf(model)===null?'—':`${shareOf(model)}%`}))
+   })
+   const agentShare=total>0&&known(item.observedTokens)?Math.round(item.observedTokens/total*100):null
+   const share=known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}% cached`:null
+   const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${number(item.records)} steps`,`Tracked turns: ${number(turns)}`,`${number(item.observedTokens)} tokens${agentShare===null?'':` · ${agentShare}% of all agents`}`,share,item.unknownTokenRecords?`${number(item.unknownTokenRecords)} steps with unknown tokens`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
+   const panel=h('div',{class:'project-detail'},h('p',{class:'hint',text:summary}),
+    ...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),
+    models.length?h('table',{class:'ledger'},
+     h('caption',{class:'hint',text:"Divides each model's tracked tokens by all agent turns: retained live-delivered prompts (up to 90 days / 10k per project), including reused-subagent and zero-step deliveries—not steps, retries, or per-model turns. Steps map by completion time to the latest turn, not exact linkage; pre-tracking, unobserved, and ambiguous-agent turns excluded. — means unavailable; 0 is measured zero."}),
+     h('thead',{},h('tr',{},h('th',{scope:'col',text:'Model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Est. tok/agent turn'}),h('th',{scope:'col',class:'num',text:'Share of agent'}))),h('tbody',{},...full)):empty('No model detail for this agent.','Its tokens predate per-model attribution, so there is nothing truthful to list.'),
    sessionBlock('agent',item.agentID))
   return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},panel))]
  })
@@ -1093,10 +1142,10 @@ function paintAgents(){
   const first=models[0], firstShare=first&&unattributed.observedTokens>0?Math.round((first.observedTokens||0)/unattributed.observedTokens*100):null
   const chips=first?`${first.providerID}/${first.modelID}${firstShare===null?'':` ${firstShare}%`}${models.length>1?` +${models.length-1}`:''}`:'—'
   body.push(h('tr',{class:'project-row'},h('td',{class:'mono',title:'The assistant message named no agent'},h('span',{text:'unattributed'})),
-   h('td',{class:'num',text:number(unattributed.sessions)}),h('td',{class:'num',text:number(unattributed.records)}),h('td',{class:'num',text:number(unattributed.observedTokens)}),h('td',{class:'num',text:apiCostText(unattributed)}),
+   h('td',{class:'num',text:number(unattributed.sessions)}),h('td',{class:'num',text:number(unattributed.records)}),h('td',{class:'num',text:number(unattributed.prompts)}),h('td',{class:'num',text:number(unattributed.observedTokens)}),h('td',{class:'num',text:tokensPerTurn(unattributed)}),h('td',{class:'num',text:apiCostText(unattributed)}),
    h('td',{class:'mono models-cell',text:chips}),h('td',{text:known(unattributed.lastObservedAt)&&unattributed.lastObservedAt>0?new Date(unattributed.lastObservedAt).toLocaleString():'—'})))
  }
- const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Observed tokens by agent, highest first. A dispatched subagent is named by its own session; a root session is named by the assistant message that spent the tokens, so it can span several agents. Expand a row for its models. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Observed tokens by agent, highest first. A dispatched subagent is named by its own session; a root session is named by the assistant message that spent the tokens, so it can span several agents. Expand a row for its models. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,...(label==='Turns'?{title:AGENT_TURN_COUNT_TITLE}:label==='Tok/turn'?{title:AGENT_TURN_RATIO_TITLE}:{}),text:label})))),h('tbody',{},...body))
  const foot=all.length>rows.length?`Showing the top ${rows.length} of ${number(all.length)} agents by observed tokens.`:all.length?`Showing all ${rows.length} agent${rows.length===1?'':'s'}.`:'No named agents in this range; steps that named no agent are listed as unattributed.'
  mount('#agents-table',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:`${foot} ${coverageNote()}`}))
 }
@@ -1764,6 +1813,7 @@ function paintUsage(){
 
  paintUsageEstimates()
  if(quotaView==='efficiency')paintQuotaEfficiency()
+ if(quotaView==='windowusage')paintWindowUsage()
 }
 
 // Per-window saved estimates. One kind=windows fetch per sourceID+windowName per cache window (HISTORY_TTL_MS),
@@ -1925,6 +1975,8 @@ function windowHistoryFill(entry){
   // A repaint must not drop the user's place: put focus back on the same control.
   if(focusKey)box.querySelector?.(`[data-wh-focus="${focusKey}"]`)?.focus?.()
  }
+ // The Window usage tab reads the same cached pages and repaints only while it shows.
+ if(quotaView==='windowusage')paintWindowUsage()
 }
 // Loads the first page, refreshes the newest loaded page, or (more=true) appends the next page. Rows are
 // immutable once saved, so pages merge by durable row identity and a failure never discards loaded rows.
@@ -2357,6 +2409,123 @@ function unusedTotalText(tile){
 function paintUnusedTotal(tile){
  const target=tile?.unusedTotal,text=target?unusedTotalText(tile):undefined
  target?.replaceChildren(...(text?[h('p',{class:'hint','data-role':'unused-total',text})]:[]))
+}
+// Window usage: how much of each closed window was actually used, read from the same cached
+// saved-window pages as Estimates (one fetch per source+window, shared). The gateway reports
+// one usage figure per closed window, the last quota reading before it closed (lastPercent);
+// that is shown as "used at close". No separate peak is invented.
+function windowUsageEntry(sourceID,windowName){
+ const key=historyKey(sourceID,windowName)
+ let entry=windowHistoryCache.get(key)
+ if(!entry){entry={sourceID,windowName,state:'idle',rows:[],nextCursor:null,tailCursor:null,failure:null,skipped:0,skippedBy:{},busy:false,at:-Infinity,openKeys:new Set(),detailsOpen:false,selected:null,boxes:[],inflight:null,saved:undefined,savedMeasurement:undefined};windowHistoryCache.set(key,entry)}
+ return entry
+}
+function windowUsageStats(rows){
+ const used=rows.map(row=>row.lastPercent).sort((a,b)=>a-b)
+ const count=used.length,mid=count>>1
+ const average=used.reduce((sum,value)=>sum+value,0)/count
+ const median=count%2?used[mid]:(used[mid-1]+used[mid])/2
+ return {count,average,median,full:used.filter(value=>value>=100).length,headroom:Math.max(0,100-average)}
+}
+function windowUsageChart(entry){
+ const rows=entry.rows
+ const W=640,H=176,R=16,T=12,B=34,L=44
+ const x0=L+8,x1=W-R-8,slot=(x1-x0)/rows.length
+ const barW=Math.max(3,Math.min(32,slot*0.68))
+ const y=value=>T+(1-value/100)*(H-T-B)
+ const label=`Share of each window used at close for ${windowLabel(entry.windowName)} on ${entry.sourceID}: ${number(rows.length)} loaded closed windows. Y axis: percent of the window used, 0 to 100. X axis: closed windows, oldest first.`
+ const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':label,class:'wh-svg'})
+ const muted={'font-size':10,fill:'var(--muted)'}
+ svg.append(svgNode('line',{x1:L,y1:H-B,x2:W-R,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:T,x2:L,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:y(50),x2:W-R,y2:y(50),stroke:'var(--line)','stroke-dasharray':'2 4'}))
+ svg.append(svgNode('text',{...muted,x:L-5,y:T+4,'text-anchor':'end'},'100%'),svgNode('text',{...muted,x:L-5,y:y(50)+3,'text-anchor':'end'},'50%'),svgNode('text',{...muted,x:L-5,y:H-B+3,'text-anchor':'end'},'0%'))
+ svg.append(svgNode('text',{...muted,x:L,y:H-16},new Date(rows[0].lastObservedAt).toLocaleDateString()),svgNode('text',{...muted,x:W-R,y:H-16,'text-anchor':'end'},new Date(rows[rows.length-1].lastObservedAt).toLocaleDateString()))
+ svg.append(svgNode('text',{...muted,x:(L+W-R)/2,y:H-3,'text-anchor':'middle'},`Used at close, oldest first (${number(rows.length)})`))
+ const readout=h('p',{class:'wh-readout','aria-live':'polite'})
+ const marks=[]
+ let selected=rows.findIndex(row=>row.lastObservedAt===entry.usageSelected)
+ if(selected<0)selected=rows.length-1
+ const select=index=>{
+  selected=Math.min(rows.length-1,Math.max(0,index))
+  entry.usageSelected=rows[selected].lastObservedAt
+  const row=rows[selected]
+  readout.textContent=`Window ${number(selected+1)} of ${number(rows.length)} loaded: ${number(row.lastPercent)}% used at its last reading before close. ${windowRowDetail(row)}`
+  marks.forEach((mark,i)=>{mark.setAttribute('data-selected',String(i===selected));mark.firstChild?.setAttribute?.('stroke-width',i===selected?2.5:0)})
+ }
+ rows.forEach((row,index)=>{
+  const cx=x0+slot*(index+0.5)
+  const full=row.lastPercent>=100
+  const mark=svgNode('g',{class:'wh-mark','data-index':index,'data-full':String(full)})
+  const top=y(row.lastPercent)
+  mark.append(svgNode('rect',{x:(cx-barW/2).toFixed(1),y:top.toFixed(1),width:barW.toFixed(1),height:Math.max(row.lastPercent>0?1.5:0,H-B-top).toFixed(1),fill:full?'var(--ink)':'var(--accent)',stroke:'var(--ink)','stroke-width':0}))
+  mark.append(svgNode('rect',{x:(cx-slot/2).toFixed(1),y:T,width:slot.toFixed(1),height:H-T-B,fill:'transparent'}))
+  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${number(row.lastPercent)}% used at close`))
+  mark.addEventListener('click',()=>select(index))
+  marks.push(mark);svg.append(mark)
+ })
+ select(selected)
+ const keys={ArrowLeft:()=>selected-1,ArrowRight:()=>selected+1,Home:()=>0,End:()=>rows.length-1}
+ const wrap=h('div',{class:'wh-plot',role:'group',tabindex:'0','data-wu-focus':`plot:${historyKey(entry.sourceID,entry.windowName)}`,'aria-label':`Window usage chart for ${windowLabel(entry.windowName)}. Use the left and right arrow keys, Home and End to read each closed window.`,onKeydown:event=>{
+  if(!keys[event.key])return
+  event.preventDefault();select(keys[event.key]())
+ }},svg)
+ return [wrap,readout]
+}
+function windowUsageBody(entry){
+ const key=historyKey(entry.sourceID,entry.windowName)
+ const rows=entry.rows
+ const action=(text,more)=>h('button',{type:'button','data-wu-focus':`more:${key}`,'aria-disabled':entry.busy?'true':'false',text:entry.busy?'Loading…':text,onClick:()=>{if(!entry.busy)windowHistoryRequest(entry,more,true)}})
+ if(!rows.length){
+  if(entry.state==='error')return [h('p',{class:'hint',role:'status',text:'Saved windows could not be loaded.'}),action('Try again',false)]
+  if(entry.state==='unavailable')return [h('p',{class:'hint',text:'Saved windows are unavailable for this source.'})]
+  if(entry.state==='ok'&&!entry.busy)return [h('p',{class:'hint',text:`No closed window saved yet. Usage is recorded here when a ${windowLabel(entry.windowName)} window closes.${entry.skipped>0?` ${number(entry.skipped)} saved item${entry.skipped===1?'':'s'} could not be shown.`:''}`})]
+  return [h('p',{class:'hint',role:'status',text:'Loading saved windows…'})]
+ }
+ const stats=windowUsageStats(rows)
+ const cell=(name,value,note)=>h('div',{class:'wu-stat','data-stat':name},h('span',{class:'eyebrow',text:note}),h('span',{class:'wu-stat-value',text:value}))
+ const nodes=[h('div',{class:'wu-stats'},
+  cell('average',`${number(stats.average,1)}%`,'Average used'),
+  cell('median',`${number(stats.median,1)}%`,'Median used'),
+  cell('full',`${number(stats.full)} of ${number(stats.count)}`,'Reached 100%'),
+  cell('headroom',`${number(stats.headroom,1)}%`,'Average unused'))]
+ nodes.push(...windowUsageChart(entry))
+ const date=at=>new Date(at).toLocaleDateString()
+ const status=[`Showing ${number(rows.length)} closed window${rows.length===1?'':'s'}, oldest first (${date(rows[0].lastObservedAt)} to ${date(rows[rows.length-1].nextObservedAt)}). Figures cover only these loaded windows.`]
+ if(entry.nextCursor)status.push('Newer windows are not loaded yet.')
+ if(entry.skipped>0)status.push(`${number(entry.skipped)} saved item${entry.skipped===1?'':'s'} could not be shown.`)
+ nodes.push(h('p',{class:'hint wh-status',role:'status',text:status.join(' ')}))
+ if(entry.failure)nodes.push(h('p',{class:'hint wh-error',role:'status',text:entry.failure==='append'?'Newer windows could not be loaded. The windows above are still shown.':'The latest check for saved windows failed. The windows above are still shown.'}))
+ if(entry.failure==='append')nodes.push(action('Retry loading newer windows',true))
+ else if(entry.failure==='refresh')nodes.push(action('Retry checking for saved windows',false))
+ else if(entry.nextCursor)nodes.push(action('Load newer windows',true))
+ const when=at=>new Date(at).toLocaleString()
+ const body=rows.map(row=>{
+  const value=row.finalEstimate?.projectedFullUSD
+  return h('tr',{},h('td',{text:`${when(row.lastObservedAt)} – ${when(row.nextObservedAt)}`}),h('td',{class:'num',text:`${number(row.lastPercent)}%`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'—'}))
+ })
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed. Spend is API-equivalent, not billed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',class:'num',text:'Used at close'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Measured spend'}),h('th',{scope:'col',class:'num',text:'Saved projection'}))),h('tbody',{},...body))
+ const details=h('details',{class:'wh-details'},h('summary',{'data-wu-focus':`details:${key}`,text:`Window details (${number(rows.length)})`}),h('div',{class:'ledger-wrap'},table))
+ if(entry.usageDetailsOpen)details.open=true
+ details.addEventListener('toggle',()=>{entry.usageDetailsOpen=details.open})
+ nodes.push(details)
+ return nodes
+}
+function windowUsageSection(tile){
+ const cards=orderedWindows(tile.windows.values(),card=>card.windowName||card.window.label,card=>card.sourceID)
+ const items=cards.map(card=>{
+  const head=h('div',{class:'wu-head'},h('strong',{text:windowLabel(card.window.label)||'Quota window'}),h('span',{class:'mono',text:card.sourceID?`Source ${card.sourceID}`:'Source not identified'}))
+  if(!card.sourceID||!card.windowName)return h('div',{class:'wu-window'},head,h('p',{class:'hint',text:'Window usage is unavailable: this source or window has no stable name.'}))
+  const entry=windowUsageEntry(card.sourceID,card.windowName)
+  if(!entry.busy&&entry.state==='idle'||(!entry.busy&&Date.now()-entry.at>=HISTORY_TTL_MS))Promise.resolve().then(()=>windowHistoryRequest(entry))
+  return h('div',{class:'wu-window','data-source':card.sourceID,'data-window':card.windowName},head,...windowUsageBody(entry))
+ })
+ return h('section',{class:'panel window-tile','data-provider':tile.providerID},h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID}))),...items)
+}
+function paintWindowUsage(){
+ const tiles=providerTiles().map(windowUsageSection)
+ const active=document.activeElement
+ const focusKey=active?.getAttribute?.('data-wu-focus')
+ mount('#quota-windowusage',...(tiles.length?tiles:[empty('No window usage yet.','Usage history appears once a provider reports numeric quota windows. Unconfigured, free and local providers without a numeric percent never get one.')]))
+ if(focusKey)document.querySelector?.(`#quota-windowusage [data-wu-focus="${focusKey}"]`)?.focus?.()
 }
 function paintUsageEstimates(){
  const tiles=providerTiles().map(windowTileNode)
@@ -4241,7 +4410,7 @@ function selectUsageView(name){
   }
 }
 for(const view of usageViews){const tab=document.querySelector(`#tab-${view}`);if(tab)tab.addEventListener('click',()=>selectUsageView(view))}
-const quotaViews=['usage','estimates','efficiency']
+const quotaViews=['usage','estimates','efficiency','windowusage']
 function selectQuotaView(name){
   quotaView=name
   for(const [index,view] of quotaViews.entries()){
@@ -4252,6 +4421,7 @@ function selectQuotaView(name){
   // These panes only ask the gateway once they are showing; leaving them asks for nothing.
   if(name==='estimates')paintUsageEstimates()
   if(name==='efficiency')paintQuotaEfficiency()
+  if(name==='windowusage')paintWindowUsage()
 }
 for(const [index,view] of quotaViews.entries()){
   const tab=document.querySelector(`#quota-tab-${view}`)

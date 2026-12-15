@@ -33,6 +33,24 @@ export interface RetryFailureDecision {
 // (no status, no provider.rate-limit type) must still be recognised here.
 const RATE_LIMIT_TEXT = /rate.?limit|too many requests/i
 const CLAUDE_FIVE_HOUR_LIMIT_TEXT = /\byou['’]ve hit your 5-hour limit\b/i
+// Antigravity reports its Gemini quota cap as ordinary assistant text, not an error.
+const INDIVIDUAL_QUOTA_REACHED_TEXT = /^\s*(?:⚠\uFE0F?\s*)?individual quota reached\b/i
+export const ASSISTANT_QUOTA_TEXT_MAX_CHARS = 2_000
+
+/**
+ * Classify a completed assistant text part that reports a provider quota limit in prose.
+ * Strictly provider-gated and bounded: only a short Antigravity text is inspected.
+ */
+export function classifyAssistantQuotaText(
+  providerID: string,
+  modelID: string,
+  text: string,
+): FailureReport | undefined {
+  if (providerID !== "google-agy-acp" || typeof modelID !== "string" || modelID.length === 0) return undefined
+  if (typeof text !== "string" || text.length === 0 || text.length > ASSISTANT_QUOTA_TEXT_MAX_CHARS) return undefined
+  if (!INDIVIDUAL_QUOTA_REACHED_TEXT.test(text)) return undefined
+  return { providerID, modelID, classification: "temporary-rate-limit" }
+}
 
 export function classifyRetryFailure(
   error: { type?: unknown; status?: unknown; message?: unknown; response?: unknown },
@@ -55,6 +73,8 @@ export function classifyRetryFailure(
   if (type === "provider.free-limit" || text.includes("FreeUsageLimitError")) {
     return { fallback: true, report: { providerID, modelID, classification: "temporary-rate-limit" } }
   }
+  const assistantQuota = classifyAssistantQuotaText(providerID, modelID, text)
+  if (assistantQuota) return { fallback: true, report: assistantQuota }
   if (type === "provider.rate-limit" || status === 429 || RATE_LIMIT_TEXT.test(text) ||
     (providerID === "claude-agent" && CLAUDE_FIVE_HOUR_LIMIT_TEXT.test(text))) {
     return { fallback: true, report: { providerID, modelID, classification: "temporary-rate-limit" } }
@@ -88,6 +108,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
 const DAY_MS = 86_400_000
+// Persisted cooldowns are capped to a sane horizon so a corrupt or absurd `until` cannot pin a
+// model out of rotation indefinitely.
+export const MAX_PERSISTED_COOLDOWN_MS = 30 * DAY_MS
 
 /**
  * Zen's free models draw on one daily allowance that resets at 00:00 UTC, while a paid model's
@@ -245,9 +268,11 @@ export class FailureCooldowns {
       ) continue
       const scope: Scope = { providerID: entry.providerID }
       if (typeof entry.modelID === "string") scope.modelID = entry.modelID
-      this.until.set(key(scope), entry.until)
+      const until = Math.min(entry.until, now + MAX_PERSISTED_COOLDOWN_MS)
+      if (until <= now) continue
+      this.until.set(key(scope), until)
       if (typeof entry.occurredAt === "number" && Number.isFinite(entry.occurredAt) &&
-        entry.occurredAt >= 0 && entry.occurredAt <= now && entry.occurredAt < entry.until &&
+        entry.occurredAt >= 0 && entry.occurredAt <= now && entry.occurredAt < until &&
         ["provider-outage", "model-outage", "temporary-rate-limit", "quota-exhausted"].includes(String(entry.classification))) {
         this.evidence.set(key(scope), { occurredAt: entry.occurredAt, classification: entry.classification as FailureClassification })
       }

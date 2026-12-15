@@ -214,6 +214,21 @@ export function statedResetFromError(error: unknown, recordedAt: number): number
   return recordedAt + Math.min(Math.max(delay, MIN_COOLDOWN_MS), MAX_COOLDOWN_MS)
 }
 
+// Compact NhNmNs only: "3 months" or "5 days" must not match as 3 minutes or 5 days.
+const RESET_IN_TEXT = /\bresets?\s+in\s+(\d+(?:h|m|s)(?:\d+(?:h|m|s)){0,4})\b(?!\s*\d)/i
+const RESET_TEXT_LIMIT = 2_000
+export const MAX_STATED_TEXT_RESET_MS = 30 * 24 * 60 * 60_000
+
+/** Parse a prose reset ("Resets in 117h4m18s") into an absolute deadline, capped at 30 days. */
+export function statedResetFromText(text: string, recordedAt: number): number | undefined {
+  if (typeof text !== "string" || !Number.isFinite(recordedAt)) return undefined
+  const match = RESET_IN_TEXT.exec(text.slice(0, RESET_TEXT_LIMIT))
+  if (!match) return undefined
+  const delay = durationMs(match[1].toLowerCase())
+  if (delay === undefined || !Number.isFinite(delay) || delay <= 0) return undefined
+  return recordedAt + Math.min(delay, MAX_STATED_TEXT_RESET_MS)
+}
+
 /** The later of two optional deadlines. */
 export function laterDeadline(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b

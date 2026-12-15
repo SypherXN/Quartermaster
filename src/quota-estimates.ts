@@ -6,6 +6,11 @@ import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from ".
 // provider ever needs its own line. At 100 only a filled window blocks, so a
 // near-cap window keeps its remaining headroom usable.
 export const QUOTA_BLOCK_PERCENT = 100
+// Antigravity's Gemini lane reports its cap as assistant text just before the
+// usage window reaches 100%; the last half-point is already unusable.
+// ponytail: one fixed threshold for this lane; make it provider-configured if
+// another provider needs the same treatment.
+export const ANTIGRAVITY_GEMINI_BLOCK_PERCENT = 99.5
 export const QUOTA_ESTIMATE_STORAGE_KEY = "routing/quota-estimates-v1"
 export const QUOTA_ESTIMATE_HISTORY_MS = 60 * 60_000
 export const QUOTA_OBSERVATION_FRESH_MS = 5 * 60_000
@@ -44,6 +49,13 @@ export function isMonthlyWindow(name: string): boolean {
 export function modelMatchesFamily(modelID: string, family: string): boolean {
   const modelTokens = new Set(modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
   return family.toLowerCase().split("_").some((token) => token.length > 0 && modelTokens.has(token))
+}
+
+/** The percentage at which a window from this source/family blocks routing. */
+export function quotaBlockPercent(sourceID: string | undefined, windowName: string): number {
+  return sourceID === "antigravity" && windowName.toLowerCase().startsWith("gemini_")
+    ? ANTIGRAVITY_GEMINI_BLOCK_PERCENT
+    : QUOTA_BLOCK_PERCENT
 }
 
 export type QuotaEstimateStatus =

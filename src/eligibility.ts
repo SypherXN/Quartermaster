@@ -1,6 +1,6 @@
 import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
-import { QUOTA_BLOCK_PERCENT, freshObservationAt, isMonthlyWindow, modelMatchesFamily, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
+import { QUOTA_BLOCK_PERCENT, freshObservationAt, isMonthlyWindow, modelMatchesFamily, quotaBlockPercent, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
 import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
@@ -90,11 +90,11 @@ export function quotaGroupKey(
 }
 
 /** A fresh source's aggregate limit applies only if the windows were not narrowed. */
-function quotaExhausted(source: UsageSource, windows: readonly UsageWindow[]): boolean {
+function quotaExhausted(sourceID: UsageSourceID, source: UsageSource, windows: readonly UsageWindow[]): boolean {
   if (source.availability === "limited" && windows.length === source.windows.length) return true
   return windows.some((window) =>
     window.state === "rate-limited" ||
-    (typeof window.usedPercent === "number" && window.usedPercent >= QUOTA_BLOCK_PERCENT))
+    (typeof window.usedPercent === "number" && window.usedPercent >= quotaBlockPercent(sourceID, window.name)))
 }
 
 export function tracksQuota(
@@ -137,7 +137,8 @@ export function buildQuotaEligibility(
     const source = sourceID === undefined || usage?.status !== "ok"
       ? undefined
       : usage.snapshot.sources[sourceID]
-    const status = source && freshObservationAt(source, now) !== undefined && quotaExhausted(source, modelWindows(source, model.modelID))
+    const status = source && freshObservationAt(source, now) !== undefined && sourceID !== undefined &&
+      quotaExhausted(sourceID, source, modelWindows(source, model.modelID))
       ? "limited" : "available"
     result.set(modelKey(model), { status })
   }
@@ -225,8 +226,13 @@ function strictPace(windows: readonly UsageWindow[], now: number): number | unde
  * windows are dropped instead of propagating NaN or an out-of-range percentage.
  * Only an `ok` window contributes: dropping an unreadable window would read as
  * an empty provider, so a model whose windows are all unreadable has no headroom.
+ * A window that reports a percentage but no reset clock (a lane the source does
+ * not expose a boundary for) still contributes its remaining percentage: the
+ * spend is known, only the runway is not, so it must not sort as if the window
+ * were unreadable. A reset already in the past stays skipped, because that
+ * percentage is stale.
  */
-function strictHeadroom(windows: readonly UsageWindow[], now: number): number | undefined {
+function strictHeadroom(sourceID: UsageSourceID, windows: readonly UsageWindow[], now: number): number | undefined {
   let headroom: number | undefined
   for (const window of windows) {
     if (window.state !== "ok") continue
@@ -234,10 +240,16 @@ function strictHeadroom(windows: readonly UsageWindow[], now: number): number | 
     const resetsAt = window.resetsAt
     if (typeof percent !== "number" || !Number.isFinite(percent)) continue
     if (percent < 0 || percent > QUOTA_BLOCK_PERCENT) continue
-    if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt)) continue
-    // A reset in the past means the percentage is stale and constrains nothing.
-    if (!(resetsAt > now)) continue
-    const remaining = QUOTA_BLOCK_PERCENT - percent
+    if (typeof resetsAt === "number") {
+      // A malformed boundary is unusable evidence, and a past reset means the
+      // percentage is stale. Only a missing boundary still contributes.
+      if (!Number.isFinite(resetsAt)) continue
+      if (!(resetsAt > now)) continue
+    }
+    const block = quotaBlockPercent(sourceID, window.name)
+    const remaining = block < QUOTA_BLOCK_PERCENT && percent >= block
+      ? 0
+      : QUOTA_BLOCK_PERCENT - percent
     if (!Number.isFinite(remaining) || remaining < 0) continue
     if (headroom === undefined || remaining < headroom) headroom = remaining
   }
@@ -319,9 +331,10 @@ export function quotaFreshHeadroom(
 ): (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined {
   return (model) => {
     if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
-    const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
+    const sourceID = usageSources[model.providerID] as UsageSourceID
+    const source = usage.snapshot.sources[sourceID]
     if (!source || freshObservationAt(source, now) === undefined) return undefined
-    return strictHeadroom(modelWindows(source, model.modelID), now)
+    return strictHeadroom(sourceID, modelWindows(source, model.modelID), now)
   }
 }
 
@@ -420,7 +433,8 @@ export function moduleUsageDecision(
 ): { quota: ModuleQuota; skip?: ModuleUsageSkip } {
   if (!tracksQuota(model, usageSources, quotaExemptModels)) return { quota: "unknown" }
   if (usage?.status !== "ok") return { quota: "unknown", skip: "usage-unavailable" }
-  const source = usage.snapshot.sources[usageSources[model.providerID] as UsageSourceID]
+  const sourceID = usageSources[model.providerID] as UsageSourceID
+  const source = usage.snapshot.sources[sourceID]
   if (!source || source.stale) return { quota: "unknown", skip: "usage-unavailable" }
   const windows = modelWindows(source, model.modelID)
   // Only disregard an unknown aggregate when an unreadable sibling explains it.
@@ -428,7 +442,7 @@ export function moduleUsageDecision(
     !source.windows.some((window) => window.state === "unknown" && !windows.includes(window))) {
     return { quota: "unknown", skip: "usage-unavailable" }
   }
-  if (quotaExhausted(source, windows)) return { quota: "limited", skip: "limited" }
+  if (quotaExhausted(sourceID, source, windows)) return { quota: "limited", skip: "limited" }
   if (windows.length === 0 || !windows.every((window) => window.state === "ok")) {
     return { quota: "unknown", skip: "usage-unavailable" }
   }

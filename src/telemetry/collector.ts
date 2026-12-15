@@ -4,6 +4,7 @@ import { TokenLedger } from "./ledger.ts"
 import { StepModelClaims } from "./step-model.ts"
 import { projectTokenEvents } from "./types.ts"
 import type { TokenTelemetryRecord } from "./types.ts"
+import { TurnEventMatcher, TurnLedger } from "./turns.ts"
 import { projectWindow, windowHasText, WindowLedger } from "./window.ts"
 
 type CollectorContext = Pick<Context, "event" | "storage"> & {
@@ -18,11 +19,12 @@ export function startTokenCollector(
   windowLedger = new WindowLedger(ctx.storage),
   fallbackProjectID?: string,
   onPersist?: (record: TokenTelemetryRecord) => void,
+  turnLedger = new TurnLedger(ctx.storage),
 ) {
   const controller = new AbortController()
   const task = (async () => {
     try {
-      await consumeTokenEvents(ctx, ledger, ctx.event.subscribe({ signal: controller.signal }), controller.signal, onRecord, compactionLedger, windowLedger, new StepModelClaims(), fallbackProjectID, onPersist)
+      await consumeTokenEvents(ctx, ledger, ctx.event.subscribe({ signal: controller.signal }), controller.signal, onRecord, compactionLedger, windowLedger, new StepModelClaims(), fallbackProjectID, onPersist, turnLedger)
     } catch {
       if (!controller.signal.aborted) console.warn("[quartermaster] token event subscription failed")
     }
@@ -46,11 +48,35 @@ export async function consumeTokenEvents(
   claims = new StepModelClaims(),
   fallbackProjectID?: string,
   onPersist?: (record: TokenTelemetryRecord) => void,
+  turnLedger?: TurnLedger,
 ): Promise<void> {
+  const turns = new TurnEventMatcher()
   try {
     for await (const event of events) {
       if (signal.aborted) return
       claims.observe(event)
+      const turn = turns.observe(event)
+      if (turn && turnLedger) {
+        // The session record names the project, parent and agent as of delivery.
+        let session: Awaited<ReturnType<CollectorContext["session"]["get"]>> | undefined
+        try {
+          session = await ctx.session.get({ sessionID: turn.sessionID })
+        } catch {
+          // Fall back to what session.created told this instance.
+        }
+        try {
+          await turnLedger.ingest({
+            inboxID: turn.inboxID,
+            sessionID: turn.sessionID,
+            parentSessionID: session?.parentID || turn.parentSessionID,
+            projectID: session?.projectID || turn.projectID || fallbackProjectID || null,
+            agentID: typeof session?.agent === "string" && session.agent.length > 0 ? session.agent : null,
+            deliveredAt: turn.deliveredAt,
+          })
+        } catch {
+          console.warn("[quartermaster] turn ledger write failed")
+        }
+      }
       const compaction = projectCompactionEvent(event)
       if (compaction && compactionLedger) {
         let compactionProject: string | null = fallbackProjectID ?? null

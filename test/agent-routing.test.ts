@@ -2129,3 +2129,204 @@ test("retry re-resolves live plan and categories after refresh mutates config", 
 
   await routing?.dispose()
 })
+
+test("Antigravity assistant quota text cools its model and moves the session to a fallback", async () => {
+  const quotaConfig = parseConfig({
+    plans: { review: ["google-agy-acp/gemini-4-neon", "provider-b/backup"] },
+    agents: { reviewer: "review" },
+  })
+  const gemini = { providerID: "google-agy-acp", id: "gemini-4-neon" }
+  const sessions: Record<string, { agent: string; model: typeof gemini }> = {
+    s: { agent: "reviewer", model: { ...gemini } },
+  }
+  const switches: Array<{ sessionID: string; model: typeof gemini }> = []
+  const stored = new Map<string, unknown>()
+  const hooks: Record<string, Array<(input: any) => Promise<void>>> = {}
+  const queued: Array<{ event: unknown; done: () => void }> = []
+  let waiting: ((item: { event: unknown; done: () => void } | undefined) => void) | undefined
+  let signal: AbortSignal | undefined
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [
+      { providerID: "google-agy-acp", id: "gemini-4-neon", enabled: true },
+      { providerID: "provider-b", id: "backup", enabled: true },
+    ] }) },
+    storage: {
+      get: async (key: string) => stored.get(key),
+      set: async (key: string, value: unknown) => { stored.set(key, value) },
+      remove: async (key: string) => { stored.delete(key) },
+      scan: async () => ({ entries: [] }),
+    },
+    rpc: () => ({ status: async () => { throw new Error("not configured") } }),
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: {
+      hook: async (name: string, callback: (input: any) => Promise<void>) => {
+        hooks[name] ??= []
+        hooks[name].push(callback)
+        return { dispose: async () => {} }
+      },
+      get: async (input: { sessionID: string }) => ({ data: sessions[input.sessionID] }),
+      switchModel: async (input: { sessionID: string; model: typeof gemini }) => {
+        switches.push(input)
+        sessions[input.sessionID].model = input.model
+      },
+    },
+    command: { transform: async (callback: (editor: { add(command: unknown): void }) => void) => {
+      callback({ add: () => {} })
+      return { dispose: async () => {} }
+    } },
+    event: {
+      subscribe(input: { signal?: AbortSignal }) {
+        signal = input.signal
+        return (async function* () {
+          while (!signal?.aborted) {
+            const item = queued.shift() ?? await new Promise<typeof queued[number] | undefined>((resolve) => {
+              let settled = false
+              const finish = (value?: typeof queued[number]) => {
+                if (settled) return
+                settled = true
+                waiting = undefined
+                resolve(value)
+              }
+              waiting = finish
+              signal?.addEventListener("abort", () => finish(), { once: true })
+            })
+            if (!item || signal?.aborted) return
+            yield item.event
+            item.done()
+          }
+        })()
+      },
+    },
+  } as never, quotaConfig)
+  const push = (event: unknown) => new Promise<void>((done) => {
+    const item = { event: { created: Date.now(), ...(event as object) }, done: () => setTimeout(done, 2) }
+    if (waiting) waiting(item)
+    else queued.push(item)
+  })
+
+  await hooks["model.request"][0]({ sessionID: "s", kind: "primary", agent: "reviewer", model: gemini })
+  const at = Date.now()
+  await push({ type: "session.step.started", created: at, data: { sessionID: "s", assistantMessageID: "m", agent: "reviewer", model: gemini } })
+  await push({
+    type: "session.text.ended", created: at,
+    data: {
+      sessionID: "s", assistantMessageID: "m", ordinal: 0,
+      text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 117h4m18s.",
+    },
+  })
+  const expectedUntil = at + ((117 * 3_600 + 4 * 60 + 18) * 1_000)
+  const persisted = JSON.stringify(stored.get("availability/cooldowns-v1"))
+  assert.ok(persisted.includes(String(expectedUntil)), `cooldown deadline should be the stated reset: ${persisted}`)
+  assert.ok(persisted.includes("gemini-4-neon"))
+  await push({ type: "session.execution.succeeded", created: at + 1_000, data: { sessionID: "s" } })
+  assert.deepEqual(sessions.s.model, { providerID: "provider-b", id: "backup" }, "the next turn uses the fallback")
+  assert.equal(switches[0]?.sessionID, "s")
+  assert.ok(
+    JSON.stringify(stored.get("availability/cooldowns-v1")).includes(String(expectedUntil)),
+    "a successful turn must not clear the quota-text cooldown",
+  )
+  await routing?.dispose()
+})
+
+test("a quota-text persistence failure is caught, capped, and later events still process", async () => {
+  const quotaConfig = parseConfig({
+    plans: { review: ["google-agy-acp/gemini-4-neon", "provider-b/backup"] },
+    agents: { reviewer: "review" },
+  })
+  const gemini = { providerID: "google-agy-acp", id: "gemini-4-neon" }
+  const sessions: Record<string, { agent: string; model: typeof gemini }> = {
+    s: { agent: "reviewer", model: { ...gemini } },
+  }
+  const stored = new Map<string, unknown>()
+  const hooks: Record<string, Array<(input: any) => Promise<void>>> = {}
+  const queued: Array<{ event: unknown; done: () => void }> = []
+  const warnings: string[] = []
+  let waiting: ((item: { event: unknown; done: () => void } | undefined) => void) | undefined
+  let signal: AbortSignal | undefined
+  const originalWarn = console.warn
+  console.warn = (message?: unknown) => { warnings.push(String(message)) }
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    routing = await registerAgentRouting({
+      model: { list: async () => ({ data: [
+        { providerID: "google-agy-acp", id: "gemini-4-neon", enabled: true },
+        { providerID: "provider-b", id: "backup", enabled: true },
+      ] }) },
+      storage: {
+        get: async (key: string) => stored.get(key),
+        set: async (key: string, value: unknown) => {
+          if (key === "availability/cooldowns-v1") throw new Error("disk full")
+          stored.set(key, value)
+        },
+        remove: async (key: string) => { stored.delete(key) },
+        scan: async () => ({ entries: [] }),
+      },
+      rpc: () => ({ status: async () => { throw new Error("not configured") } }),
+      agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      session: {
+        hook: async (name: string, callback: (input: any) => Promise<void>) => {
+          hooks[name] ??= []
+          hooks[name].push(callback)
+          return { dispose: async () => {} }
+        },
+        get: async (input: { sessionID: string }) => ({ data: sessions[input.sessionID] }),
+        switchModel: async (input: { sessionID: string; model: typeof gemini }) => {
+          sessions[input.sessionID].model = input.model
+        },
+      },
+      event: {
+        subscribe(input: { signal?: AbortSignal }) {
+          signal = input.signal
+          return (async function* () {
+            while (!signal?.aborted) {
+              const item = queued.shift() ?? await new Promise<typeof queued[number] | undefined>((resolve) => {
+                let settled = false
+                const finish = (value?: typeof queued[number]) => {
+                  if (settled) return
+                  settled = true
+                  waiting = undefined
+                  resolve(value)
+                }
+                waiting = finish
+                signal?.addEventListener("abort", () => finish(), { once: true })
+              })
+              if (!item || signal?.aborted) return
+              yield item.event
+              item.done()
+            }
+          })()
+        },
+      },
+    } as never, quotaConfig)
+    const push = (event: unknown) => new Promise<void>((done) => {
+      const item = { event: { created: Date.now(), ...(event as object) }, done: () => setTimeout(done, 2) }
+      if (waiting) waiting(item)
+      else queued.push(item)
+    })
+
+    await hooks["model.request"][0]({ sessionID: "s", kind: "primary", agent: "reviewer", model: gemini })
+    const at = Date.now()
+    await push({ type: "session.step.started", created: at, data: { sessionID: "s", assistantMessageID: "m", agent: "reviewer", model: gemini } })
+    await push({
+      type: "session.text.ended", created: at,
+      data: {
+        sessionID: "s", assistantMessageID: "m", ordinal: 0,
+        text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 99999999999h.",
+      },
+    })
+    assert.ok(warnings.some((message) => message.includes("quota-text cooldown observation failed")))
+    assert.ok(warnings.every((message) => !message.includes("Individual quota reached")), "message content is never logged")
+    const cappedUntil = at + 30 * 86_400_000
+    const diagnostic = await routing?.diagnoseSession("s")
+    assert.equal(diagnostic?.failureCooldowns.find((entry) => entry.modelID === "gemini-4-neon")?.until, cappedUntil)
+    assert.equal(diagnostic?.providerRateLimits.find((entry) => entry.modelID === "gemini-4-neon")?.resetAt, cappedUntil)
+
+    // Later events still reach the loop: the failed step releases and success moves the session.
+    await push({ type: "session.step.ended", created: at + 1, data: { sessionID: "s" } })
+    await push({ type: "session.execution.succeeded", created: at + 2, data: { sessionID: "s" } })
+    assert.deepEqual(sessions.s.model, { providerID: "provider-b", id: "backup" })
+  } finally {
+    console.warn = originalWarn
+    await routing?.dispose()
+  }
+})

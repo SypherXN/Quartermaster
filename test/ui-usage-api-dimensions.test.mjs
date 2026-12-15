@@ -83,7 +83,7 @@ const dims = (over = {}) => ({
   projects: { items: [{ projectID: "p1", projectName: "Alpha", sessions: 2, records: 3, observedTokens: 50, lastObservedAt: Date.now(), apiCosts: componentCost({ total: 3 }) }],
     apiCosts: componentCost({ total: 12, pricedRecords: 5, unpricedRecords: 1, partialRecords: 1 }) },
   agentAttribution: {
-    dimensions: { items: [{ agentID: "root", sessions: 1, records: 2, observedTokens: 40, apiCosts: componentCost({ total: 0.5 }) }] },
+    dimensions: { items: [{ agentID: "root", sessions: 1, records: 3, prompts: 2, observedTokens: 40, trackedTokens: 20, apiCosts: componentCost({ total: 0.5 }) }] },
     unattributed: { records: 1, observedTokens: 5, apiCosts: componentCost({ total: 0.25 }) },
     apiCosts: componentCost({ total: 1.3, pricedRecords: 3, unpricedRecords: 1, partialRecords: 1 }),
   },
@@ -118,12 +118,64 @@ test("agents tab: rows and unattributed row carry apiCosts; stat is agentAttribu
   h.render(dims())
   const text = h.text("#agents-table")
   assert.match(text, /API equiv\./)
-  assert.match(text, /0\.50 USD/, "root agent row")
-  assert.match(text, /0\.25 USD/, "unattributed agent row shows its own api cost, not blank")
+  assert.match(text, /root 1 3 2 40 10 0\.50 USD/, "root agent row divides trackedTokens (20), not full observedTokens (40)")
+  assert.match(text, /unattributed — 1 — 5 — 0\.25 USD/, "unattributed row keeps its own API cost when prompts are missing")
+  const agentHeaders = collect(h.nodes.get("#agents-table")).filter(node => node.attributes?.scope === "col")
+  assert.match(agentHeaders[3]?.attributes.title ?? "", /retained live-delivered user prompts.*90 days \/ 10k per project.*reused subagent.*shown usage rows.*pre-tracking, unobserved, and ambiguous-agent deliveries are excluded/i, "agents Turns header explains retained delivered-turn semantics and ambiguous-agent exclusion")
+  assert.match(agentHeaders[5]?.attributes.title ?? "", /retained live-delivered user prompt.*90 days \/ 10k per project.*reused subagent.*shown rows.*completion time to the latest known turn, not exact linkage.*pre-tracking, unobserved, and ambiguous-agent turns excluded.*— means unavailable/i, "agents Tok/turn header explains delivered-turn estimation and exclusions")
+  assert.doesNotMatch(agentHeaders[5]?.attributes.title ?? "", /measured zero/i, "parent agent Tok/turn renders — for 0 tracked tokens and must not claim measured zero")
   const stats = h.text("#agents-stats")
   assert.match(stats, /≈ 1\.30 USD/, "stat is the backend section aggregate (rows incl. unattributed sum to 0.75)")
   assert.match(stats, /All agents incl\. unattributed · recorded API prices · not a bill/)
   assert.doesNotMatch(stats, /9\.99/, "agents no longer reuse the whole-ledger apiEquivalent total")
+})
+
+test("expanded agent models share the agent's tracked turn count without using historical token totals", async () => {
+  const h = await dimsHarness()
+  const models = [
+    { providerID: "prov", modelID: "first", records: 7, observedTokens: 400, trackedTokens: 20 },
+    { providerID: "prov", modelID: "second", records: 2, observedTokens: 200, trackedTokens: 50 },
+    { providerID: "prov", modelID: "legacy", records: 3, observedTokens: 100 },
+    { providerID: "prov", modelID: "unknown", records: 1, observedTokens: 0 },
+    { providerID: "prov", modelID: "zero", records: 1, observedTokens: 0, trackedTokens: 0 },
+  ]
+  const render = prompts => h.render(dims({
+    agentAttribution: { dimensions: { items: [
+      { agentID: "root", sessions: 1, records: 14, prompts, observedTokens: 700, trackedTokens: 70, models },
+    ] } },
+  }))
+  const tree = () => collect(h.nodes.get("#agents-table"))
+  const detail = () => tree().find(node => node.attributes.class === "project-detail")
+  render(4)
+  assert.equal(detail(), undefined)
+  const row = tree().find(node => node.attributes.role === "button")
+  assert.equal(row.attributes["aria-expanded"], "false")
+  row.handlers.keydown({ key: "Enter", preventDefault() {} })
+  assert.equal(tree().find(node => node.attributes.role === "button").attributes["aria-expanded"], "true")
+  const [caption, head, body] = detail().children[1].children
+  assert.deepEqual(head.children[0].children.map(textOf), ["Model", "Steps", "Tokens", "Est. tok/agent turn", "Share of agent"])
+  assert.ok(head.children[0].children.every(cell => cell.attributes.scope === "col"))
+  const captionText = textOf(caption)
+  assert.match(captionText, /all agent turns.*retained live-delivered prompts.*90 days \/ 10k per project.*reused-subagent and zero-step deliveries.*not steps, retries, or per-model turns/i)
+  assert.match(captionText, /completion time to the latest turn, not exact linkage.*pre-tracking, unobserved, and ambiguous-agent turns excluded/i)
+  assert.match(captionText, /— means unavailable; 0 is measured zero/)
+  assert.ok(captionText.length <= 420, `expanded agent-models caption stays concise (${captionText.length} chars)`)
+  assert.deepEqual(body.children.map(row => row.children.slice(0, 4).map(textOf)), [
+    ["prov/first", "7", "400", "5"],
+    ["prov/second", "2", "200", "12.5"],
+    ["prov/legacy", "3", "100", "—"],
+    ["prov/unknown", "1", "0", "—"],
+    ["prov/zero", "1", "0", "0"],
+  ])
+  assert.deepEqual(textOf(detail()).match(/Tracked turns: \S+/g), ["Tracked turns: 4"])
+
+  for (const [prompts, shown] of [[0, "0"], [undefined, "—"], [1.5, "—"]]) {
+    render(prompts)
+    assert.match(textOf(detail().children[0]), new RegExp(`Tracked turns: ${shown}`))
+    assert.ok(detail().children[1].children[2].children.every(row => textOf(row.children[3]) === "—"))
+  }
+  render(4000)
+  assert.equal(textOf(detail().children[1].children[2].children[0].children[3]), "<0.01")
 })
 
 test("projects tab: per-project api cost with coverage; stat is projects.apiCosts host-only, footnote has a total", async () => {
@@ -140,6 +192,32 @@ test("projects tab: per-project api cost with coverage; stat is projects.apiCost
   assert.match(stats, /Host usage only · 5 of 6 steps priced at recorded API prices · not a bill/)
   assert.match(text, /host-usage recorded-price subtotal/, "footnote names the total instead of denying one")
   assert.doesNotMatch(text, /sits on the Models measures table/)
+})
+
+test("session details show turns and a Tok/turn ratio from tracked tokens only", async () => {
+  const h = await dimsHarness()
+  const block = h.eval(`
+    currentReport = { sessions: { items: [
+      { projectID: 'p1', sessionKey: 'new', messages: 7, prompts: 3, observedTokens: 400, trackedTokens: 120 },
+      { projectID: 'p1', sessionKey: 'old', messages: 7, observedTokens: 400 },
+      { projectID: 'p1', sessionKey: 'zeroTurns', messages: 7, prompts: 0, observedTokens: 400, trackedTokens: 120 },
+      { projectID: 'p1', sessionKey: 'untracked', messages: 7, prompts: 3, observedTokens: 400, trackedTokens: 0 },
+      { projectID: 'p1', sessionKey: 'invalid', messages: 7, prompts: Infinity, observedTokens: 400, trackedTokens: 120 },
+    ] } }
+    sessionBlock('project', 'p1')
+  `)
+  const [head, body] = block.children[1].children
+  assert.deepEqual(head.children[0].children.map(textOf),
+    ["Session", "Messages", "Turns", "Tokens", "Tok/turn", "Cache hit", "Context", "Child tokens", "Cache write", "Last seen"])
+  const sessionTurnsTitle = head.children[0].children[2].attributes.title ?? ""
+  const sessionRatioTitle = head.children[0].children[4].attributes.title ?? ""
+  assert.match(sessionTurnsTitle, /retained live-delivered user prompts.*90 days \/ 10k per project.*unknown-agent deliveries on shown sessions.*pre-tracking and unobserved deliveries are excluded/i, "session Turns header explains retained deliveries and includes unknown-agent turns")
+  assert.doesNotMatch(sessionTurnsTitle, /ambiguous/i, "session Turns header must not claim ambiguous-agent turns are excluded")
+  assert.match(sessionRatioTitle, /retained live-delivered user prompt.*90 days \/ 10k per project.*unknown-agent deliveries on shown sessions.*completion time to the latest known turn, not exact linkage.*pre-tracking and unobserved deliveries excluded.*— means unavailable/i, "session Tok/turn header explains estimation and retention limits")
+  assert.doesNotMatch(sessionRatioTitle, /ambiguous|measured zero/i, "session Tok/turn must not claim ambiguous-agent exclusion or measured zero")
+  assert.deepEqual(body.children.map(row => row.children.slice(1, 5).map(textOf)),
+    [["7", "3", "400", "40"], ["7", "—", "400", "—"], ["7", "0", "400", "—"], ["7", "3", "400", "—"], ["7", "—", "400", "—"]])
+  assert.doesNotMatch(textOf(body.children[0]), /133\b/, "full-history observedTokens never feeds the ratio")
 })
 
 test("plugins tab: section aggregate stat labeled self-reported and separate; rows keep own apiCosts by plugin id", async () => {
@@ -253,6 +331,43 @@ test("Models cost summary keeps currencies separate and compares matching totals
   assert.match(renderCosts([]), /Estimated total —/)
 })
 
+test("Models cost summary labels subscription fallback separately and lists unpriced models", async () => {
+  const h = await dimsHarness()
+  const base = { currencies: [{ currency: "USD", estimatedAmount: 4 }], pricedRecords: 2, unpricedRecords: 3 }
+  const render = (extra) => {
+    h.eval(`currentReport = ${JSON.stringify({ costs: { ...base, ...extra } })}; paintModelsCost()`)
+    return h.text("#models-cost")
+  }
+  const text = render({
+    apiEquivalentFallback: { basis: "api-equivalent-not-plan-cost", currency: "USD", pricedRecords: 2, pricedTokens: 300, estimatedAmount: 1.5,
+      models: [{ providerID: "sub", modelID: "big", source: "api-equivalent", reason: "subscription", currency: "USD", records: 2, tokens: 300, estimatedAmount: 1.5 }] },
+    unpricedModels: [
+      { providerID: "x", modelID: "m", reason: "no-price", records: 2, tokens: 50, unknownTokenRecords: 0 },
+      { providerID: "x", modelID: null, reason: "unknown-model", records: 1, tokens: 7, unknownTokenRecords: 1 },
+    ],
+  })
+  assert.match(text, /Estimated total 4\.00 USD/)
+  assert.match(text, /API-equivalent estimate, not what your plan cost/)
+  assert.match(text, /sub\/big 2 300 ≈ 1\.50 USD/)
+  assert.match(text, /x\/m No price is configured/)
+  assert.match(text, /x did not name|x The step did not name a model/)
+  assert.doesNotMatch(text, /Estimated total.*5\.50/)
+  const old = render({})
+  assert.doesNotMatch(old, /Subscription model|Unpriced model/)
+})
+
+test("shared page styling: one table caption, panel gap, empty-state and head-action treatment", async () => {
+  const page = await readPage()
+  const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
+  assert.match(style, /\.ledger caption\{text-align:left/)
+  assert.match(style, /\.ledger-wrap\+\.ledger-wrap\{margin-top:24px\}/)
+  assert.match(style, /\.usage-grid>\.empty\{grid-column:1\/-1\}/)
+  assert.doesNotMatch(style, /#routing-groups\{gap:28px\}|#routing-panel-strategies \.panel/, "routing no longer carries its own panel padding or gap")
+  for (const id of ["refresh-routing", "refresh-providers", "refresh-quota", "refresh-dashboard"]) {
+    assert.match(page, new RegExp(`id="${id}"[^>]*class="primary head-action"|id="${id}" class="primary head-action"`), `${id} uses the shared primary head action`)
+  }
+})
+
 test("Expanded model details distinguish a zero known subtotal from no price", async () => {
   const h = await dimsHarness()
   const renderModel = (pricedRecords) => {
@@ -297,11 +412,12 @@ test("USD budget display distinguishes a known lower bound from unknown spend", 
 test("static wiring: headers in all four tables, quota spacing preserved, no network calls", async () => {
   const page = await readPage()
   assert.ok(page.includes("['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Errors','num']"), "providers header order")
-  assert.ok(page.includes("['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "projects and agents share the column order")
+  assert.ok(page.includes("['Project',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "projects header order")
+  assert.ok(page.includes("['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "agents header order")
   assert.ok(page.includes("['Cached share','num'],['API equiv.','num']]"), "direct table header")
   assert.match(page, /API equivalent prices each step at its recorded API price/)
   const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
-  assert.match(style, /#quota-providers,#quota-estimates,#quota-efficiency\{margin-top:24px\}/)
+  assert.match(style, /#quota-providers,#quota-estimates,#quota-efficiency,#quota-windowusage\{margin-top:24px\}/)
   // 3d01fe6 trimmed the estimates pane's .note blocks; no element needs that rule, so it must not linger.
   assert.doesNotMatch(style, /#quota-panel-estimates \.note/)
   assert.match(style, /\.ledger-wrap\{overflow-x:auto\}/, "wrapper has its overflow rule")

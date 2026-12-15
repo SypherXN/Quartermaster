@@ -8,6 +8,7 @@ import type { TokenLedger, TokenLifetime, TokenRollup, TokenRollupSlice } from "
 import type { PluginAttributionClaim, PluginAttributionLedger } from "./attribution.ts"
 import type { CompactionLedger, CompactionRecord } from "./compaction.ts"
 import { directUsageApiCost, type DirectUsageLedger, type DirectUsageLifetime, type DirectUsageRecord, type DirectUsageRollup, type DirectUsageRollupSlice } from "./direct-usage.ts"
+import type { TurnLedger, TurnRecord } from "./turns.ts"
 import type { WindowLedger, WindowRecord } from "./window.ts"
 import type { TokenTelemetryRecord, FrozenApiCost } from "./types.ts"
 import { sessionKey } from "./session-key.ts"
@@ -127,8 +128,13 @@ export interface AgentUsageDimension {
   hostCostMissing: number
   cacheHitRate: number | null
   sessions: number
+  // User prompts ("turns") across the sessions attributed to this agent.
+  prompts: number
+  // Observed tokens completed since prompt counting began, so the UI can divide
+  // by prompts without mixing in earlier tokens. observedTokens stays the total.
+  trackedTokens: number
   lastObservedAt: number | null
-  models: ProjectModelUsage[]
+  models: AgentModelUsage[]
   apiCosts?: ApiComponentCost | null
 }
 
@@ -170,6 +176,15 @@ export interface ProjectModelUsage {
   observedTokens: number
 }
 
+// A model row nested under an agent. trackedTokens is the part of this model's
+// observed tokens that falls in the same cohort as the agent's own trackedTokens
+// (so it can be divided by the agent's prompts). It is omitted when no measured
+// record of this model was in that cohort (pre-tracking, legacy, pruned rollups,
+// unknown token counts); a present 0 is a measured zero.
+export interface AgentModelUsage extends ProjectModelUsage {
+  trackedTokens?: number
+}
+
 export interface ProjectUsageDimension {
   projectID: string | null
   projectName: string | null
@@ -192,6 +207,11 @@ export interface SessionUsageDimension {
   // Agent that spent the most tokens in this root. Null when no step named one.
   agentID: string | null
   sessions: number
+  // User prompts ("turns") across this root and its child sessions.
+  prompts: number
+  // Observed tokens completed since prompt counting began, for this root and its
+  // children. observedTokens stays the full total.
+  trackedTokens: number
   messages: number
   records: number
   observedTokens: number
@@ -504,6 +524,36 @@ function inRange(timestamp: number, query: ReportQuery): boolean {
     (query.until === undefined || timestamp <= query.until)
 }
 
+// Delivered user turns per session, ascending by delivery. Built from the full
+// non-excluded history so a later out-of-range turn still ends an earlier cohort.
+type TurnIndex = Map<string, TurnRecord[]>
+
+function indexTurns(turns: readonly TurnRecord[]): TurnIndex {
+  const index: TurnIndex = new Map()
+  for (const turn of [...turns].sort((a, b) => a.deliveredAt - b.deliveredAt || a.inboxID.localeCompare(b.inboxID))) {
+    const list = index.get(turn.sessionID)
+    if (list) list.push(turn)
+    else index.set(turn.sessionID, [turn])
+  }
+  return index
+}
+
+// The latest delivered turn at or before a step's completion. The record has no
+// step start time, so completion is the approximation: a step that began under
+// one turn and finished after the next is attributed to the later one.
+function precedingTurn(index: TurnIndex, sessionID: string, completedAt: number): TurnRecord | undefined {
+  const list = index.get(sessionID)
+  if (!list) return undefined
+  let low = 0
+  let high = list.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (list[mid]!.deliveredAt <= completedAt) low = mid + 1
+    else high = mid
+  }
+  return low === 0 ? undefined : list[low - 1]
+}
+
 function pluginClaimsBySession(
   projectID: string,
   claims: readonly PluginAttributionClaim[],
@@ -709,23 +759,60 @@ function summarizePluginUsage(
   }
 }
 
-function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: ReportQuery, rollups: readonly TokenRollup[]) {
+function summarizeAgentUsage(
+  records: readonly TokenTelemetryRecord[],
+  query: ReportQuery,
+  rollups: readonly TokenRollup[],
+  // Delivered turns and every retained non-excluded step, both unranged.
+  turns: readonly TurnRecord[] = [],
+  history: readonly TokenTelemetryRecord[] = records,
+) {
+  const turnIndex = indexTurns(turns)
+  // A turn that names no agent is attributed only when its session's retained
+  // steps name exactly one; otherwise it is left out rather than guessed.
+  const agentsBySession = new Map<string, Set<string>>()
+  for (const record of history) {
+    if (!record.hostAgentID) continue
+    const set = agentsBySession.get(record.hostSessionID) ?? new Set<string>()
+    set.add(record.hostAgentID)
+    agentsBySession.set(record.hostSessionID, set)
+  }
+  const agentOfTurn = (turn: TurnRecord): string | null => {
+    if (turn.agentID !== null) return turn.agentID
+    const named = agentsBySession.get(turn.sessionID)
+    return named?.size === 1 ? [...named][0]! : null
+  }
+  const promptsByAgent = new Map<string, number>()
+  for (const turn of turns) {
+    if (!inRange(turn.deliveredAt, query)) continue
+    const agentID = agentOfTurn(turn)
+    if (agentID !== null) promptsByAgent.set(agentID, (promptsByAgent.get(agentID) ?? 0) + 1)
+  }
+  const trackedByAgent = new Map<string, number>()
   const usageByAgent = new Map<string, AgentUsageDimension>()
   const apiByAgent = new Map<string, ApiCostAggregate>()
   const apiUnattributed = blankApiCostAggregate()
-  type AgentDetail = { models: Map<string, ProjectModelUsage>; sessions: Set<string>; lastObservedAt: number | null }
+  type AgentDetail = { models: Map<string, AgentModelUsage>; sessions: Set<string>; lastObservedAt: number | null }
   const details = new Map<string, AgentDetail>()
   const detailOf = (agentID: string) => {
-    const item = details.get(agentID) ?? { models: new Map<string, ProjectModelUsage>(), sessions: new Set<string>(), lastObservedAt: null }
+    const item = details.get(agentID) ?? { models: new Map<string, AgentModelUsage>(), sessions: new Set<string>(), lastObservedAt: null }
     details.set(agentID, item)
     return item
   }
-  const addModel = (detail: AgentDetail, providerID: string | null, modelID: string | null, records: number, observedTokens: number) => {
+  const addModel = (
+    detail: AgentDetail,
+    providerID: string | null,
+    modelID: string | null,
+    records: number,
+    observedTokens: number,
+    tracked?: number,
+  ) => {
     if (!providerID || !modelID) return
     const key = `${providerID}/${modelID}`
     const model = detail.models.get(key) ?? { providerID, modelID, records: 0, observedTokens: 0 }
     model.records += records
     model.observedTokens += observedTokens
+    if (tracked !== undefined) model.trackedTokens = (model.trackedTokens ?? 0) + tracked
     detail.models.set(key, model)
   }
   let unknownRecords = 0
@@ -740,6 +827,8 @@ function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: Re
       ...blankTotal(),
       cacheHitRate: null,
       sessions: 0,
+      prompts: 0,
+      trackedTokens: 0,
       lastObservedAt: null,
       models: [],
     }
@@ -761,6 +850,14 @@ function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: Re
       continue
     }
     addAgent(record.hostAgentID, (total) => absorbRecord(total, record))
+    // Only steps that follow an in-range delivered turn of this same agent can be
+    // divided by that agent's turn count.
+    const turn = precedingTurn(turnIndex, record.hostSessionID, record.completedAt)
+    const inTracked = turn !== undefined && inRange(turn.deliveredAt, query) && agentOfTurn(turn) === record.hostAgentID
+    if (inTracked) {
+      trackedByAgent.set(record.hostAgentID, (trackedByAgent.get(record.hostAgentID) ?? 0) + (tokenValue(record) ?? 0))
+    }
+    const modelTokens = tokenValue(record)
     const agentApi = apiByAgent.get(record.hostAgentID) ?? blankApiCostAggregate()
     const frozen = frozenApiCost(record)
     if (frozen) addKnownApiCost(agentApi, frozen)
@@ -769,7 +866,7 @@ function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: Re
     // Per-agent detail, so an agent row can be expanded the way a project row is.
     const detail = detailOf(record.hostAgentID)
     detail.sessions.add(record.hostSessionID)
-    addModel(detail, record.providerID, record.modelID, 1, tokenValue(record) ?? 0)
+    addModel(detail, record.providerID, record.modelID, 1, modelTokens ?? 0, inTracked && modelTokens !== undefined ? modelTokens : undefined)
     detail.lastObservedAt = detail.lastObservedAt === null ? record.completedAt : Math.max(detail.lastObservedAt, record.completedAt)
   }
   let prunedRecords = 0
@@ -788,6 +885,8 @@ function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: Re
       ...blankTotal(),
       cacheHitRate: null,
       sessions: 0,
+      prompts: 0,
+      trackedTokens: 0,
       lastObservedAt: null,
       models: [],
     }
@@ -814,6 +913,8 @@ function summarizeAgentUsage(records: readonly TokenTelemetryRecord[], query: Re
       ...item,
       cacheHitRate: hitRate(item),
       sessions: detail?.sessions.size ?? 0,
+      prompts: promptsByAgent.get(item.agentID) ?? 0,
+      trackedTokens: trackedByAgent.get(item.agentID) ?? 0,
       lastObservedAt: detail?.lastObservedAt ?? null,
       models: detail ? [...detail.models.values()].sort((a, b) => b.observedTokens - a.observedTokens).slice(0, 50) : [],
       apiCosts: finalizeApiCost(apiByAgent.get(item.agentID) ?? blankApiCostAggregate()),
@@ -1172,8 +1273,10 @@ function summarizeSessions(
   // Maps a host project id to the bucket the page shows, so a session row carries
   // the same project as the projects table.
   projectIDOf: (hostProjectID: string | null) => string | null = (hostProjectID) => hostProjectID,
+  turns: readonly TurnRecord[] = [],
 ): QuartermasterReport["sessions"] {
   const windowOf = latestWindows(windows, query)
+  const turnIndex = indexTurns(turns)
   const ranged = records.filter((record) => inRange(record.completedAt, query))
   const included = new Set(ranged.map((record) => record.hostEventID))
   // A compaction or write outside this range still decides which later write is
@@ -1187,6 +1290,12 @@ function summarizeSessions(
   for (const row of archived) {
     if (row.hostSessionID === null || parentOf.has(row.hostSessionID)) continue
     parentOf.set(row.hostSessionID, row.parentSessionID)
+  }
+  // A child with delivered turns but no in-range step keeps its place under its
+  // parent, so its turns land on the root that has usage. A parent with no rows
+  // anywhere still terminates the walk at itself and is dropped below.
+  for (const turn of turns) {
+    if (turn.parentSessionID !== null && !parentOf.has(turn.sessionID)) parentOf.set(turn.sessionID, turn.parentSessionID)
   }
   const rootOf = (sessionID: string): string => {
     let current = sessionID
@@ -1204,6 +1313,8 @@ function summarizeSessions(
     projectID: null,
     agentID: null,
     sessions: 0,
+    prompts: 0,
+    trackedTokens: 0,
     messages: 0,
     records: 0,
     observedTokens: 0,
@@ -1240,6 +1351,9 @@ function summarizeSessions(
   const cacheReadKnown = new Map<string, number>()
   const cacheWriteKnown = new Map<string, number>()
   const cacheBroken = new Set<string>()
+  // Observed tokens per session, but only those completed after its prompt
+  // counting began.
+  const trackedBySession = new Map<string, number>()
   // Agent tokens per root, so a session row can name the agent that did the work.
   const agentTokens = new Map<string, Map<string, number>>()
   for (const record of ranged) {
@@ -1257,6 +1371,10 @@ function summarizeSessions(
     const value = tokenValue(record)
     if (value === undefined || !Number.isSafeInteger(item.observedTokens + value)) item.unknownTokenRecords += 1
     else item.observedTokens += value
+    const turn = precedingTurn(turnIndex, record.hostSessionID, record.completedAt)
+    if (value !== undefined && turn !== undefined && inRange(turn.deliveredAt, query)) {
+      trackedBySession.set(record.hostSessionID, (trackedBySession.get(record.hostSessionID) ?? 0) + value)
+    }
     if (record.hostAgentID) {
       const tally = agentTokens.get(root) ?? new Map<string, number>()
       tally.set(record.hostAgentID, (tally.get(record.hostAgentID) ?? 0) + (value ?? 0))
@@ -1345,9 +1463,30 @@ function summarizeSessions(
     usage.set(root, item)
   }
 
+  // Delivered turns count on the row of their root, including a turn-only child
+  // that never spent a token in range. A turn whose root has no row at all stays
+  // out rather than creating a row with no usage.
+  const promptsByRoot = new Map<string, number>()
+  for (const turn of turns) {
+    if (!inRange(turn.deliveredAt, query)) continue
+    const root = rootOf(turn.sessionID)
+    if (!usage.has(root)) continue
+    promptsByRoot.set(root, (promptsByRoot.get(root) ?? 0) + 1)
+    if (turn.sessionID !== root) {
+      const members = sessions.get(root) ?? new Set<string>()
+      members.add(turn.sessionID)
+      sessions.set(root, members)
+    }
+  }
+
   const items = [...usage.entries()].map(([root, item]) => {
     item.sessions = sessions.get(root)?.size ?? 1
     item.messages = messages.get(root)?.size ?? 0
+    item.prompts = promptsByRoot.get(root) ?? 0
+    item.trackedTokens = 0
+    for (const id of sessions.get(root) ?? []) {
+      item.trackedTokens += trackedBySession.get(id) ?? 0
+    }
     // Name the agent that spent the most tokens in this root; ties keep the first.
     let topAgent: string | null = null
     let topTokens = -1
@@ -1678,6 +1817,7 @@ export async function buildQuartermasterReport(
     }
     compactionLedger?: Pick<CompactionLedger, "list">
     windowLedger?: Pick<WindowLedger, "list">
+    turnLedger?: Pick<TurnLedger, "list">
     budgets: readonly TokenBudgetConfig[] | undefined
     tokenRates: readonly TokenRateConfig[] | undefined
     plans?: Readonly<Record<string, readonly ModelRef[]>>
@@ -1711,7 +1851,7 @@ export async function buildQuartermasterReport(
         rollups: await (deps.tokenLedger.listRollups?.({}) ?? []),
         lifetime: await (deps.tokenLedger.listLifetime?.({}) ?? []),
       }
-  const [allErrors, allClaims, catalog, directUsageRows, allCompaction, allWindows] = await Promise.all([
+  const [allErrors, allClaims, catalog, directUsageRows, allCompaction, allWindows, allTurns] = await Promise.all([
     // Errors follow the token view: every project, so a provider line can carry
     // the retries that belong to it.
     deps.errorLedger.list({ limit: 10_000 }),
@@ -1734,7 +1874,10 @@ export async function buildQuartermasterReport(
         }),
     deps.compactionLedger ? deps.compactionLedger.list() : Promise.resolve([]),
     deps.windowLedger ? deps.windowLedger.list(deps.projectID) : Promise.resolve([]),
+    // Every project: a delivered turn is counted wherever its session lives.
+    deps.turnLedger ? deps.turnLedger.list() : Promise.resolve([] as TurnRecord[]),
   ])
+  const turns = allTurns.filter((turn) => !excluded(turn.projectID))
   const allTokens = ledgerRows.records
   // The ledger stores input+output (its budget definition). Re-base archived
   // rows onto the report definition from their stored category counts.
@@ -2100,7 +2243,7 @@ export async function buildQuartermasterReport(
     // Full history, not the page range: an earlier compaction or write still
     // decides which later write is the cache rebuild. The summary counts only
     // steps inside the range.
-    sessions: summarizeSessions(allTokens.filter((record) => !excluded(record.hostProjectID)), query, catalog, allWindows, allCompaction, archivedUsage, bucketOf),
+    sessions: summarizeSessions(allTokens.filter((record) => !excluded(record.hostProjectID)), query, catalog, allWindows, allCompaction, archivedUsage, bucketOf, turns),
     projects: { complete: false, total: projects.length, apiCosts: finalizeApiCost(projectApiTotal), items: projects },
     dimensions: {
       total: items.length,
@@ -2112,10 +2255,10 @@ export async function buildQuartermasterReport(
     pluginAttribution: summarizePluginUsage(deps.projectID, tokens, allClaims, query, rollups),
     compaction: summarizeCompaction(compaction, query, catalog),
     directUsage: summarizeDirectUsage(direct, directRollups, query),
-    agentAttribution: summarizeAgentUsage(tokens, query, rollups),
+    agentAttribution: summarizeAgentUsage(tokens, query, rollups, turns, allTokens.filter((record) => !excluded(record.hostProjectID))),
     planAttribution: summarizePlanUsage(deps.plans, tokens, query, rollups),
     budgets: evaluateTokenBudgets(deps.budgets, allTokens, now, deps.projectID, { rates: deps.tokenRates, prices }),
-    costs: estimateTokenCosts(tokens, deps.tokenRates, prices),
+    costs: estimateTokenCosts(tokens, deps.tokenRates, prices, { fallbackPrices: catalog?.quotaPrices }),
     ...(apiEquivalent === undefined ? {} : { apiEquivalent }),
     errors: summarizeErrors(errors),
     breakdown: summarizeUsageBreakdown(deps.projectID, tokens, allClaims, rollups),

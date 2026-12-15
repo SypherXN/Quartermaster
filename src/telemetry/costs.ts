@@ -135,10 +135,30 @@ export function estimateTokenCosts(
   records: readonly TokenTelemetryRecord[],
   rates: readonly TokenRateConfig[] = [],
   prices?: PriceTable,
+  options: EstimateTokenCostsOptions = {},
 ) {
   const byKey = new Map(rates.map((rate) => [
     JSON.stringify([rate.providerID, rate.modelID, rate.variant ?? null]), rate,
   ]))
+  const fallbackPrices = options.fallbackPrices
+  const fallbackModels = new Map<string, ApiEquivalentFallbackModel>()
+  const unpricedModels = new Map<string, UnpricedModel>()
+  let fallbackRecords = 0
+  let fallbackTokens = 0
+  let fallbackAmount = 0
+  const noteUnpriced = (record: TokenTelemetryRecord, tokens: number | undefined) => {
+    const providerID = record.providerID ?? null
+    const modelID = record.modelID ?? null
+    const key = JSON.stringify([providerID, modelID])
+    const item = unpricedModels.get(key) ?? {
+      providerID, modelID, reason: (providerID && modelID ? "no-price" : "unknown-model") as UnpricedReason,
+      records: 0, tokens: 0, unknownTokenRecords: 0,
+    }
+    item.records += 1
+    if (tokens === undefined) item.unknownTokenRecords += 1
+    else item.tokens += tokens
+    unpricedModels.set(key, item)
+  }
   const byCurrency = new Map<string, TokenCostCurrencySummary>()
   const usedRates = new Map<string, Set<string>>()
   const sources = new Map<string, Set<"config" | "catalog">>()
@@ -150,13 +170,17 @@ export function estimateTokenCosts(
   let cacheUnpricedRecords = 0
   const hostReported = hostReportedCost(records)
 
+  let currentRecord: TokenTelemetryRecord | undefined
   const addUnpriced = (tokens?: number) => {
     unpricedRecords += 1
-    if (tokens === undefined || !Number.isSafeInteger(unpricedTokens + tokens)) unknownTokenRecords += 1
+    const counted = tokens !== undefined && Number.isSafeInteger(unpricedTokens + tokens)
+    if (!counted) unknownTokenRecords += 1
     else unpricedTokens += tokens
+    if (currentRecord) noteUnpriced(currentRecord, counted ? tokens : undefined)
   }
 
   for (const record of records) {
+    currentRecord = record
     const counts = record.counts
     if (!counts || !Number.isSafeInteger(counts.input) || counts.input < 0 ||
       !Number.isSafeInteger(counts.output) || counts.output < 0 ||
@@ -174,6 +198,32 @@ export function estimateTokenCosts(
       : selectPrice(prices?.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
     const terms = rate ?? catalog
     if (!terms) {
+      // No direct price: an API-equivalent estimate is kept apart from the plan
+      // cost so it is never summed into the catalog/config amounts.
+      const fallback = fallbackPrices && record.providerID && record.modelID
+        ? selectPrice(fallbackPrices.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
+        : undefined
+      if (fallback) {
+        const amount = (counts.input * fallback.input + counts.output * fallback.output +
+          counts.cacheRead * (fallback.cacheReadKnown === false ? 0 : fallback.cacheRead) +
+          counts.cacheWrite * (fallback.cacheWriteKnown === false ? 0 : fallback.cacheWrite)) / 1_000_000
+        if (Number.isFinite(amount) && Number.isFinite(fallbackAmount + amount) &&
+          Number.isSafeInteger(fallbackTokens + tokens)) {
+          fallbackRecords += 1
+          fallbackTokens += tokens
+          fallbackAmount += amount
+          const key = JSON.stringify([record.providerID, record.modelID])
+          const model = fallbackModels.get(key) ?? {
+            providerID: record.providerID!, modelID: record.modelID!, source: "api-equivalent" as const,
+            reason: "subscription" as const, currency: "USD" as const, records: 0, tokens: 0, estimatedAmount: 0,
+          }
+          model.records += 1
+          model.tokens += tokens
+          model.estimatedAmount += amount
+          fallbackModels.set(key, model)
+          continue
+        }
+      }
       addUnpriced(tokens)
       continue
     }
@@ -236,23 +286,69 @@ export function estimateTokenCosts(
     unpricedRecords,
     unpricedTokens,
     // Percentage of known input+output tokens only; unknown counts stay separate.
-    unpricedTokenPercentage: pricedTokens + unpricedTokens > 0
-      ? 100 * (unpricedTokens / (pricedTokens + unpricedTokens)) : null,
+    // Fallback-estimated tokens count as covered, but stay outside pricedTokens.
+    unpricedTokenPercentage: pricedTokens + fallbackTokens + unpricedTokens > 0
+      ? 100 * (unpricedTokens / (pricedTokens + fallbackTokens + unpricedTokens)) : null,
     unknownTokenRecords,
     // Priced records that used at least one cache dimension without a rate.
     cacheUnpricedRecords,
     currencies: [...byCurrency.values()].sort((a, b) => a.currency.localeCompare(b.currency)),
     // The host's own USD total. Not added to the catalog estimate or to budgets.
     hostReported,
+    // Records neither priced directly nor by fallback, per model with a reason.
+    unpricedModels: [...unpricedModels.values()].sort(compareUsage),
+    // Present only when fallback prices were offered. Never part of `currencies`.
+    ...(fallbackPrices === undefined ? {} : {
+      apiEquivalentFallback: {
+        basis: "api-equivalent-not-plan-cost" as const,
+        currency: "USD" as const,
+        pricedRecords: fallbackRecords,
+        pricedTokens: fallbackTokens,
+        estimatedAmount: fallbackAmount,
+        models: [...fallbackModels.values()].sort(compareUsage),
+      },
+    }),
   }
 }
+
+export interface EstimateTokenCostsOptions {
+  // API-equivalent prices consulted only when config and the direct catalog have none.
+  fallbackPrices?: PriceTable
+}
+
+export type UnpricedReason = "no-price" | "unknown-model"
+
+export interface UnpricedModel {
+  providerID: string | null
+  modelID: string | null
+  reason: UnpricedReason
+  records: number
+  tokens: number
+  unknownTokenRecords: number
+}
+
+export interface ApiEquivalentFallbackModel {
+  providerID: string
+  modelID: string
+  source: "api-equivalent"
+  // No per-token plan price exists; the amount is a list-price equivalent.
+  reason: "subscription"
+  currency: "USD"
+  records: number
+  tokens: number
+  estimatedAmount: number
+}
+
+const compareUsage = (a: { tokens: number; providerID: string | null; modelID: string | null },
+  b: { tokens: number; providerID: string | null; modelID: string | null }) =>
+  b.tokens - a.tokens || `${a.providerID}/${a.modelID}`.localeCompare(`${b.providerID}/${b.modelID}`)
 
 export interface ApiComponentCost extends ComponentCost {
   cacheUnpricedRecords: number
   partialRecords: number
 }
 
-export type ApiEquivalentCosts = ReturnType<typeof estimateTokenCosts> & {
+export type ApiEquivalentCosts = Omit<ReturnType<typeof estimateTokenCosts>, "unpricedModels" | "apiEquivalentFallback"> & {
   pricing: "recorded-api-price"
   scope: "retained-raw-records" | "selected-range-with-older-cumulative"
   partialRecords: number

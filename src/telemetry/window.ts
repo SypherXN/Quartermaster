@@ -18,6 +18,10 @@ export interface WindowRecord extends WindowCounts {
   projectID: string | null
   sessionID: string
   observedAt: number
+  prompts?: number
+  // When prompt counting first started for this session. Tokens completed
+  // before it cannot be paired with a prompt count.
+  promptsSince?: number
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -80,6 +84,15 @@ export function projectWindow(messages: readonly unknown[]): WindowCounts {
   return buckets
 }
 
+// Number of user prompts ("turns") present in the message list.
+export function countPrompts(messages: readonly unknown[]): number {
+  let count = 0
+  for (const message of messages) {
+    if (isObject(message) && message.type === "user") count += 1
+  }
+  return count
+}
+
 export function windowHasText(counts: WindowCounts) {
   return counts.user + counts.assistant + counts.tool + counts.other > 0
 }
@@ -102,7 +115,13 @@ function asRecord(value: unknown): WindowRecord | undefined {
   if (!whole(assistant)) return undefined
   if (!whole(tool)) return undefined
   if (!whole(other)) return undefined
-  return { projectID: projectID ?? null, sessionID, observedAt, user, assistant, tool, other }
+  const prompts = whole(item.prompts) ? item.prompts : undefined
+  const promptsSince = whole(item.promptsSince) ? item.promptsSince : undefined
+  return {
+    projectID: projectID ?? null, sessionID, observedAt, user, assistant, tool, other,
+    ...(prompts ? { prompts } : {}),
+    ...(promptsSince === undefined ? {} : { promptsSince }),
+  }
 }
 
 async function scanAll(storage: StorageDomain) {
@@ -130,7 +149,20 @@ export class WindowLedger {
     const stored = asRecord(record)
     if (!stored) return Promise.reject(new TypeError("Invalid window record"))
     const write = this.pending.catch(() => {}).then(async () => {
-      await this.storage.set(keyFor(stored.sessionID), stored as unknown as Schema.Json)
+      // ctx.session.context is the current request window and compaction drops
+      // older messages, so the count can shrink; keep the high-water mark.
+      const existing = asRecord(await this.storage.get(keyFor(stored.sessionID)))
+      const { prompts: incomingPrompts, promptsSince: _incoming, ...base } = stored
+      const prompts = Math.max(existing?.prompts ?? 0, incomingPrompts ?? 0)
+      // Stamp the start once, when the row has none and the caller has begun
+      // counting; later ingests keep the stored stamp.
+      const promptsSince = existing?.promptsSince ?? (incomingPrompts === undefined ? undefined : this.now())
+      const next: WindowRecord = {
+        ...base,
+        ...(prompts > 0 ? { prompts } : {}),
+        ...(promptsSince === undefined ? {} : { promptsSince }),
+      }
+      await this.storage.set(keyFor(stored.sessionID), next as unknown as Schema.Json)
       await this.prune(stored.projectID)
     })
     this.pending = write

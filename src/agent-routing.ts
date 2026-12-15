@@ -13,9 +13,9 @@ import {
 import {
   buildQuotaEligibility, quotaClocks, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
 } from "./eligibility.ts"
-import { classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
+import { classifyAssistantQuotaText, classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
 import { applyLocalHealth, LocalHealth } from "./local-health.ts"
-import { laterDeadline, parseRateLimitHeaders, RateLimitObservations, statedResetFromError } from "./rate-limit.ts"
+import { laterDeadline, MAX_STATED_TEXT_RESET_MS, parseRateLimitHeaders, RateLimitObservations, statedResetFromError, statedResetFromText } from "./rate-limit.ts"
 import { bucketMembers, RateLimitProbes, type ProbeOutcome } from "./rate-limit-probe.ts"
 import { bindExclusive, ExclusiveLeases } from "./exclusive.ts"
 import { explainSelection, type SelectionExplanation } from "./explain.ts"
@@ -58,6 +58,9 @@ function modelRef(model: { providerID: string; id: string; variant?: string }): 
     ...(model.variant === undefined ? {} : { variant: model.variant }),
   }
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 
 /**
  * Weighted-strategy weight: softened headroom, boosted while the provider is
@@ -537,6 +540,8 @@ export async function registerAgentRouting(
   let retryHook: { dispose: () => Promise<void> } | undefined
   let httpResponseHook: { dispose: () => Promise<void> } | undefined
   const requestKinds = new Map<string, { kind: string; agent: string; model: ModelRef; observedAt: number }>()
+  const stepModels = new Map<string, { model: ModelRef; agent?: string }>()
+  const quotaTextTurns = new Map<string, Map<string, ModelRef>>()
   const attemptedModels = new Map<string, Set<string>>()
   const lastPrimaryModels = new Map<string, { agent: string; model: ModelRef }>()
   // In-memory only: category stickiness is a routing preference, not durable state.
@@ -1056,6 +1061,58 @@ export async function registerAgentRouting(
 
   // Validate automatic ownership/availability before acquiring an exclusive request lease.
   const exclusiveGate = await bindExclusive(ctx, leases, config.exclusiveModels, async () => {}, async (step, event) => {
+    const record = event as { type?: unknown; created?: unknown; data?: unknown }
+    const data = isRecord(record.data) ? record.data : undefined
+    if (record.type === "session.step.started") {
+      const sessionID = data?.sessionID
+      const messageID = data?.assistantMessageID
+      const rawModel = data?.model
+      if (typeof sessionID === "string" && typeof messageID === "string" && isRecord(rawModel) &&
+        rawModel.providerID === "google-agy-acp" && typeof rawModel.id === "string") {
+        stepModels.set(`${sessionID}\u0000${messageID}`, {
+          model: {
+            providerID: rawModel.providerID,
+            modelID: rawModel.id,
+            ...(typeof rawModel.variant === "string" ? { variant: rawModel.variant } : {}),
+          },
+          ...(typeof data?.agent === "string" ? { agent: data.agent } : {}),
+        })
+        if (stepModels.size > 256) stepModels.delete(stepModels.keys().next().value!)
+      }
+      return
+    }
+    if (record.type === "session.text.ended") {
+      const sessionID = data?.sessionID
+      const messageID = data?.assistantMessageID
+      const text = data?.text
+      if (typeof sessionID === "string" && sessionID.length > 0 && typeof text === "string") {
+        const stepModel = typeof messageID === "string" ? stepModels.get(`${sessionID}\u0000${messageID}`) : undefined
+        const model = stepModel?.model ?? requestKinds.get(sessionID)?.model
+        const report = model ? classifyAssistantQuotaText(model.providerID, model.modelID, text) : undefined
+        if (report && model) {
+          const turn = quotaTextTurns.get(sessionID) ?? new Map<string, ModelRef>()
+          turn.set(modelKey(model), model)
+          quotaTextTurns.set(sessionID, turn)
+          try {
+            const now = Date.now()
+            const created = record.created
+            const occurredAt = typeof created === "number" && Number.isFinite(created) && created >= 0 && created <= now
+              ? created : now
+            const deadline = statedResetFromText(text, occurredAt)
+            const cappedDeadline = deadline === undefined
+              ? undefined : Math.min(deadline, now + MAX_STATED_TEXT_RESET_MS)
+            if (cappedDeadline !== undefined) rateLimits.recordStatedReset(model, cappedDeadline, now)
+            if (failures.reportFailure(report, occurredAt, cappedDeadline)) {
+              await persistCooldowns()
+              await applyCurrent()
+            }
+          } catch {
+            console.warn("[quartermaster] quota-text cooldown observation failed")
+          }
+        }
+      }
+      return
+    }
     const terminal = event as { type?: unknown; created?: unknown; data?: { error?: unknown } }
     if (terminal.type === "session.execution.failed" || terminal.type === "session.compaction.failed") {
       try {
@@ -1097,11 +1154,13 @@ export async function registerAgentRouting(
         console.warn("[quartermaster] terminal failure observation failed")
       }
     }
+    const quotaText = quotaTextTurns.get(step.sessionID)
     // A finished turn is the strongest evidence a bucket recovered: it carries the agent loop,
     // tools and session the provider gates on, which a bare probe does not.
     if (terminal.type === "session.execution.succeeded") {
       const last = lastPrimaryModels.get(step.sessionID)
-      if (last && failures.clear(last.model.providerID, last.model.modelID)) {
+      const reported = last !== undefined && quotaText?.has(modelKey(last.model)) === true
+      if (last && !reported && failures.clear(last.model.providerID, last.model.modelID)) {
         await persistCooldowns()
         await applyCurrent()
       }
@@ -1126,6 +1185,9 @@ export async function registerAgentRouting(
       requestKinds.delete(step.sessionID)
       attemptedModels.delete(step.sessionID)
       latestRequestKinds.delete(step.sessionID)
+      quotaTextTurns.delete(step.sessionID)
+      const prefix = `${step.sessionID}\u0000`
+      for (const key of stepModels.keys()) if (key.startsWith(prefix)) stepModels.delete(key)
     }
     if (step.kind === "delete") {
       compactionRecovery.delete(step.sessionID)
@@ -1147,6 +1209,19 @@ export async function registerAgentRouting(
         }
       } catch {
         console.warn("[quartermaster] compaction fallback assignment unavailable; no work replayed")
+      }
+    }
+    if (quotaText && step.kind === "finish" && !running.has(step.sessionID) && ctx.session?.get) {
+      try {
+        const view = sessionView(await ctx.session.get({ sessionID: step.sessionID } as never))
+        const current = view.model
+        if (current && view.agent && Object.hasOwn(config.agents, view.agent) &&
+          [...quotaText.values()].some((model) => sameSessionModel(model, current))) {
+          leases.finish(step.sessionID)
+          await assignPrompt(step.sessionID)
+        }
+      } catch {
+        console.warn("[quartermaster] quota-text fallback assignment unavailable")
       }
     }
   })
@@ -1337,6 +1412,8 @@ export async function registerAgentRouting(
       attemptedModels.clear()
       lastPrimaryModels.clear()
       stickyModels.clear()
+      stepModels.clear()
+      quotaTextTurns.clear()
       await runningHook?.dispose()
       await retryHook?.dispose()
       await promptHook?.dispose()

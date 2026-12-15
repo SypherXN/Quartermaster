@@ -16,10 +16,10 @@ const faultOnly = process.argv.includes("--failed-switch-only")
 const ownershipOnly = process.argv.includes("--ownership-only")
 const lifecycleOnly = process.argv.includes("--lifecycle-only")
 const onlyCase = process.argv.find((arg) => arg.startsWith("--case="))?.slice(7)
-assert.ok(!onlyCase || ["source", "queued", "queuedSafety", "failedSwitch", "ownership", "cancellation", "toolChild", "lifecycle", "routingProof"].includes(onlyCase), "Unknown verification case")
+assert.ok(!onlyCase || ["source", "queued", "queuedSafety", "failedSwitch", "ownership", "cancellation", "toolChild", "lifecycle", "routingProof", "turnDelivery"].includes(onlyCase), "Unknown verification case")
 const routingProof = onlyCase === "routingProof"
 assert.ok([faultOnly, ownershipOnly, lifecycleOnly].filter(Boolean).length <= 1, "Choose one verification mode")
-const child = spawn(process.execPath, ["scripts/prepare-managed-host-fixture.mjs", ...(faultOnly ? ["--fail-switch"] : []), ...(routingProof ? ["--routing-proof"] : []), ...(pluginArg ? [pluginArg] : [])], { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] })
+const child = spawn(process.execPath, ["scripts/prepare-managed-host-fixture.mjs", ...(faultOnly ? ["--fail-switch"] : []), ...(routingProof ? ["--routing-proof"] : []), ...(onlyCase === "turnDelivery" ? ["--turn-delivery"] : []), ...(pluginArg ? [pluginArg] : [])], { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] })
 let fixture
 const proof = { host, cases: {}, sessions: [], startedAt: new Date().toISOString(), faultInjection: faultOnly ? "Fixture adapter throws once at switchModel; not a native host rejection" : null }
 function api(method, path, body, allowFailure = false, directory = fixture.directory) {
@@ -76,7 +76,8 @@ try {
   proof.fixture = fixture
   if (pluginArg) assert.equal(fixture.pluginRoot, resolve(pluginArg.slice(14)))
   proof.info = api("get", "/api/info")
-  proof.reviewer = api("post", "/api/rpc/opencode-permission-reviewer/status", { input: {} }).output
+  // The reviewer plugin is not loaded in the turnDelivery fixture, so its RPC does not exist there.
+  if (onlyCase !== "turnDelivery") proof.reviewer = api("post", "/api/rpc/opencode-permission-reviewer/status", { input: {} }).output
   if (onlyCase === "source") await record("source", async () => {
     const id = session("qm-managed-test"), report = diagnose(id)
     assert.equal(report.runtime.processID, proof.info.pid)
@@ -347,6 +348,81 @@ try {
       }
     }
     return { id, child: childSession, report, requests, later }
+  })
+  // Spike: one root prompt; the built-in subagent tool is invoked twice for one reused child (two child prompts = two turns).
+  if (onlyCase === "turnDelivery") await record("turnDelivery", async () => {
+    // Baseline first: this host may carry earlier runs' data, so assert deltas.
+    const created = api("post", "/api/session", { title: "Quartermaster turn delivery spike", location: { directory: fixture.directory } })
+    const id = (created.data ?? created).id
+    proof.sessions.push(id)
+    api("post", `/api/session/${id}/agent`, { agent: "qm-managed-delegator" })
+    api("post", `/api/session/${id}/model`, { model: { providerID: fixture.providers.initial, id: "composer" } })
+    // Baseline after the location is registered (creating its first session does
+    // that) but before any prompt, so equal-name agents from earlier runs cancel.
+    // A cold location answers 400 until its plugin instance finishes starting, so
+    // this read-only call retries briefly instead of treating that as a failure.
+    const baselineReport = async () => {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const result = api("post", "/api/rpc/quartermaster/report", { input: { refresh: true } }, true)
+        if (result.status === 0) return JSON.parse(result.stdout).output
+        await delay(200)
+      }
+      throw Error("Quartermaster report RPC did not become ready")
+    }
+    const agentRows = (report) => new Map(report.agentAttribution.dimensions.items.map((item) => [item.agentID, item]))
+    const baseline = agentRows(await baselineReport())
+    prompt(id, "qm-managed-delegate")
+    await idle(id)
+    await delay(1_000) // Let trailing events reach the probe.
+    const lines = (await readFile(fixture.probeFile, "utf8")).split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+    const children = api("get", `/api/session?parentID=${id}&directory=${encodeURIComponent(fixture.directory)}`).data
+    const seen = await trace()
+    const delegations = seen.requests.filter((r) => r.delegation).map((r) => r.delegation)
+    const childSessions = children.filter((s) => s.parentID === id)
+    const childDetail = childSessions.map((s) => api("get", `/api/session/${s.id}`).data)
+    const hooks = lines.filter((l) => l.source === "prompt-hook")
+    const childID = childSessions[0]?.id
+    const rootHooks = hooks.filter((l) => l.sessionID === id), childHooks = hooks.filter((l) => l.sessionID === childID)
+    const childSteps = lines.filter((l) => l.source === "context-hook" && l.sessionID === childID)
+    proof.turnDeliveryObservation = { id, childSessions, childDetail, delegations, hooks, childSteps, events: lines.filter((l) => l.source === "event"), childRequests: seen.requests.filter((r) => /^qm-managed-child-/.test(r.marker ?? "")) }
+    assert.equal(childSessions.length, 1, "second delegation must reuse the first child session; delegation evidence: " + JSON.stringify(delegations))
+    assert.equal(childSessions[0].agent, "qm-managed-child")
+    assert.equal(rootHooks.length, 1, "exactly one root prompt delivery")
+    assert.equal(childHooks.length, 2, "two child prompts = two deliveries")
+    assert.equal(new Set(childHooks.map((h) => h.messageID)).size, 2, "delivery message IDs must be unique")
+    // Host inbox events cover every item type; the prompt hook sees only the user prompts.
+    const inbox = (type, sessionID) => lines.filter((l) => l.source === "event" && l.type === type && l.data?.sessionID === sessionID)
+    const enqueued = inbox("session.inbox.enqueued", childID), delivered = inbox("session.inbox.delivered", childID)
+    const rootEnqueued = inbox("session.inbox.enqueued", id), rootDelivered = inbox("session.inbox.delivered", id)
+    const stepsStarted = lines.filter((l) => l.source === "event" && l.type === "session.step.started" && l.data?.sessionID === childID)
+    const executions = lines.filter((l) => l.source === "event" && l.type === "session.execution.started" && l.data?.sessionID === childID)
+    assert.deepEqual(enqueued.map((e) => e.data.item.type), ["user", "user"], "both child prompts enqueue as user items")
+    assert.deepEqual(delivered.map((e) => e.data.inboxID), enqueued.map((e) => e.data.inboxID), "each delivery maps to exactly one enqueue, in order; none for tool iteration")
+    assert.deepEqual(childHooks.map((h) => h.messageID), enqueued.map((e) => e.data.inboxID), "prompt hook messageID equals inboxID")
+    assert.ok(stepsStarted.length >= 2, "child ran a tool iteration, so more steps than a single call")
+    assert.ok(rootEnqueued.some((e) => e.data.item.type === "synthetic") && rootDelivered.length === rootEnqueued.length, "background-result notices are synthetic inbox items delivered to the root")
+    const createdChild = lines.find((l) => l.type === "session.created" && l.data?.sessionID === childID)
+    proof.turnDeliveryObservation.summary = {
+      childID, parentID: childDetail[0].parentID, agent: childDetail[0].agent, projectID: createdChild?.data?.projectID,
+      childPromptHooks: childHooks.map((h) => ({ messageID: h.messageID, delivery: h.delivery, at: h.at })),
+      childEnqueuedTypes: enqueued.map((e) => e.data.item.type), childDeliveredAtCreated: delivered.map((e) => e.created),
+      childStepStartedCreated: stepsStarted.map((e) => e.created), childExecutionsStarted: executions.length, childContextHooks: childSteps.length,
+      rootEnqueuedTypes: rootEnqueued.map((e) => e.data.item.type), rootPromptHooks: rootHooks.length,
+    }
+    // The real Quartermaster report RPC must agree with the host events: turns, not executions.
+    const report = await baselineReport()
+    const agents = agentRows(report)
+    const delta = (agentID, field) => (agents.get(agentID)?.[field] ?? 0) - (baseline.get(agentID)?.[field] ?? 0)
+    proof.turnDeliveryObservation.report = {
+      status: report.status,
+      baseline: [...baseline.values()].map(({ agentID, prompts, trackedTokens }) => ({ agentID, prompts, trackedTokens })),
+      agents: [...agents.values()].map(({ agentID, prompts, trackedTokens, observedTokens, sessions }) => ({ agentID, prompts, trackedTokens, observedTokens, sessions })),
+      delta: { delegatorPrompts: delta("qm-managed-delegator", "prompts"), childPrompts: delta("qm-managed-child", "prompts"), childTrackedTokens: delta("qm-managed-child", "trackedTokens") },
+    }
+    assert.equal(proof.turnDeliveryObservation.report.delta.delegatorPrompts, 1, "root agent: one delivered user turn")
+    assert.equal(proof.turnDeliveryObservation.report.delta.childPrompts, 2, "reused child: two delivered turns in one execution")
+    assert.ok(proof.turnDeliveryObservation.report.delta.childTrackedTokens > 0, "child steps after its turns must be tracked")
+    return proof.turnDeliveryObservation
   })
   if (routingProof) await record("routingProof", () => runRoutingProof({ fixture, proof, api, trace, control, diagnose, session, prompt, idle, until }))
 } finally {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { laterDeadline, parseRateLimitHeaders, RateLimitObservations, statedResetFromError } from "../src/rate-limit.ts"
+import { laterDeadline, MAX_STATED_TEXT_RESET_MS, parseRateLimitHeaders, RateLimitObservations, statedResetFromError, statedResetFromText } from "../src/rate-limit.ts"
 
 const headers = (values: Record<string, string>) => ({
   get: (name: string) => values[name.toLowerCase()] ?? null,
@@ -82,6 +82,26 @@ test("a provider-requested wait becomes a cooldown deadline", () => {
   assert.equal(statedResetFromError({ retryAfterMs: "3600" }, now), undefined)
   assert.equal(statedResetFromError({}, now), undefined)
   assert.equal(statedResetFromError(undefined, now), undefined)
+})
+
+test("a prose reset duration becomes a cooldown deadline", () => {
+  const text = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 117h4m18s."
+  assert.equal(statedResetFromText(text, now), now + ((117 * 3_600 + 4 * 60 + 18) * 1_000))
+  assert.equal(statedResetFromText("resets in 45s", now), now + 45_000)
+  assert.equal(statedResetFromText("Resets in 2h1m", now), now + 2 * 3_600_000 + 60_000)
+  // Only compact NhNmNs forms are accepted; prose units must not match as minutes/days.
+  assert.equal(statedResetFromText("Resets in 3 months", now), undefined)
+  assert.equal(statedResetFromText("Resets in 5 days", now), undefined)
+  assert.equal(statedResetFromText("Resets in 2h 1m", now), undefined)
+  // A huge duration is capped at 30 days.
+  assert.equal(statedResetFromText("Resets in 99999999999h", now), now + MAX_STATED_TEXT_RESET_MS)
+  assert.equal(MAX_STATED_TEXT_RESET_MS, 30 * 24 * 60 * 60_000)
+  assert.equal(statedResetFromText("no reset stated", now), undefined)
+  assert.equal(statedResetFromText("Resets in 0s", now), undefined)
+  assert.equal(statedResetFromText("Resets in soon", now), undefined)
+  assert.equal(statedResetFromText(undefined as never, now), undefined)
+  assert.equal(statedResetFromText(`Resets in 10s ${"x".repeat(2_100)}`, now), now + 10_000)
+  assert.equal(statedResetFromText(`${"x".repeat(2_100)} Resets in 10s`, now), undefined)
 })
 
 test("the later of two deadlines wins and an absent one is ignored", () => {

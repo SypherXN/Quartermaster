@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { classifyRetryFailure, FailureCooldowns } from "../src/failures.ts"
+import { ASSISTANT_QUOTA_TEXT_MAX_CHARS, classifyAssistantQuotaText, classifyRetryFailure, FailureCooldowns, MAX_PERSISTED_COOLDOWN_MS } from "../src/failures.ts"
 import { modelKey, selectModel } from "../src/select.ts"
 import type { ModelRef } from "../src/config.ts"
 
@@ -74,6 +74,61 @@ test("Claude's plain five-hour limit cools Sonnet and selects another provider",
   assert.equal(classifyRetryFailure({ message }, "other", "model").report, undefined)
   assert.equal(classifyRetryFailure({ message: "Discuss the 5-hour limit" }, "claude-agent", "sonnet").report, undefined)
   assert.equal(classifyRetryFailure({ type: "provider.auth", message }, "claude-agent", "sonnet").fallback, false)
+})
+
+test("Antigravity quota text cools its Gemini model only and stays provider-gated", () => {
+  const text = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 117h4m18s."
+  assert.deepEqual(classifyAssistantQuotaText("google-agy-acp", "gemini-4-neon", text), {
+    providerID: "google-agy-acp", modelID: "gemini-4-neon", classification: "temporary-rate-limit",
+  })
+  assert.deepEqual(classifyAssistantQuotaText("google-agy-acp", "gemini-4-neon", "  ⚠️ Individual quota reached."), {
+    providerID: "google-agy-acp", modelID: "gemini-4-neon", classification: "temporary-rate-limit",
+  })
+  assert.equal(
+    classifyAssistantQuotaText("google-agy-acp", "gemini-4-neon", 'The log said "Individual quota reached." as a quote.'),
+    undefined,
+    "a quoted mention in mid-text must not match",
+  )
+  assert.equal(classifyAssistantQuotaText("openai", "gemini-4-neon", text), undefined)
+  assert.equal(classifyAssistantQuotaText("google-agy-acp", "gemini-4-neon", "Something else"), undefined)
+  assert.equal(
+    classifyAssistantQuotaText("google-agy-acp", "gemini-4-neon", `${text}${"x".repeat(ASSISTANT_QUOTA_TEXT_MAX_CHARS)}`),
+    undefined,
+    "only short text is inspected",
+  )
+  const decision = classifyRetryFailure({ message: text }, "google-agy-acp", "gemini-4-neon")
+  assert.equal(decision.fallback, true)
+  assert.deepEqual(decision.report, {
+    providerID: "google-agy-acp", modelID: "gemini-4-neon", classification: "temporary-rate-limit",
+  })
+  assert.equal(classifyRetryFailure({ message: text }, "other", "gemini-4-neon").report, undefined)
+
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon" }
+  const backup: ModelRef = { providerID: "provider-b", modelID: "backup" }
+  const models = [gemini, backup]
+  const available = new Map(models.map((model) => [modelKey(model), { status: "available" as const }]))
+  const failures = new FailureCooldowns(60_000)
+  const deadline = 1_000 + 117 * 3_600_000
+  failures.reportFailure({ providerID: "google-agy-acp", modelID: "gemini-4-neon", classification: "temporary-rate-limit" }, 1_000, deadline)
+  const selection = selectModel(models, models, failures.apply(available, models, 1_001), 1_001)
+  assert.equal(selection.status, "selected")
+  if (selection.status === "selected") assert.deepEqual(selection.model, backup)
+  assert.equal(failures.apply(available, models, deadline - 1).get(modelKey(gemini))?.cooldownUntil, deadline)
+
+  // A success on another model clears only its own cooldown, not Gemini's.
+  failures.reportFailure({ providerID: "provider-b", modelID: "backup", classification: "temporary-rate-limit" }, 1_000, deadline)
+  assert.equal(failures.reportSuccess({ providerID: "provider-b", scope: "model", modelID: "backup" }), true)
+  assert.equal(failures.apply(available, models, 1_001).get(modelKey(backup))?.cooldownUntil, undefined)
+  assert.equal(failures.apply(available, models, 1_001).get(modelKey(gemini))?.cooldownUntil, deadline)
+
+  // A corrupt persisted deadline is clamped instead of disabling the model forever.
+  const restored = new FailureCooldowns(60_000)
+  restored.restore([{ providerID: "a", modelID: "primary", until: 1e17 }], 1_000)
+  assert.equal(
+    restored.apply(eligible, registry, 1_001).get(modelKey(primary))?.cooldownUntil,
+    1_000 + MAX_PERSISTED_COOLDOWN_MS,
+  )
+  assert.equal(MAX_PERSISTED_COOLDOWN_MS, 30 * 86_400_000)
 })
 
 test("model and provider outages affect only their scopes", () => {

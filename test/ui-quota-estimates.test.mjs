@@ -1175,7 +1175,8 @@ test("row expansion, chart keyboard readout and accessible labels survive a repa
 test("quota tabs, the Usage pane and routing annotations are unchanged", async () => {
   const page = await readPage()
   const tabIDs = [...page.matchAll(/id="quota-tab-([a-z]+)"/g)].map(match => match[1])
-  assert.deepEqual(tabIDs, ["usage", "estimates", "efficiency"], "three quota tabs in order")
+  assert.deepEqual(tabIDs, ["usage", "estimates", "efficiency", "windowusage"], "four quota tabs in order")
+  assert.match(page, /id="quota-panel-windowusage" role="tabpanel" aria-labelledby="quota-tab-windowusage" tabindex="-1" hidden/)
   assert.match(page, /id="quota-tab-usage" aria-selected="true" aria-controls="quota-panel-usage" tabindex="0"/)
   assert.match(page, /id="quota-tab-estimates" aria-selected="false" aria-controls="quota-panel-estimates" tabindex="-1"/)
   assert.match(page, /id="quota-tab-efficiency" aria-selected="false" aria-controls="quota-panel-efficiency" tabindex="-1"/)

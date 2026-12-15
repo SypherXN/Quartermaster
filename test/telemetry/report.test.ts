@@ -10,6 +10,7 @@ import { TokenLedger } from "../../src/telemetry/ledger.ts"
 import { buildQuartermasterReport } from "../../src/telemetry/report.ts"
 import { sessionKey } from "../../src/telemetry/session-key.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
+import type { TurnRecord } from "../../src/telemetry/turns.ts"
 import { cachedReport, writeReportCache } from "../../src/telemetry/report-cache.ts"
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
@@ -114,6 +115,10 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
     pricedRecords: 2, pricedTokens: 24, unpricedRecords: 2, unpricedTokens: 905, unknownTokenRecords: 1,
     unpricedTokenPercentage: 97.41657696447793,
     cacheUnpricedRecords: 0, hostReported: { currency: "USD", amount: null, records: 0, missingRecords: 4 },
+    unpricedModels: [
+      { providerID: "provider-b", modelID: "model-b", reason: "no-price", records: 1, tokens: 905, unknownTokenRecords: 0 },
+      { providerID: null, modelID: null, reason: "unknown-model", records: 1, tokens: 0, unknownTokenRecords: 1 },
+    ],
     currencies: [{
       currency: "USD", estimatedAmount: 0.000022, pricedRecords: 2, pricedTokens: 24, source: "config",
       estimatedCacheReadSavings: 0, cacheSavingsRecords: 0,
@@ -140,7 +145,7 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
   assert.deepEqual(page.agentAttribution.dimensions.items, [{
     agentID: "reviewer", evidence: "exact-assistant-message", records: 2,
     observedTokens: 24, unknownTokenRecords: 0, ...counted, apiCosts: null,
-    sessions: 2, lastObservedAt: 925,
+    sessions: 2, prompts: 0, trackedTokens: 0, lastObservedAt: 925,
     models: [{ providerID: "provider-a", modelID: "model-a", records: 2, observedTokens: 24 }],
   }])
   assert.equal(page.agentAttribution.unknownRecords, 2)
@@ -172,6 +177,196 @@ test("report is project-scoped, bounded, unknown-aware, and rereads ledgers", as
   const projectB = await buildQuartermasterReport({ ...deps, projectID: "project-b" }, { limit: 2, offset: 0 }, false)
   assert.deepEqual(projectB.totals, next.totals)
 })
+
+const turn = (sessionID: string, inboxID: string, deliveredAt: number, agentID: string | null, parentSessionID: string | null = null, projectID = "project-a"): TurnRecord =>
+  ({ sessionID, inboxID, deliveredAt, agentID, parentSessionID, projectID })
+
+test("sessions and agentAttribution count delivered turns; trackedTokens follow the latest preceding in-range turn", async () => {
+  type Row = (id: string, sessionID: string, parent: string | null, at: number, agent?: string) => TokenTelemetryRecord
+  const row: Row = (id, sessionID, parent, at, agent = "build") => ({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: sessionID, hostMessageID: `message-${id}`, hostProjectID: "project-a",
+    parentSessionID: parent, hostAgentID: agent, providerID: "provider-a", modelID: "model-a", variant: null,
+    completedAt: at, counts: { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  })
+  // Root: one step before its first turn (100 < 150) and one after. Child (reused): two turns, one step after.
+  const records = [
+    row("r-old", "session-root", null, 100),
+    row("r-new", "session-root", null, 200),
+    row("c-new", "session-child", "session-root", 200),
+  ]
+  const turns = [
+    turn("session-root", "i1", 150, "build"), turn("session-root", "i2", 160, "build"), turn("session-root", "i3", 170, "build"),
+    turn("session-child", "c1", 150, "build", "session-root"), turn("session-child", "c2", 160, "build", "session-root"),
+  ]
+  const win = (sessionID: string, prompts?: number, promptsSince?: number) => ({
+    projectID: "project-a", sessionID, observedAt: 250, user: 1, assistant: 1, tool: 1, other: 1,
+    ...(prompts === undefined ? {} : { prompts }),
+    ...(promptsSince === undefined ? {} : { promptsSince }),
+  })
+  const build = (turnRows: TurnRecord[] | undefined, windows: ReturnType<typeof win>[] = []) => buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => records, listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    windowLedger: { list: async () => windows },
+    ...(turnRows ? { turnLedger: { list: async () => turnRows } } : {}),
+    budgets: [], tokenRates: [], now: () => 300,
+  }, { limit: 10, offset: 0 }, false)
+  // Legacy window prompts and promptsSince never feed the delivered-turn figures.
+  const page = await build(turns, [win("session-root", 99, 150), win("session-child", 99, 150)])
+  const session = page.sessions.items[0]
+  const build1 = page.agentAttribution.dimensions.items.find((item) => item.agentID === "build")
+  assert.equal(session.observedTokens, 45)
+  assert.equal(session.prompts, 5)
+  assert.equal(session.trackedTokens, 30)
+  assert.equal(build1?.observedTokens, 45)
+  assert.equal(build1?.trackedTokens, 30)
+  assert.equal(build1?.prompts, 5)
+  const legacy = await build(undefined, [win("session-root", 3, 150), win("session-child", 2, 150)])
+  assert.equal(legacy.sessions.items[0].prompts, 0)
+  assert.equal(legacy.sessions.items[0].observedTokens, 45)
+  assert.equal(legacy.sessions.items[0].trackedTokens, 0)
+  const legacyAgent = legacy.agentAttribution.dimensions.items.find((item) => item.agentID === "build")
+  assert.equal(legacyAgent?.prompts, 0)
+  assert.equal(legacyAgent?.trackedTokens, 0)
+})
+
+test("a turn-only child counts on its parent's session row; a null-agent turn counts there but is never guessed", async () => {
+  const row = (id: string, sessionID: string, at: number, agent: string): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: sessionID, hostMessageID: `message-${id}`, hostProjectID: "project-a",
+    parentSessionID: null, hostAgentID: agent, providerID: "provider-a", modelID: "model-a", variant: null,
+    completedAt: at, counts: { input: 10, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  })
+  // The root has usage; the child was reused for two prompts and produced no step in range.
+  const records = [row("root-step", "root", 200, "build")]
+  const turns = [
+    turn("root", "r", 150, "build"),
+    turn("child", "c1", 160, "explorer", "root"),
+    turn("child", "c2", 170, null, "root"), // in-flight prompt, no agent name on the session
+  ]
+  const page = await buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => records, listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    turnLedger: { list: async () => turns },
+    budgets: [], tokenRates: [], now: () => 300,
+  }, { limit: 10, offset: 0 }, false)
+  assert.equal(page.sessions.items.length, 1, "the child adds no usage row; it joins the root's")
+  const session = page.sessions.items[0]
+  assert.equal(session.prompts, 3, "root turn plus both child turns, including the null-agent one")
+  assert.equal(session.sessions, 2, "the turn-only child is a member of the root")
+  assert.equal(session.observedTokens, 10, "top-level totals are unchanged")
+  assert.equal(session.trackedTokens, 10, "the root step follows its own turn")
+  const agents = new Map(page.agentAttribution.dimensions.items.map((item) => [item.agentID, item]))
+  assert.equal(agents.get("build")?.prompts, 1)
+  assert.equal(agents.get("build")?.trackedTokens, 10)
+  // Agent rows stay usage-driven: the child spent no tokens, so it has no row to
+  // carry its turns, and its null-agent turn is never guessed onto another agent.
+  assert.equal(agents.has("explorer"), false)
+  assert.equal(agents.size, 1)
+  assert.equal(page.totals.observedTokens, 10)
+})
+
+test("delivered turns honor range, excluded projects, multi-agent null turns and out-of-range cohort boundaries", async () => {
+  const row = (id: string, sessionID: string, at: number, agent: string | null, projectID = "project-a"): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: sessionID, hostMessageID: `message-${id}`, hostProjectID: projectID,
+    parentSessionID: null, hostAgentID: agent, providerID: "provider-a", modelID: "model-a", variant: null,
+    completedAt: at, counts: { input: 10, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  })
+  const records = [
+    row("pre", "s1", 50, "build"), // before the first turn
+    row("early", "s1", 120, "build"), // in range, but the latest turn (100) is before the range
+    row("mid", "s1", 250, "build"), // follows the in-range turn at 200
+    row("other", "s1", 300, "build"), // latest turn (280) belongs to another agent
+    row("late", "s1", 450, "build"), // out of range
+    row("m1", "multi", 250, "build"), row("m2", "multi", 260, "plan"), // null-agent turn, two agents
+    row("solo", "single", 250, "plan"), // null-agent turn, one agent
+    row("drop", "excluded", 250, "build", "project-x"),
+  ]
+  const turns = [
+    turn("s1", "a", 100, "build"), turn("s1", "b", 200, "build"), turn("s1", "d", 280, "plan"), turn("s1", "c", 400, "build"),
+    turn("multi", "m", 200, null), turn("single", "n", 200, null),
+    turn("excluded", "x", 200, "build", null, "project-x"),
+  ]
+  const page = await buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => records, listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    turnLedger: { list: async () => turns },
+    budgets: [], tokenRates: [], now: () => 600,
+  }, { since: 110, until: 350, limit: 10, offset: 0 }, false, {
+    names: new Map(), merge: new Map(), exclude: new Set(["project-x"]), known: new Set(), fallback: null,
+  })
+  const agents = new Map(page.agentAttribution.dimensions.items.map((item) => [item.agentID, item]))
+  // build: turn b only (a is before the range, c after; the null multi-agent turn and excluded project are out).
+  assert.equal(agents.get("build")?.prompts, 1)
+  assert.equal(agents.get("build")?.observedTokens, 40) // early, mid, other, m1
+  // Only mid is tracked: early follows an out-of-range turn, other follows another agent's turn, m1 follows an ambiguous one.
+  assert.equal(agents.get("build")?.trackedTokens, 10)
+  // plan: its own turn d plus the single-agent null turn n, which resolves to plan.
+  assert.equal(agents.get("plan")?.prompts, 2)
+  assert.equal(agents.get("plan")?.observedTokens, 20)
+  assert.equal(agents.get("plan")?.trackedTokens, 10) // solo only; m2 follows the ambiguous multi-agent turn
+  assert.equal(agents.has("excluded"), false)
+})
+
+test("agent model rows expose trackedTokens in the agent's tracked cohort, omitted when unmeasured", async () => {
+  const row = (id: string, sessionID: string, modelID: string, at: number, input: number | null, agent = "build"): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: sessionID, hostMessageID: `message-${id}`, hostProjectID: "project-a",
+    parentSessionID: null, hostAgentID: agent, providerID: "provider-a", modelID, variant: null,
+    completedAt: at, counts: input === null ? null : { input, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: input === null ? "missing" : "reported", partial: false,
+  })
+  const records = [
+    row("a-old", "s1", "model-a", 100, 7), // before the first turn: observed, not tracked
+    row("a-new", "s1", "model-a", 200, 10),
+    row("b-new", "s1", "model-b", 210, 30),
+    row("b-zero", "s1", "model-b", 220, 0), // measured zero in cohort
+    row("c-old", "s1", "model-c", 100, 5), // model only seen before tracking
+    row("d-unknown", "s1", "model-d", 230, null), // unknown tokens in cohort
+    row("e-legacy", "s2", "model-e", 200, 9), // session with no delivered turn (legacy)
+    row("z-out", "s1", "model-a", 900, 1000), // outside the requested range
+  ]
+  const turns = [turn("s1", "t1", 150, "build"), turn("s1", "t2", 160, "build"), turn("s1", "t3", 170, "build"), turn("s1", "t4", 180, "build")]
+  const build = (rows: TokenTelemetryRecord[]) => buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => rows.filter((r) => r.completedAt <= 500), listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    turnLedger: { list: async () => turns },
+    budgets: [], tokenRates: [], now: () => 300,
+  }, { until: 500, limit: 10, offset: 0 }, false)
+  const page = await build(records)
+  const agent = page.agentAttribution.dimensions.items.find((item) => item.agentID === "build")!
+  assert.equal(agent.prompts, 4)
+  assert.equal(agent.observedTokens, 7 + 10 + 30 + 0 + 5 + 9)
+  assert.equal(agent.trackedTokens, 40)
+  const byModel = new Map(agent.models.map((m) => [m.modelID, m]))
+  assert.equal(byModel.get("model-a")?.observedTokens, 17)
+  assert.equal(byModel.get("model-a")?.trackedTokens, 10) // out-of-range 1000 and pre-turn 7 ignored
+  assert.equal(byModel.get("model-b")?.trackedTokens, 30)
+  assert.equal(byModel.get("model-c")?.trackedTokens, undefined) // missing, not zero
+  assert.equal("trackedTokens" in byModel.get("model-c")!, false)
+  assert.equal("trackedTokens" in byModel.get("model-d")!, false) // unknown tokens, not measured
+  assert.equal("trackedTokens" in byModel.get("model-e")!, false) // session with no delivered turn
+  // Models share the agent's one denominator and sum to the agent's trackedTokens.
+  const sum = agent.models.reduce((total, m) => total + (m.trackedTokens ?? 0), 0)
+  assert.equal(sum, agent.trackedTokens)
+  assert.equal(page.totals.observedTokens, agent.observedTokens)
+  // A model whose only tracked record is a measured zero reports 0, not omitted.
+  const zeroOnly = await build([row("only-zero", "s1", "model-z", 220, 0)])
+  assert.equal(zeroOnly.agentAttribution.dimensions.items[0].models[0].trackedTokens, 0)
+})
+
 
 test("sessions roll child sessions into their root and report context occupancy", async () => {
   const row = (

@@ -126,9 +126,11 @@ after that boundary is excluded, but request startup, queueing, and any
 reasoning before or during the body are included, so it is not provider decode
 speed. A step with no valid `streamed` boundary (missing, repeated with a
 different time, out of order, or at the dispatch instant) contributes no rate;
-the full-step wall time is never substituted. A verified zero output with a valid
-boundary is a measured zero. The rate and TTFT samples can be missing
-independently.
+the full-step wall time is never substituted. A zero-output step's 0 rate is
+retained in the stored histogram but excluded from the reported median and sample
+count, because it measures no generation and providers that report a turn's
+usage on only some steps would otherwise force the median to 0. The rate and
+TTFT samples can be missing independently.
 
 Samples require a unique observed start/terminal pair for the same session and
 assistant message, ordered epoch-millisecond timestamps, and a terminal finish
@@ -254,6 +256,18 @@ unknown-count records. A separate `hostReported` block carries the host's own
 one), and the reported and missing step counts. It is not added to the catalog
 estimate and does not change budgets; UI cost readings prefer it over the
 estimate.
+Subscription models (for example `claude-agent/*` or `openai/*`) carry no direct
+catalog price. When the report has API-equivalent (quota) prices, `costs` prices
+such records from them but never inside `currencies`, `pricedRecords` or
+`pricedTokens`: they go to a separate `costs.apiEquivalentFallback` block
+(`basis: "api-equivalent-not-plan-cost"`, `currency`, `pricedRecords`,
+`pricedTokens`, `estimatedAmount`, and `models[]` with `providerID`, `modelID`,
+`source: "api-equivalent"`, `reason: "subscription"`, `records`, `tokens`,
+`estimatedAmount`). The block is absent when no fallback prices were available.
+`unpricedTokenPercentage` treats fallback tokens as covered. `costs.unpricedModels[]`
+lists what remains unpriced (`providerID`, `modelID`, `reason` of `no-price` or
+`unknown-model`, `records`, `tokens`, `unknownTokenRecords`). Budgets never use
+the fallback.
 Missing model evidence, price or counts stays unpriced;
 records that would overflow the safe-integer priced subtotal also stay unpriced.
 Unpriced token totals exclude records that would overflow their safe-integer

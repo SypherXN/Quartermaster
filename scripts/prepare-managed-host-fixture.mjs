@@ -17,9 +17,41 @@ if (process.argv.includes("--fail-switch")) {
   const adapter = await readFile("scripts/managed-switch-fault/index.ts", "utf8")
   await writeFile(join(pluginPackage, "index.ts"), adapter.replace('"../../index.js"', JSON.stringify(pathToFileURL(join(pluginRoot, "index.js")).href)))
 }
-const toolProof = process.argv.includes("--tool-proof")
+// Turn-delivery proof: Quartermaster plus an opt-in probe plugin; root delegates twice to one built-in child.
+const turnDelivery = process.argv.includes("--turn-delivery")
+const toolProof = process.argv.includes("--tool-proof") || turnDelivery
 const toolFile = join(directory, "tool-proof.txt")
 if (toolProof) await writeFile(toolFile, "QM read-once proof\n")
+const probeDirectory = join(directory, "turn-probe")
+const probeFile = join(directory, "turn-probe.jsonl")
+if (turnDelivery) {
+  await mkdir(probeDirectory)
+  await writeFile(probeFile, "")
+  await writeFile(join(probeDirectory, "index.js"), `import { appendFileSync } from "node:fs"
+const file = ${JSON.stringify(probeFile)}
+const log = (entry) => appendFileSync(file, JSON.stringify({ at: Date.now(), ...entry }) + "\\n")
+// Structured IDs, types and times only: never prompt text, metadata, tool I/O or other payloads.
+const id = (value) => typeof value === "string" && value.length <= 64 ? value : undefined
+const kind = (value) => typeof value === "string" && value.length <= 24 ? value : undefined
+const kinds = new Set(["session.created", "session.inbox.enqueued", "session.inbox.delivered", "session.execution.started", "session.execution.succeeded", "session.step.started", "session.step.ended"])
+export default { id: "qm-turn-probe", async setup(ctx) {
+  const controller = new AbortController()
+  const prompt = await ctx.session.hook("prompt", (e) => { log({ source: "prompt-hook", sessionID: id(e.sessionID), messageID: id(e.messageID), delivery: kind(e.delivery) }) })
+  const context = await ctx.session.hook("context", (e) => { log({ source: "context-hook", sessionID: e.sessionID, agent: e.agent, messages: e.messages.length }) })
+  const task = (async () => {
+    for await (const e of ctx.event.subscribe({ signal: controller.signal })) {
+      if (!kinds.has(e.type)) continue
+      const d = e.data ?? {}
+      log({ source: "event", type: e.type, created: typeof e.created === "number" ? e.created : undefined,
+        data: { sessionID: id(d.sessionID), inboxID: id(d.inboxID), projectID: id(d.projectID), parentID: id(d.parentID), assistantMessageID: id(d.assistantMessageID),
+          ...(d.item ? { item: { type: kind(d.item.type), delivery: kind(d.item.delivery) } } : {}) } })
+    }
+  })().catch(() => log({ source: "event-error" }))
+  log({ source: "setup" })
+  return async () => { controller.abort(); await prompt.dispose(); await context.dispose(); await task }
+} }
+`)
+}
 // Persistent provider cooldowns must not contaminate the next disposable run.
 const providers = { initial: `qm-fixture-${basename(directory)}-initial`, selected: `qm-fixture-${basename(directory)}-selected` }
 const requests = []
@@ -28,6 +60,8 @@ let hold = false
 let switchFaults = 0
 let failure = { mode: "none", remaining: 0, model: null }
 const held = new Set()
+// turnDelivery asserts positive tracked tokens, so its mock reports a fixed usage on each finishing chunk.
+const fixtureUsage = turnDelivery ? { usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } } : {}
 const text = (content) => typeof content === "string" ? content : Array.isArray(content)
   ? content.filter((part) => part.type === "text").map((part) => part.text).join("\n") : ""
 const server = createServer(async (req, res) => {
@@ -67,7 +101,7 @@ const server = createServer(async (req, res) => {
     const auxiliary = body.messages?.some((message) => message.role === "system" && text(message.content).includes("You are a title generator")) ?? false
     const delegated = body.messages?.some((message) => message.role === "tool") ?? false
     const spawnChild = marker === "qm-managed-spawn" && !delegated && !auxiliary
-    const emitRead = toolProof && marker === "qm-managed-tool-once" && !delegated && !auxiliary
+    const emitRead = toolProof && (marker === "qm-managed-tool-once" || (turnDelivery && marker === "qm-managed-child-first")) && !delegated && !auxiliary
     const entry = { sequence: requests.length + 1, at: Date.now(), model: body.model, marker, auxiliary, variant: req.headers["x-qm-fixture-variant"] ?? null,
       toolNames: body.tools?.map((tool) => tool.function?.name) ?? [], delegated, spawnChild, emitRead,
       toolResultIDs: body.messages?.filter((message) => message.role === "tool").map((message) => message.tool_call_id) ?? [], failure: null }
@@ -90,14 +124,30 @@ const server = createServer(async (req, res) => {
       const pathKey = ["path", "filePath"].find((key) => Object.hasOwn(read?.function?.parameters?.properties ?? {}, key))
       if (!pathKey) return res.end()
       res.end([
-        `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "managed-read-once", type: "function", function: { name: "read", arguments: JSON.stringify({ [pathKey]: toolFile }) } }] }, finish_reason: "tool_calls" }] })}`,
+        `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "managed-read-once", type: "function", function: { name: "read", arguments: JSON.stringify({ [pathKey]: toolFile }) } }] }, finish_reason: "tool_calls" }], ...fixtureUsage })}`,
         "data: [DONE]",
       ].join("\n\n") + "\n\n")
       return
     }
     if (spawnChild) {
       res.end([
-        `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "managed-child", type: "function", function: { name: "subagent", arguments: JSON.stringify({ agent: "qm-managed-child", description: "Managed routing proof", prompt: "qm-managed-child" }) } }] }, finish_reason: "tool_calls" }] })}`,
+        `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: "managed-child", type: "function", function: { name: "subagent", arguments: JSON.stringify({ agent: "qm-managed-child", description: "Managed routing proof", prompt: "qm-managed-child" }) } }] }, finish_reason: "tool_calls" }], ...fixtureUsage })}`,
+        "data: [DONE]",
+      ].join("\n\n") + "\n\n")
+      return
+    }
+    const toolMessages = body.messages?.filter((message) => message.role === "tool") ?? []
+    if (turnDelivery && marker === "qm-managed-delegate" && !auxiliary && toolMessages.length < 2) {
+      const schema = body.tools?.find((tool) => tool.function?.name === "subagent")?.function?.parameters ?? null
+      const reuseKey = Object.keys(schema?.properties ?? {}).find((key) => /^(task_?id|session_?id|child_?session_?id|id)$/i.test(key)) ?? null
+      const firstResult = toolMessages.length ? text(toolMessages[0].content) : ""
+      const childID = firstResult.match(/\bses_[A-Za-z0-9]+/)?.[0] ?? null
+      entry.delegation = { step: toolMessages.length, subagentSchema: schema, reuseKey, childID, firstResult: firstResult.slice(0, 400) }
+      const args = toolMessages.length === 0
+        ? { agent: "qm-managed-child", description: "Turn delivery proof", prompt: "qm-managed-child-first" }
+        : { agent: "qm-managed-child", description: "Turn delivery proof reuse", prompt: "qm-managed-child-second", ...(reuseKey && childID ? { [reuseKey]: childID } : {}) }
+      res.end([
+        `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, id: `managed-delegate-${toolMessages.length + 1}`, type: "function", function: { name: "subagent", arguments: JSON.stringify(args) } }] }, finish_reason: "tool_calls" }], ...fixtureUsage })}`,
         "data: [DONE]",
       ].join("\n\n") + "\n\n")
       return
@@ -110,7 +160,7 @@ const server = createServer(async (req, res) => {
       res.once("close", release)
     })
     res.end([
-      `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+      `data: ${JSON.stringify({ id: "managed-fixture", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], ...fixtureUsage })}`,
       "data: [DONE]",
     ].join("\n\n") + "\n\n")
   } catch { if (!res.headersSent) res.writeHead(400); res.end() }
@@ -134,6 +184,7 @@ await writeFile(join(directory, "opencode.json"), JSON.stringify({
     build: primary,
     "qm-managed-test": primary,
     "qm-managed-unbound": primary,
+    ...(turnDelivery ? { "qm-managed-delegator": { ...primary, system: "Use the subagent tool for each delegation, then answer OK." } } : {}),
     "qm-managed-spawner": { ...primary, system: "Use the subagent tool to run qm-managed-child, then answer OK." },
     "qm-managed-child": { ...primary, mode: "subagent", description: "Loopback routing proof only" },
     "qm-managed-broken": primary,
@@ -147,7 +198,8 @@ await writeFile(join(directory, "opencode.json"), JSON.stringify({
     [providers.initial]: provider("composer"),
     [providers.selected]: provider("selected"),
   },
-  plugins: [{ package: pluginPackage }],
+  // turnDelivery loads the real Quartermaster plus the opt-in, privacy-minimal probe.
+  plugins: turnDelivery ? [{ package: pluginPackage }, { package: probeDirectory }] : [{ package: pluginPackage }],
 }, null, 2))
 await writeFile(join(directory, "quartermaster.jsonc"), `${JSON.stringify({
   plans: { admission: [selected], queued: [selected, initial], broken: [selected], ...(routingProof ? { recover: [selected, initial] } : {}) },
@@ -156,7 +208,7 @@ await writeFile(join(directory, "quartermaster.jsonc"), `${JSON.stringify({
   localEndpoints: { [providers.selected]: `${baseURL}/health` },
   ...(routingProof ? { providerCooldownMs: 30_000 } : {}),
 }, null, 2)}\n`)
-console.log(JSON.stringify({ directory, pluginRoot, pluginPackage, providers, baseURL, traceURL: `${baseURL}/trace`, processID: process.pid }, null, 2))
+console.log(JSON.stringify({ directory, pluginRoot, pluginPackage, ...(turnDelivery ? { probeFile } : {}), providers, baseURL, traceURL: `${baseURL}/trace`, processID: process.pid }, null, 2))
 console.log("Use this project in stock OpenChamber. Send qm-managed-auto; expect selected, never composer. No external provider is part of this fixture.")
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => server.close(() => process.exit(0)))
 // Keep artifacts for the managed session's history and later evidence inspection.

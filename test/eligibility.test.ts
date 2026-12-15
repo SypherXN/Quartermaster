@@ -115,6 +115,24 @@ test("headroom ignores window length and skips past resets", () => {
   assert.equal(quotaFreshHeadroom(sources, readingAt(at, { go: freshSourceAt(at, windows, { stale: true }) }), at)(model), undefined)
 })
 
+test("a window with no reset clock still contributes its headroom", () => {
+  const at = 1_000 * 60_000
+  const sources = { "google-agy-acp": "antigravity" }
+  const model = { providerID: "google-agy-acp", modelID: "claude-sonnet-5-5-medium" }
+  const clockless = (windows: UsageWindow[]) =>
+    quotaFreshHeadroom(sources, readingAt(at, { antigravity: freshSourceAt(at, windows) }), at)(model)
+
+  // No boundary to reason about, but the spend is known: the tightest window
+  // still bounds the weight, so the model is not treated as unreadable.
+  assert.equal(clockless([
+    { name: "claude_gpt_5h", usedPercent: 0, state: "ok", resetsAt: null },
+    { name: "claude_gpt_weekly", usedPercent: 20, state: "ok", resetsAt: null },
+  ]), 80)
+  // A stale percentage still constrains nothing, and an unreadable one says nothing.
+  assert.equal(clockless([{ name: "claude_gpt_5h", usedPercent: 20, state: "ok", resetsAt: at - 60_000 }]), undefined)
+  assert.equal(clockless([{ name: "claude_gpt_5h", usedPercent: null, state: "unknown", resetsAt: null }]), undefined)
+})
+
 test("the monthly reserve line ramps from 50% at a week to 100% at the reset", () => {
   const hour = 60 * 60_000
   const at = 1_000 * hour
@@ -884,4 +902,67 @@ test("an aged observation stops blocking even when the snapshot still says stale
     "available",
   )
   assert.equal(quotaClocks(sources, fresh, agedAt)(model), undefined, "an aged observation has no clock either")
+})
+
+test("Antigravity Gemini windows block just short of full and have no headroom there", () => {
+  const at = 1_000 * MINUTE
+  const sources = { "google-agy-acp": "antigravity" }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon" }
+  const claude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }
+  const weekly = (percent: number): UsageWindow =>
+    ({ name: "gemini_weekly", usedPercent: percent, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE })
+  const reading = (windows: UsageWindow[]) => readingAt(at, { antigravity: freshSourceAt(at, windows) })
+  const status = (windows: UsageWindow[], model: ModelRef = gemini) =>
+    buildQuotaEligibility([gemini, claude], sources, [], reading(windows), at).get(modelKey(model))?.status
+
+  assert.equal(status([weekly(99.49)]), "available")
+  assert.equal(status([weekly(99.5)]), "limited")
+  assert.equal(status([weekly(99.91)]), "limited")
+  assert.equal(quotaFreshHeadroom(sources, reading([weekly(99.91)]), at)(gemini), 0)
+  const nearFullHeadroom = quotaFreshHeadroom(sources, reading([weekly(99.49)]), at)(gemini)
+  assert.ok(Math.abs((nearFullHeadroom ?? 0) - 0.51) < 1e-9)
+  assert.deepEqual(moduleUsageDecision(gemini, sources, [], reading([weekly(99.91)])), { quota: "limited", skip: "limited" })
+
+  // Only the Antigravity Gemini lane uses the near-full threshold.
+  const claudeWindow: UsageWindow = { name: "claude_gpt_weekly", usedPercent: 99.91, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }
+  assert.equal(status([claudeWindow], claude), "available")
+  const claudeHeadroom = quotaFreshHeadroom(sources, reading([claudeWindow]), at)(claude)
+  assert.ok(Math.abs((claudeHeadroom ?? 0) - 0.09) < 1e-9)
+  const other = { "opencode-go": "go" }
+  const goModel: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const goReading = readingAt(at, {
+    go: freshSourceAt(at, [{ name: "weekly", usedPercent: 99.91, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+  })
+  assert.equal(buildQuotaEligibility([goModel], other, [], goReading, at).get(modelKey(goModel))?.status, "available")
+  const codexGemini = readingAt(at, {
+    codex: freshSourceAt(at, [{ name: "gemini_weekly", usedPercent: 99.91, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+  })
+  assert.equal(
+    buildQuotaEligibility([gemini], { "google-agy-acp": "codex" }, [], codexGemini, at).get(modelKey(gemini))?.status,
+    "available",
+    "the threshold is scoped to the Antigravity source, not the model or window name alone",
+  )
+  // Go, Codex and Claude at 99.9% keep the 100% ceiling.
+  const otherModels: ModelRef[] = [
+    { providerID: "opencode-go", modelID: "paid-one" },
+    { providerID: "openai", modelID: "gpt-5.4" },
+    { providerID: "claude-agent", modelID: "claude-opus-5-5" },
+  ]
+  const otherRead: UsageOk = {
+    status: "ok",
+    snapshot: {
+      updatedAt: at,
+      sources: {
+        go: freshSourceAt(at, [{ name: "weekly", usedPercent: 99.9, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+        codex: freshSourceAt(at, [{ name: "secondary_7d", usedPercent: 99.9, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+        cursor: freshSourceAt(at, []),
+        "claude-agent": freshSourceAt(at, [{ name: "weekly", usedPercent: 99.9, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+      },
+    },
+  }
+  const otherSources = { "opencode-go": "go", openai: "codex", "claude-agent": "claude-agent" } as const
+  const otherEligibility = buildQuotaEligibility(otherModels, otherSources, [], otherRead, at)
+  for (const model of otherModels) {
+    assert.equal(otherEligibility.get(modelKey(model))?.status, "available", `${model.providerID} at 99.9%`)
+  }
 })
