@@ -356,6 +356,21 @@ test("Models cost summary labels subscription fallback separately and lists unpr
   assert.doesNotMatch(old, /Subscription model|Unpriced model/)
 })
 
+test("Usage report panels start open and can collapse independently of each other and status notes", async () => {
+  const page = await readPage()
+  const usage = page.slice(page.indexOf('<section data-page="usage"'), page.indexOf('<section id="editor"'))
+  const panels = [...usage.matchAll(/<details\b([^>]*)>([\s\S]*?)<\/details>/g)]
+  for (const id of ["models-cost", "models-table", "models-compaction", "projects-table", "agents-table", "providers-table", "overview-chart", "overview-direct"]) {
+    const panel = panels.find(([, , body]) => body.includes(`id="${id}"`))
+    assert.ok(panel, id)
+    assert.match(panel[1], /\bopen\b/)
+    assert.doesNotMatch(panel[1], /\bname\s*=/)
+    assert.match(panel[2], /^\s*<summary\b[^>]*>\s*<h2\b/)
+    assert.ok(panel[2].split("</summary>")[1].trimStart().startsWith(`<div id="${id}">`))
+    assert.doesNotMatch(panel[2], /id="(?:models-attention|usage-status)"/)
+  }
+})
+
 test("shared page styling: one table caption, panel gap, empty-state and head-action treatment", async () => {
   const page = await readPage()
   const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
