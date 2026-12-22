@@ -258,3 +258,125 @@ test("a catalog name that already says Claude is not prefixed twice", () => {
     assert.equal(table.get("claude-agent/claude-sonnet-5")?.[0]?.input, 2, name)
   }
 })
+
+test("a second instance fills in what the first writer missed, and nothing relabels it", async () => {
+  const options = { now: () => E, apiPrice: async () => rows(2), servedPrice: async () => rows(7) }
+  const bare = {
+    hostContractVersion: "2.0.18", hostEventID: "race", sourceEvent: "session.step.ended", hostSessionID: "s",
+    hostMessageID: "m", hostProjectID: "p", parentSessionID: null, hostAgentID: null, providerID: "claude-agent",
+    modelID: "sonnet", variant: null, completedAt: E, counts: null, usageStatus: "missing", partial: false, hostCostUSD: null,
+  } as const
+  const performance = { providerID: "claude-agent", modelID: "sonnet", variant: null, histogram: performanceSample(10, 100)! }
+  const full = { ...bare, servedModel: "claude-sonnet-5-6", performance }
+  const expected = ["claude-sonnet-5-6", performance, "served-model", 7]
+  const stored = async (ledger: TokenLedger, id: string) => {
+    const r = (await ledger.get(id))!
+    return [r.servedModel, r.performance, r.apiPrice?.basis, r.apiPrice?.prices[0]?.input]
+  }
+  for (const [id, writes] of [["bare-first", [bare, full]], ["full-first", [full, bare]]] as const) {
+    const storage = memory()
+    const ledger = new TokenLedger(storage, options)
+    for (const item of writes) await ledger.ingest({ ...item, hostEventID: id })
+    assert.deepEqual(await stored(ledger, id), expected, id)
+    await ledger.ingest({ ...full, hostEventID: id, servedModel: "claude-sonnet-5-5",
+      performance: { ...performance, histogram: performanceSample(99, 9)! } })
+    assert.deepEqual(await stored(ledger, id), expected, id)
+
+    // Two instances over one store, interleaved.
+    const concurrent = memory()
+    await Promise.all(writes.map((item) => new TokenLedger(concurrent, options).ingest({ ...item, hostEventID: id })))
+    assert.deepEqual(await stored(new TokenLedger(concurrent, options), id), expected, id)
+  }
+})
+
+test("steps sharing a message, and a redelivered start, keep their served model", async () => {
+  const ledger = new TokenLedger(memory(), { now: () => E + 100 })
+  const start = (id: string, at: number) => ({ ...started("m", at), id, data: { ...started("m", at).data, sessionID: "shared" } })
+  const end = (id: string, at: number) => ({ ...ended("m", at), id, data: { ...ended("m", at).data, sessionID: "shared" } })
+  async function* events() {
+    yield start("s1", E)
+    recordServedModel("shared", "sonnet", "claude-sonnet-5-6", E + 1)
+    yield start("s2", E + 2)
+    yield start("s1", E)
+    recordServedModel("shared", "sonnet", "claude-sonnet-5-6", E + 3)
+    yield end("t1", E + 4)
+    yield end("t2", E + 5)
+  }
+  await consumeTokenEvents({ event: {} as never, storage: memory(),
+    session: { get: async () => ({ projectID: "p" }) as never, context: async () => [] as never } },
+    ledger, events(), new AbortController().signal)
+  assert.deepEqual((await ledger.list()).map((r) => r.servedModel), ["claude-sonnet-5-6", "claude-sonnet-5-6"])
+})
+
+const step = (id: string) => ({
+  hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended", hostSessionID: "s",
+  hostMessageID: "m", hostProjectID: "p", parentSessionID: null, hostAgentID: null, providerID: "claude-agent",
+  modelID: "sonnet", variant: null, completedAt: E, counts: null, usageStatus: "missing", partial: false, hostCostUSD: null,
+} as const)
+
+test("a write that missed the start never displaces the start-derived one, in either order", async () => {
+  const options = { now: () => E, apiPrice: async () => rows(2), servedPrice: async () => rows(7) }
+  const full = { ...step("x"), variant: "high", servedModel: "claude-sonnet-5-6",
+    performance: { providerID: "claude-agent", modelID: "sonnet", variant: "high", histogram: performanceSample(10, 100)! } }
+  const counts = { input: 1, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 }
+  const fallbacks = [step("x"), { ...step("x"), providerID: null, modelID: null }]
+  for (const bare of fallbacks) {
+    for (const writes of [[bare, full], [full, { ...bare, counts, usageStatus: "reported" as const }]]) {
+      const ledger = new TokenLedger(memory(), options)
+      for (const item of writes) await ledger.ingest(item)
+      const r = (await ledger.get("x"))!
+      assert.deepEqual([r.providerID, r.modelID, r.variant, r.servedModel, r.performance, r.apiPrice?.basis],
+        ["claude-agent", "sonnet", "high", "claude-sonnet-5-6", full.performance, "served-model"])
+      if (writes[0] === full) assert.deepEqual(r.counts, counts)
+    }
+  }
+})
+
+test("a replay only upgrades a price to a usable served-model table", async () => {
+  const served = { ...step("price"), servedModel: "claude-sonnet-5-6" }
+  const noServedPrice = { now: () => E, apiPrice: async () => rows(2), servedPrice: async () => [] }
+  const unpriced = memory()
+  await new TokenLedger(unpriced).ingest(step("price"))
+  await new TokenLedger(unpriced, noServedPrice).ingest(served)
+  const first = (await new TokenLedger(unpriced).get("price"))!
+  assert.deepEqual([first.servedModel, first.apiPrice], ["claude-sonnet-5-6", undefined])
+
+  const fallback = memory()
+  await new TokenLedger(fallback, noServedPrice).ingest(step("price"))
+  const before = (await new TokenLedger(fallback).get("price"))!.apiPrice
+  await new TokenLedger(fallback, { ...noServedPrice, now: () => E + 1, apiPrice: async () => rows(9) }).ingest(served)
+  await new TokenLedger(fallback).ingest({ ...served, apiPrice: { recordedAt: E, source: "catalog", prices: [], basis: "served-model" } })
+  assert.deepEqual((await new TokenLedger(fallback).get("price"))!.apiPrice, before)
+})
+
+const onMessage = async (session: string, events: () => AsyncGenerator<unknown>) => {
+  const ledger = new TokenLedger(memory(), { now: () => E + 100 })
+  await consumeTokenEvents({ event: {} as never, storage: memory(),
+    session: { get: async () => ({ projectID: "p" }) as never, context: async () => [] as never } },
+    ledger, events(), new AbortController().signal)
+  return (await ledger.list()).map((r) => [r.hostEventID, r.modelID, r.servedModel])
+}
+const inSession = <T extends { data: object }>(event: T, session: string, id: string) =>
+  ({ ...event, id, data: { ...event.data, sessionID: session } })
+
+test("a terminal without a start skips only its own late start, not later steps", async () => {
+  assert.deepEqual(await onMessage("mid", async function* () {
+    yield inSession(ended("mid-message", E), "mid", "t0")
+    yield inSession(started("mid-message", E - 1), "mid", "s0")
+    yield inSession(started("mid-message", E + 1), "mid", "s1")
+    recordServedModel("mid", "sonnet", "claude-sonnet-5-6", E + 2)
+    yield inSession(ended("mid-message", E + 3), "mid", "t1")
+  }), [["t0", null, undefined], ["t1", "sonnet", "claude-sonnet-5-6"]])
+})
+
+test("an invalid start timestamp falls back to the event time", async () => {
+  for (const [session, bad] of [["nan", Number.NaN], ["negative", -1]] as const) {
+    assert.deepEqual(await onMessage(session, async function* () {
+      recordServedModel(session, "sonnet", "claude-sonnet-5-5", E - 1)
+      const start = inSession(started(session, E), session, `s-${session}`)
+      yield { ...start, data: { ...start.data, started: bad } }
+      recordServedModel(session, "sonnet", "claude-sonnet-5-6", E + 1)
+      yield inSession(ended(session, E + 2), session, `t-${session}`)
+    }), [[`t-${session}`, "sonnet", "claude-sonnet-5-6"]])
+  }
+})

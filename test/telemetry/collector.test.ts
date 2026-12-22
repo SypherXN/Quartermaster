@@ -453,7 +453,8 @@ test("live timing uses session and message identity independently from token fal
     timingEnd("right-end", 1_040, "same-message", {}, "right"),
     timingEnd("left-end", 1_040, "same-message", {}, "left"),
   ])
-  assert.equal(rows.resumed.modelID, "fallback")
+  // The start is newer than the unmatched terminal, so usage pairs with it too.
+  assert.equal(rows.resumed.modelID, "next-observed")
   assert.equal(rows.resumed.performance?.modelID, "next-observed")
   assert.equal(rows["right-end"].performance?.modelID, "right-model")
   assert.deepEqual(rows["right-end"].performance?.histogram.observedTtftMs, { 16: 1 })

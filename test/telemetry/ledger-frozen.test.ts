@@ -72,7 +72,7 @@ test("model timing keeps sample weights across expiry, interrupted fold, and rep
   for (const step of [once, ...many, ignored, missing]) await first.ingest(step)
   // Normal token revisions continue; timing stays with the observed model.
   await first.ingest({ ...once, modelID: "fallback", performance: undefined, counts: { ...once.counts!, output: 5 } })
-  // A replay can't enrich a first durable write that had no timing.
+  // A replay can't enrich a row with another model's timing.
   await first.ingest({ ...missing, performance: once.performance })
   const original = await first.list()
   assert.equal(original.find((row) => row.hostEventID === "once")?.counts?.output, 5)
@@ -580,4 +580,13 @@ test("destructive cleanup recovers a pending journal before removing rows", asyn
   storage.values.delete("quartermaster:telemetry:fold-journal:v1")
   await ledger.removeProject("project-a")
   assert.equal([...storage.values.keys()].filter((key) => key.startsWith("quartermaster:telemetry:v1:")).length, 0)
+})
+
+test("a replay for the same model fills in missing timing", async () => {
+  const ledger = new TokenLedger(new MemoryStorage() as unknown as StorageDomain, { now: () => 2_000_000_000_000 })
+  const bare = record("late-timing", 2_000_000_000_000)
+  const performance = { providerID: "openai", modelID: "gpt-6-luna", variant: null, histogram: performanceSample(10, 100)! }
+  await ledger.ingest(bare)
+  await ledger.ingest({ ...bare, performance })
+  assert.deepEqual((await ledger.get("late-timing"))?.performance, performance)
 })

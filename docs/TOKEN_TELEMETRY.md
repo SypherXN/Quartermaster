@@ -106,9 +106,11 @@ previous one for that session.
 
 The host KV upserts each key atomically, but exposes no multi-key transaction,
 compare-and-swap, or cross-instance lock. Distinct host event IDs therefore
-write independent rows; concurrent updates to the same ID are last-write-wins
-without a guaranteed revision ordering, and pruning is not a cross-key atomic
-snapshot. The collector does not claim stronger cross-instance serialization.
+write independent rows, and pruning is not a cross-key atomic snapshot. Plugin
+instances in the same process serialize `ingest()` per host event ID. Separate
+processes do not, and neither do fold, prune or compaction in any instance:
+those remain unguarded, and concurrent updates there are last-write-wins
+without a guaranteed revision ordering.
 The ledger is internal plugin storage; project reports are exposed only through
 the plugin's V2 RPC.
 
@@ -126,7 +128,12 @@ host request headers, `x-opencode-session-id` and
 A step stores `servedModel` only when exactly one model was observed for its
 session and alias between the step's dispatch and its terminal event. Otherwise
 the field is absent, meaning unknown. It is never derived from the catalog,
-never backfilled, and a replay keeps the first durable value. Compaction calls
+and historical rows are never backfilled. Live replay enrichment is different:
+a second delivery of the same step and model (another plugin instance may have
+written first without seeing the step start) fills a missing value and upgrades
+an `alias-fallback` or missing price only to a usable `served-model` price. It
+never changes a stored value, and a delivery that missed the step start cannot
+overwrite the model a start-derived one recorded. Compaction calls
 are not observed. A model object the host cached before the plugin loaded is not
 wrapped until the OpenCode service restarts.
 
@@ -252,8 +259,9 @@ evicted step's terminal could still arrive. Eviction costs only those samples,
 never the subscription or token collection. A terminal stamped earlier than the
 current start or the last settled terminal is treated as stale: it neither pairs
 with nor clears the current start. There is no backfill or additional
-inference. Timing and its live model identity freeze on first durable write
-and are not filled in or changed by a replay even if usage attribution changes.
+inference. Timing and its live model identity freeze on the first durable write
+that carries them: a same-model replay can fill in missing timing, and no replay
+changes stored timing even if usage attribution changes.
 
 Remaining ambiguity: the schema gives no step ID on text, streamed, or terminal
 events, so pairing relies on session/message identity and timestamp order. A

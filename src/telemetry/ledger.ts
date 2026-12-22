@@ -631,6 +631,21 @@ function asJournal(value: unknown): FoldJournal | undefined {
   return { version: 1, targets, rawKeys: [...rawKeys], tombstones: [...ids] }
 }
 
+// Process-wide: several plugin instances ingest the same host event into one
+// store, so each event's read-and-write must not interleave between them.
+const INGESTS = Symbol.for("quartermaster.token-ingests")
+const sharedIngests = globalThis as { [INGESTS]?: Map<string, Promise<void>> }
+const ingests = sharedIngests[INGESTS] ??= new Map<string, Promise<void>>()
+
+function exclusive(id: string, operation: () => Promise<void>): Promise<void> {
+  const task = (ingests.get(id) ?? Promise.resolve()).then(operation)
+  const settled: Promise<void> = task.catch(() => {}).then(() => {
+    if (ingests.get(id) === settled) ingests.delete(id)
+  })
+  ingests.set(id, settled)
+  return task
+}
+
 export class TokenLedger {
   private pending = Promise.resolve()
   private written = 0
@@ -676,38 +691,65 @@ export class TokenLedger {
       return Promise.reject(new TypeError("Invalid token API price snapshot"))
     }
 
-    // Serialized within this instance; the host KV upserts each event key atomically.
+    // Serialized within this instance, and per event across instances.
     return this.serialize(async () => {
       await this.recoverLocked()
-      const key = keyFor(record.hostEventID)
-      if ((await this.storage.get(tombstoneKey(record.hostEventID))) !== undefined) return
-      const existingValue = await this.storage.get(key)
-      let apiPrice: ApiPriceSnapshot | undefined
-      let performance: TokenTelemetryRecord["performance"]
-      let servedModel = record.servedModel
-      if (existingValue !== undefined) {
-        const existing = asRecord(existingValue)
-        if (!existing) throw new Error("Malformed token record")
-        // The frozen table is model-specific. A replay that corrects the model
-        // must re-price (or store no snapshot, i.e. unpriced) rather than bill
-        // the corrected model at the old model's rate. A same-model revision
-        // keeps the first durable table, preserving the idempotency guarantee.
-        const correctedModel = existing.providerID !== record.providerID ||
-          existing.modelID !== record.modelID || existing.variant !== record.variant
-        apiPrice = correctedModel ? (supplied ?? await this.captureApiPrice(record)) : existing.apiPrice
-        performance = existing.performance
-        if (!correctedModel) servedModel = existing.servedModel
-      } else {
-        apiPrice = supplied ?? await this.captureApiPrice(record)
-        performance = record.performance
-      }
-      const { apiPrice: _incoming, performance: _timing, servedModel: _served, ...plain } = record
-      await this.storage.set(key, {
-        ...plain,
-        ...(servedModel === undefined ? {} : { servedModel }),
-        ...(apiPrice === undefined ? {} : { apiPrice }),
-        ...(performance === undefined ? {} : { performance }),
-      } as unknown as Schema.Json)
+      let stored = false
+      await exclusive(record.hostEventID, async () => {
+        const key = keyFor(record.hostEventID)
+        if ((await this.storage.get(tombstoneKey(record.hostEventID))) !== undefined) return
+        const existingValue = await this.storage.get(key)
+        let apiPrice: ApiPriceSnapshot | undefined
+        let performance: TokenTelemetryRecord["performance"]
+        let servedModel = record.servedModel
+        let identity = { providerID: record.providerID, modelID: record.modelID, variant: record.variant }
+        if (existingValue !== undefined) {
+          const existing = asRecord(existingValue)
+          if (!existing) throw new Error("Malformed token record")
+          // The frozen table is model-specific. A replay that corrects the model
+          // must re-price (or store no snapshot, i.e. unpriced) rather than bill
+          // the corrected model at the old model's rate. A same-model revision
+          // keeps the first durable table, preserving the idempotency guarantee.
+          // An instance that missed the step start knows less about the model. It
+          // may revise the counts, but not what a start-derived write recorded.
+          const bareFallback = record.servedModel === undefined && record.performance === undefined &&
+            (record.providerID === null || (record.providerID === existing.providerID &&
+              record.modelID === existing.modelID && record.variant === null && existing.variant !== null))
+          if (bareFallback && (existing.servedModel !== undefined || existing.performance !== undefined)) {
+            identity = { providerID: existing.providerID, modelID: existing.modelID, variant: existing.variant }
+          }
+          const correctedModel = existing.providerID !== identity.providerID ||
+            existing.modelID !== identity.modelID || existing.variant !== identity.variant
+          apiPrice = correctedModel ? (supplied ?? await this.captureApiPrice(record)) : existing.apiPrice
+          // Stored timing is frozen. Missing timing is filled only by timing for this row's own model.
+          const timing = record.performance
+          performance = existing.performance ?? (timing && timing.providerID === identity.providerID &&
+            timing.modelID === identity.modelID && timing.variant === identity.variant ? timing : undefined)
+          if (!correctedModel) {
+            // The first writer may have missed the step start: fill what is
+            // still missing, never replace what is stored.
+            servedModel = existing.servedModel ?? record.servedModel
+            if (existing.servedModel === undefined && record.servedModel !== undefined &&
+              (apiPrice === undefined || apiPrice.basis === "alias-fallback")) {
+              const served = supplied ?? await this.captureApiPrice(record)
+              if (served?.basis === "served-model" && served.prices.length > 0) apiPrice = served
+            }
+          }
+        } else {
+          apiPrice = supplied ?? await this.captureApiPrice(record)
+          performance = record.performance
+        }
+        const { apiPrice: _incoming, performance: _timing, servedModel: _served, ...plain } = record
+        await this.storage.set(key, {
+          ...plain,
+          ...identity,
+          ...(servedModel === undefined ? {} : { servedModel }),
+          ...(apiPrice === undefined ? {} : { apiPrice }),
+          ...(performance === undefined ? {} : { performance }),
+        } as unknown as Schema.Json)
+        stored = true
+      })
+      if (!stored) return
       await this.pruneLocked()
       this.written += 1
     })

@@ -28,10 +28,15 @@ export function projectStepStart(event: unknown): StepStart | undefined {
   return { eventID, messageID, model: { providerID, modelID, variant: text(model?.variant) ?? null } }
 }
 
+// `dispatched` is the start's dispatch time: the served model must be observed after it.
+type Claim = { model?: StepModel; dispatched?: number; performance?: StepPerformance }
+
 export class StepModelClaims {
-  private pending = new Map<string, StepModel[]>()
-  private claimed = new Map<string, { model?: StepModel; performance?: StepPerformance }>()
-  private skip = new Map<string, number>()
+  private pending = new Map<string, Pick<Claim, "model" | "dispatched">[]>()
+  private claimed = new Map<string, Claim>()
+  // Latest terminal per message that found no start: mid-step subscription, or
+  // its start is still to be delivered. Only a start no newer than it is late.
+  private unmatched = new Map<string, number>()
   private seen = new Set<string>()
   private timing = new StepTimings()
 
@@ -45,13 +50,11 @@ export class StepModelClaims {
     const start = projectStepStart(event)
     this.timing.observe(event, start)
     if (!start) return
-    const skips = this.skip.get(start.messageID) ?? 0
-    if (skips > 0) {
-      this.skip.set(start.messageID, skips - 1)
-      return
-    }
+    const item = event as { created?: unknown; data: { started?: unknown } }
+    const terminalAt = this.unmatched.get(start.messageID)
+    if (terminalAt !== undefined && typeof item.created === "number" && item.created <= terminalAt) return
     const queue = this.pending.get(start.messageID) ?? []
-    queue.push(start.model)
+    queue.push({ model: start.model, dispatched: epochMs(item.data.started) ?? epochMs(item.created) })
     this.pending.set(start.messageID, queue)
   }
 
@@ -65,13 +68,17 @@ export class StepModelClaims {
     const queue = this.pending.get(messageID)
     const next = queue?.shift()
     if (queue && queue.length === 0) this.pending.delete(messageID)
-    if (!next) this.skip.set(messageID, (this.skip.get(messageID) ?? 0) + 1)
-    const result = { model: next, performance: this.timing.complete(event) }
+    const at = isObject(event) ? event.created : undefined
+    if (!next && typeof at === "number") {
+      this.unmatched.set(messageID, Math.max(at, this.unmatched.get(messageID) ?? 0))
+      if (this.unmatched.size > 2_000) this.unmatched.delete(this.unmatched.keys().next().value!)
+    }
+    const result = { model: next?.model, dispatched: next?.dispatched, performance: this.timing.complete(event) }
     this.remember(eventID, result)
     return result
   }
 
-  private remember(eventID: string, result: { model?: StepModel; performance?: StepPerformance }) {
+  private remember(eventID: string, result: Claim) {
     this.claimed.set(eventID, result)
     if (this.claimed.size <= 2_000) return
     const oldest = this.claimed.keys().next().value
