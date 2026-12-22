@@ -275,6 +275,34 @@ write is logged without error content and is not retried. The separate error
 ledger keeps up to 10,000 rows for 90 days and supports bounded time/provider/
 model filtering; it does not change routing cooldown behavior.
 
+## Banked reset history
+
+`src/telemetry/banked-resets.ts` derives a bounded, content-free history of
+banked quota resets from the same `opencode-usage` snapshots that feed routing.
+For each source it remembers the last seen inventory and appends at most 500
+events retained for 180 days in the `quartermaster:banked-reset:v1:` keyspace
+(one record per source, no prompt, session, or response content). A source's
+first defined `bankedResets` observation is a baseline only and emits no events;
+`undefined` never changes state and `[]` means checked with none banked.
+Observations are keyed by `(kind, model, expiresAt)` and ordered by the source's
+`checkedAt`: repeated or older clocks are ignored. A new key or count increase
+is `earned`; a count decrease or a disappearance before `expiresAt` (or with a
+null expiry) is `used` (used or removed; Quartermaster cannot tell spent from
+revoked and never spends resets); a full disappearance at/after `expiresAt`
+(within a 5-minute clock tolerance) is `expired`, meaning only that the entry
+was first seen gone after its expiry, not that expiry was proven. Only clean
+reads count: a source that is unauthenticated or reports an `error` never
+changes state (staleness is not gated), and a `checkedAt` more than 5 minutes
+in the future is ignored. An unchanged re-observation is not written, so
+`lastCheckedAt` is the time of the last change, not the last check. A damaged
+stored inventory keeps its events and re-baselines on the next read. Because
+`parseBankedResets` drops malformed entries and keeps at most 20, an entry
+dropped or truncated upstream can look like a disappearance (`used`). The additive
+`bankedResetHistory` field on each dashboard/status source carries
+`lastCheckedAt`, `events`, and `totals` (reset counts, not event rows), and is
+absent for sources never observed with a defined inventory. Storage failures
+are swallowed per source and never break routing or quota observation.
+
 ## Reporting RPC
 
 The `report` method and `requestReport` helper use Quartermaster API version 1

@@ -209,8 +209,13 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .banked-provider:first-child{padding-top:0;border-top:0}
 .banked-provider-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
 .banked-provider-head .mono{font-size:11px;color:var(--muted)}
+.banked-provider-head .time{margin-top:0}
 .banked-provider-head .badge{margin-left:auto}
 .banked-provider .banked-list{margin-top:8px}
+.banked-history{border-top:1px solid var(--line);padding-top:12px;font-size:13px;overflow-wrap:anywhere}
+.banked-history .banked-list{margin-bottom:8px}
+.banked-events{list-style:none;margin:8px 0;padding:0}
+.banked-events li{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 8px;padding:4px 0}
 .usage-totals{display:flex;gap:28px;margin:22px 0}
 .usage-totals strong{font:26px Georgia,serif;display:block}
 .usage-totals span{font-size:11px;color:var(--muted)}
@@ -1867,6 +1872,12 @@ function sortedBankedResets(resets,now=Date.now()){
  const group=item=>item.expiresAt===null?1:item.expiresAt<=now?2:0
  return [...resets].sort((a,b)=>(group(a)-group(b))||((a.expiresAt??0)-(b.expiresAt??0)))
 }
+// Polling is limited, so the banked inventory is often hours old by design. Show a quiet
+// last-checked age (never an error/warning colour); stale sources rely on this age alone.
+function bankedCheckedNode(observedAt,now=Date.now(),prefix=''){
+ if(!known(observedAt)||observedAt<=0)return null
+ return h('span',{class:'time banked-checked',title:`Checked ${new Date(observedAt).toLocaleString()}`,text:`${prefix}checked ${ageText(observedAt,now)}`})
+}
 function bankedResetChip(item,now,horizon){
  const expired=item.expiresAt!==null&&item.expiresAt<=now
  const expiring=bankedResetExpiring(item,now,horizon)
@@ -1879,16 +1890,37 @@ function bankedResetChip(item,now,horizon){
   item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null)
 }
 // Undefined means the provider was not checked, so nothing shows; [] is a quiet "none banked".
-function bankedResetsNode(resets,now=Date.now(),horizon=bankedResetHorizonMs()){
+function bankedResetsNode(resets,now=Date.now(),horizon=bankedResetHorizonMs(),observedAt){
  if(!Array.isArray(resets))return null
- const head=h('p',{class:'time',text:resets.length?'Banked resets · display-only by default; used for routing only when enabled, never spent':'Banked resets · none banked'})
+ const head=h('p',{class:'time',text:resets.length?'Banked resets · display-only by default; used for routing only when enabled, never spent':'Banked resets · none banked'},bankedCheckedNode(observedAt,now,' · '))
  if(!resets.length)return h('div',{class:'banked'},head)
  const items=sortedBankedResets(resets,now).map(item=>bankedResetChip(item,now,horizon))
  return h('div',{class:'banked'},head,h('ul',{class:'banked-list','aria-label':'Banked resets'},...items))
 }
+function bankedHistoryNode(history){
+ const types=['earned','used','expired']
+ const label=type=>type==='used'?'used / removed':type
+ if(!Array.isArray(history?.events)||!types.every(type=>Number.isSafeInteger(history.totals?.[type])&&history.totals[type]>=0))return null
+ const events=history.events.flatMap(event=>{
+  const observedAt=epoch(event?.observedAt)
+  if(!types.includes(event?.type)||!(observedAt>0))return []
+  return usageBankedResets([event]).map(reset=>({...reset,observedAt,type:event.type}))
+ }).sort((a,b)=>b.observedAt-a.observedAt)
+ const lastChange=epoch(history.lastCheckedAt)
+ const list=rows=>h('ol',{class:'banked-events'},...rows.map(event=>h('li',{},
+  h('span',{text:`${event.count}× ${event.kind}${event.model?` (${event.model})`:''} · ${label(event.type)}`}),
+  h('span',{class:'time',text:timeText(event.observedAt)}))))
+ return h('div',{class:'banked banked-history'},
+  h('strong',{text:'Banked reset history'}),
+  lastChange>0?h('span',{class:'time',text:` · last change ${ageText(lastChange)}`,title:new Date(lastChange).toLocaleString()}):null,
+  h('ul',{class:'banked-list','aria-label':'Reset totals'},...types.map(type=>h('li',{class:'badge neutral',text:`${number(history.totals[type])} ${label(type)}`}))),
+  h('p',{class:'time',text:'History starts at the first observation. Earlier changes aren’t included. Expired means first seen missing after expiry.'}),
+  events.length?list(events.slice(0,10)):h('p',{class:'time',text:'No changes recorded yet.'}),
+  events.length>10?h('details',{},h('summary',{text:`Earlier changes (${events.length-10})`}),list(events.slice(10))):null)
+}
 function paintOverviewBanked(){
  const now=Date.now(), horizon=bankedResetHorizonMs()
- const entries=(usageData||[]).filter(source=>typeof source?.providerID==='string'&&source.providerID&&Array.isArray(source.bankedResets)).map(source=>({id:source.providerID,resets:source.bankedResets,ordered:sortedBankedResets(source.bankedResets,now)}))
+ const entries=(usageData||[]).filter(source=>typeof source?.providerID==='string'&&source.providerID&&Array.isArray(source.bankedResets)).map(source=>({id:source.providerID,resets:source.bankedResets,observedAt:source.observedAt,ordered:sortedBankedResets(source.bankedResets,now)}))
  if(!entries.length){mount('#overview-banked');return}
  const expiringTotal=entries.flatMap(entry=>entry.ordered).filter(item=>bankedResetExpiring(item,now,horizon)).reduce((sum,item)=>sum+item.count,0)
  const soonest=entry=>{const live=entry.ordered.find(item=>item.expiresAt!==null&&item.expiresAt>now);return live?live.expiresAt:Infinity}
@@ -1897,7 +1929,7 @@ function paintOverviewBanked(){
   const provider=catalogData?.providers.find(item=>item.id===entry.id)
   const total=entry.resets.reduce((sum,item)=>sum+item.count,0)
   return h('div',{class:'banked-provider'},
-   h('div',{class:'banked-provider-head'},h('strong',{text:provider?.name||entry.id}),h('span',{class:'mono',text:entry.id}),h('span',{class:'badge neutral',text:entry.resets.length?`${total} banked`:'None banked'})),
+   h('div',{class:'banked-provider-head'},h('strong',{text:provider?.name||entry.id}),h('span',{class:'mono',text:entry.id}),bankedCheckedNode(entry.observedAt,now),h('span',{class:'badge neutral',text:entry.resets.length?`${total} banked`:'None banked'})),
    entry.resets.length?h('ul',{class:'banked-list','aria-label':`${entry.id} banked resets`},...entry.ordered.map(item=>bankedResetChip(item,now,horizon))):null)
  })
  mount('#overview-banked',h('section',{class:'panel section-gap','aria-labelledby':'overview-banked-heading'},
@@ -1933,8 +1965,10 @@ function paintUsage(){
    windowNode.append(h('p',{class:'time',text:known(window.resetsAt)?`Provider reset${window.resetEstimated?' (estimated)':''} · ${timeText(window.resetsAt)}`:'Provider reset · unknown'}))
    quota.append(windowNode)
   }
-   const banked=bankedResetsNode(source.bankedResets)
+   const banked=bankedResetsNode(source.bankedResets,undefined,undefined,source.observedAt)
    if(banked)quota.append(banked)
+   const history=bankedHistoryNode(source.bankedResetHistory)
+   if(history)quota.append(history)
    if(source.sourceID)quota.append(h('p',{class:'time',text:`Usage source · ${source.sourceID}`}))
    if(source.observedAt)quota.append(h('p',{class:'time',text:`Quota observed · ${timeText(source.observedAt)}${source.stale?' · STALE — cached reading; workspace refresh may return the same observation':''}`}))
    card.append(quota)
@@ -3040,7 +3074,7 @@ function usageWindows(windows){
   })
 }
 // Banked limit resets: a read-only inventory from the provider. Absent stays absent (not checked);
-// an array, even empty, means checked. Quartermaster never spends or routes on these.
+// an array, even empty, means checked. Quartermaster never spends these.
 const BANKED_KINDS=['session','weekly','model','general']
 function usageBankedResets(raw){
   if(!Array.isArray(raw))return undefined
@@ -3054,9 +3088,10 @@ function usageBankedResets(raw){
 }
 function usageEntry(providerID, source){
   const bankedResets=usageBankedResets(source?.bankedResets)
+  const bankedResetHistory=source?.bankedResetHistory
   const cooldowns=Array.isArray(source?.cooldowns)?source.cooldowns.flatMap(item=>{const until=epoch(item?.until);return until===undefined?[]:[{modelID:typeof item?.modelID==='string'?item.modelID:typeof item?.id==='string'?item.id:providerID||'Provider',until}]}):undefined
   const observedAt=epoch(source?.observedAt)??epoch(source?.checkedAt)
-  return {providerID,status:typeof source?.status==='string'?source.status:typeof source?.availability==='string'?source.availability:'unknown',stale:source?.stale===true,...(source?.cached===true?{cached:true}:{}),...(observedAt===undefined?{}:{observedAt}),...(typeof source?.reason==='string'?{reason:source.reason}:typeof source?.error==='string'?{reason:source.error}:{}),...(source?.error===null||typeof source?.error==='string'?{error:source.error}:{}),...(typeof source?.sourceID==='string'?{sourceID:source.sourceID}:{}),...(typeof source?.authenticated==='boolean'?{authenticated:source.authenticated}:{}),windows:usageWindows(source?.windows),...(cooldowns?{cooldownsKnown:true,cooldowns}:{}),...(bankedResets?{bankedResets}:{})}
+  return {providerID,status:typeof source?.status==='string'?source.status:typeof source?.availability==='string'?source.availability:'unknown',stale:source?.stale===true,...(source?.cached===true?{cached:true}:{}),...(observedAt===undefined?{}:{observedAt}),...(typeof source?.reason==='string'?{reason:source.reason}:typeof source?.error==='string'?{reason:source.error}:{}),...(source?.error===null||typeof source?.error==='string'?{error:source.error}:{}),...(typeof source?.sourceID==='string'?{sourceID:source.sourceID}:{}),...(typeof source?.authenticated==='boolean'?{authenticated:source.authenticated}:{}),windows:usageWindows(source?.windows),...(cooldowns?{cooldownsKnown:true,cooldowns}:{}),...(bankedResets?{bankedResets}:{}),...(bankedResetHistory?{bankedResetHistory}:{})}
 }
 function usageFromSources(sources, fallback){
   if(!sources||typeof sources!=='object'||Array.isArray(sources))return null

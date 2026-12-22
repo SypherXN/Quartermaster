@@ -30,6 +30,7 @@ import { estimateQuotaModelRates } from "./quota-model-rates.ts"
 import { peekGoAllowances } from "./go-allowance-catalog.ts"
 import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
 import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
+import { BankedResetLedger } from "./telemetry/banked-resets.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
 import { TokenLedger } from "./telemetry/ledger.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
@@ -224,6 +225,7 @@ export async function registerAgentRouting(
   }
   const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
     (from, through) => measuredLedger.recordsBetween(from, through))
+  const bankedResetHistory = new BankedResetLedger(ctx.storage)
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
     try {
@@ -251,6 +253,14 @@ export async function registerAgentRouting(
       await history.record(result, estimates, now, sources, plan)
     } catch {
       console.warn("[quartermaster] quota observation archive unavailable")
+    }
+    // Banked-reset history is derived from the same snapshot and fails soft:
+    // losing it must never disturb estimates, quota history, or routing.
+    try {
+      const sourceIDs = new Set(Object.values(config.usageSources) as UsageSourceID[])
+      await bankedResetHistory.record(result, sourceIDs)
+    } catch {
+      console.warn("[quartermaster] banked reset history unavailable")
     }
   }
   await recordUsage(usage)
@@ -1351,8 +1361,11 @@ export async function registerAgentRouting(
             ...(checkpoint ? { instanceAnchorAt: checkpoint.instanceAnchorAt } : {}),
             ...(frozenValue ? { apiValue: frozenValue } : {}) }
         })
+        const resetHistory = await bankedResetHistory.history(sourceID)
         return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt,
-          ...(source.bankedResets === undefined ? {} : { bankedResets: source.bankedResets }), windows }]
+          ...(source.bankedResets === undefined ? {} : { bankedResets: source.bankedResets }),
+          ...(resetHistory === undefined ? {} : { bankedResetHistory: resetHistory }),
+          windows }]
       }))),
     }
   }

@@ -453,6 +453,31 @@ function sanitizeBankedResets(value) {
   }
   return result
 }
+
+// Banked-reset history is derived telemetry: absent stays absent (never
+// observed), malformed events are dropped, and totals are recomputed from the
+// sanitized events so an upstream figure cannot reach the page unchecked.
+export function sanitizeBankedResetHistory(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.events)) return undefined
+  if (!(value.lastCheckedAt === null || value.lastCheckedAt === undefined || wholeNumber(value.lastCheckedAt))) return undefined
+  const kinds = ["session", "weekly", "model", "general"]
+  const types = ["earned", "used", "expired"]
+  const totals = { earned: 0, used: 0, expired: 0 }
+  const events = []
+  const list = value.events.length > 500 ? value.events.slice(-500) : value.events
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+    if (!types.includes(entry.type) || !kinds.includes(entry.kind)) continue
+    if (!wholeNumber(entry.observedAt) || !wholeNumber(entry.count) || entry.count < 1) continue
+    if (!(entry.expiresAt === null || entry.expiresAt === undefined || (Number.isFinite(entry.expiresAt) && entry.expiresAt >= 0))) continue
+    if (!Number.isSafeInteger(totals[entry.type] + entry.count)) continue
+    const model = entry.kind === "model" && typeof entry.model === "string" ? entry.model.trim().slice(0, 80) : ""
+    totals[entry.type] += entry.count
+    events.push({ observedAt: entry.observedAt, type: entry.type, kind: entry.kind,
+      ...(model ? { model } : {}), count: entry.count, expiresAt: entry.expiresAt ?? null })
+  }
+  return { lastCheckedAt: value.lastCheckedAt ?? null, totals, events }
+}
 const nullableWhole = (value) => value === null || wholeNumber(value)
 const nullableNumber = (value) => value === null || (Number.isFinite(value) && value >= 0)
 // Outcome: the on-demand quota-efficiency analysis, one series at a time. The
@@ -1128,12 +1153,14 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
               ...(instanceAnchorAt === undefined ? {} : { instanceAnchorAt }) }
           })
           const bankedResets = sanitizeBankedResets(source.bankedResets)
+          const bankedResetHistory = sanitizeBankedResetHistory(source.bankedResetHistory)
           return { providerID, ...(source.sourceID ? { sourceID: source.sourceID } : {}),
             ...(typeof source.authenticated === "boolean" ? { authenticated: source.authenticated } : {}),
             checkedAt: source.checkedAt ?? null, stale: source.stale,
             availability: source.availability ?? source.status ?? "unknown",
             ...(source.nextAvailableAt === undefined ? {} : { nextAvailableAt: source.nextAvailableAt }),
-            ...(bankedResets === undefined ? {} : { bankedResets }), windows }
+            ...(bankedResets === undefined ? {} : { bankedResets }),
+            ...(bankedResetHistory === undefined ? {} : { bankedResetHistory }), windows }
         })
         const report = reportResult?.apiVersion === 1 && reportResult.status === "ok" &&
           reportResult.totals && reportResult.costs ? reportResult : null

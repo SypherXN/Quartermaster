@@ -1028,7 +1028,7 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
   assert.equal(quotaExpiringBankedReset(sources, [], read, Number.NaN, at)(goOne), undefined)
 })
 
-test("quotaExpiringBankedReset honors weekly resets only on codex and claude-agent; session stays ignored", () => {
+test("quotaExpiringBankedReset honors weekly and session resets only on codex and claude-agent", () => {
   const at = 1_000 * MINUTE
   const horizon = 24 * 60 * MINUTE
   const sources = { openai: "codex", "claude-agent": "claude-agent", "opencode-go": "go", "google-agy-acp": "antigravity" }
@@ -1038,17 +1038,30 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
   const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }
   const win: UsageWindow = { name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }
   const weekly = (minutes: number) => [{ kind: "weekly" as const, count: 1, expiresAt: at + minutes * MINUTE }]
+  const session = (minutes: number) => [{ kind: "session" as const, count: 1, expiresAt: at + minutes * MINUTE }]
   const read = readingAt(at, {
     codex: { ...freshSourceAt(at, [win]), bankedResets: weekly(30) },
-    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [...weekly(40), { kind: "session" as const, count: 1, expiresAt: at + 5 * MINUTE }] },
-    go: { ...freshSourceAt(at, [win]), bankedResets: weekly(10) },
-    antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: weekly(10) },
+    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [...weekly(40), ...session(5)] },
+    go: { ...freshSourceAt(at, [win]), bankedResets: [...weekly(10), ...session(5)] },
+    antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: [...weekly(10), ...session(5)] },
   })
   const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
   assert.equal(lookup(codexModel), at + 30 * MINUTE)
-  assert.equal(lookup(claudeModel), at + 40 * MINUTE, "session is ignored; weekly qualifies")
-  assert.equal(lookup(goModel), undefined, "weekly fails closed on other sources")
-  assert.equal(lookup(gemini), undefined, "weekly fails closed on antigravity")
+  assert.equal(lookup(claudeModel), at + 5 * MINUTE, "session is treated like weekly on claude-agent")
+  assert.equal(lookup(goModel), undefined, "weekly and session fail closed on other sources")
+  assert.equal(lookup(gemini), undefined, "weekly and session fail closed on antigravity")
+  // session alone promotes on codex and claude-agent.
+  const sessionOnly = readingAt(at, {
+    codex: { ...freshSourceAt(at, [win]), bankedResets: session(25) },
+    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: session(15) },
+    go: { ...freshSourceAt(at, [win]), bankedResets: session(5) },
+    antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: session(5) },
+  })
+  const sessionLookup = quotaExpiringBankedReset(sources, [], sessionOnly, horizon, at)
+  assert.equal(sessionLookup(codexModel), at + 25 * MINUTE, "session promotes on codex")
+  assert.equal(sessionLookup(claudeModel), at + 15 * MINUTE, "session promotes on claude-agent")
+  assert.equal(sessionLookup(goModel), undefined, "session ignored on go")
+  assert.equal(sessionLookup(gemini), undefined, "session ignored on antigravity")
   assert.equal(quotaExpiringBankedReset(sources, ["openai/gpt-5.4"], read, horizon, at)(codexModel), undefined)
   assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(codexModel), undefined, "stale source")
   const edge = readingAt(at, {

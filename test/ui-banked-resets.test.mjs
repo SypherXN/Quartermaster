@@ -158,3 +158,85 @@ test("Overview uses bankedResetExpiryHorizonMs when exposed and falls back to 24
   assert.match(text(panel), /Expiring soon: expires in 1d or less/)
   assert.ok(byText(panel, "1 expiring soon"), "an invalid exposed horizon falls back to the 24h default")
 })
+
+test("banked inventory shows a quiet last-checked age from observedAt and hides it when missing", async () => {
+  const { context, nodes } = await harness()
+  const now = Date.now(), day = 86_400_000
+  const observedClaude = now - 89 * 60_000
+  const observedCodex = now - 2 * day + 60_000
+  const sources = {
+    claude: { status: "ok", windows: [], observedAt: observedClaude, stale: true, bankedResets: [
+      { kind: "weekly", count: 1, expiresAt: now + 3 * day },
+    ] },
+    codex: { status: "ok", windows: [], checkedAt: observedCodex, bankedResets: [] },
+    legacy: { status: "ok", windows: [], bankedResets: [{ kind: "session", count: 1, expiresAt: null }] },
+    other: { status: "ok", windows: [] },
+  }
+  runInContext(`renderDashboard(${JSON.stringify({ projectID: "fixture", availability: { status: "ok", sources } })})`, context)
+  const panel = nodes.get("#overview-banked").children[0]
+  const providerBlock = (id) => byClass(panel, "banked-provider").find(block => walk(block).some(item => classesOf(item) === "mono" && item.textContent === id))
+
+  const claudeMarker = byClass(providerBlock("claude"), "banked-checked")
+  assert.equal(claudeMarker.length, 1)
+  assert.equal(claudeMarker[0].textContent, "checked 2h ago")
+  assert.equal(claudeMarker[0].attributes.title, `Checked ${new Date(observedClaude).toLocaleString()}`)
+  assert.match(classesOf(claudeMarker[0]), /\btime\b/)
+  assert.doesNotMatch(classesOf(claudeMarker[0]), /amber|warn|error|red|stale/i, "a stale source's age is muted, never a warning")
+  assert.doesNotMatch(text(providerBlock("claude")), /Stale/i, "no Stale badge is added to the banked inventory")
+
+  const codexMarker = byClass(providerBlock("codex"), "banked-checked")
+  assert.equal(codexMarker.length, 1, "checkedAt is used when observedAt is absent")
+  assert.equal(codexMarker[0].textContent, "checked 2d ago")
+  assert.equal(codexMarker[0].attributes.title, `Checked ${new Date(observedCodex).toLocaleString()}`)
+  assert.doesNotMatch(classesOf(codexMarker[0]), /amber|warn|error|red|stale/i)
+
+  assert.equal(byClass(providerBlock("legacy"), "banked-checked").length, 0, "no observedAt means no age marker")
+  assert.equal(providerBlock("other"), undefined)
+
+  const claudeCard = cardFor(nodes, "claude")
+  const quotaMarker = byClass(claudeCard, "banked-checked")
+  assert.equal(quotaMarker.length, 1, "the Quota card banked node shows the same age marker")
+  assert.equal(quotaMarker[0].textContent, " · checked 2h ago")
+  assert.equal(quotaMarker[0].attributes.title, `Checked ${new Date(observedClaude).toLocaleString()}`)
+  assert.doesNotMatch(classesOf(quotaMarker[0]), /amber|warn|error|red|stale/i)
+  assert.match(text(claudeCard), /Banked resets · display-only by default; used for routing only when enabled, never spent · checked 2h ago/)
+  assert.equal(byClass(cardFor(nodes, "legacy"), "banked-checked").length, 0)
+  assert.match(text(cardFor(nodes, "codex")), /Banked resets · none banked · checked 2d ago/)
+})
+
+test("Quota shows neutral banked history totals and ten newest changes before the disclosure", async () => {
+  const { context, nodes } = await harness()
+  const lastCheckedAt = Date.now() - 89 * 60_000
+  const events = Array.from({ length: 12 }, (_, i) => ({
+    observedAt: lastCheckedAt - (11 - i) * 60_000, type: "earned", kind: "weekly", count: 1, expiresAt: null,
+  }))
+  Object.assign(events[11], { type: "used", kind: "model", model: "<img src=x>", count: 2 })
+  Object.assign(events[10], { type: "expired", expiresAt: lastCheckedAt - 120_000 })
+  const sources = {
+    claude: { bankedResets: [], bankedResetHistory: {
+      lastCheckedAt, events: [...events, { ...events[11], type: "bogus" }], totals: { earned: 10, used: 2, expired: 1 },
+    } },
+    codex: { bankedResets: [] },
+    baseline: { bankedResetHistory: { events: [], totals: { earned: 0, used: 0, expired: 0 } } },
+  }
+  runInContext(`renderDashboard(${JSON.stringify({ availability: { status: "ok", sources } })})`, context)
+  const [history] = byClass(cardFor(nodes, "claude"), "banked-history")
+  assert.match(text(history), /Banked reset history · last change 2h ago/)
+  assert.doesNotMatch(text(history), /checked|bogus/i)
+  assert.match(text(history), /first observation/)
+  assert.deepEqual(byClass(history, "badge").map(text), ["10 earned", "2 used / removed", "1 expired"])
+  assert.ok(walk(history).every(item => item.tag !== "img" && !/amber|warn|error/.test(classesOf(item))))
+  const [recent, earlier] = byClass(history, "banked-events")
+  assert.equal(recent.children.length, 10)
+  assert.ok(byText(recent.children[0], "2× model (<img src=x>) · used / removed"))
+  assert.ok(byText(recent.children[1], "1× weekly · expired"))
+  assert.ok(byText(recent.children[2], "1× weekly · earned"))
+  const details = history.children.find(item => item.tag === "details")
+  assert.equal(details.hasAttribute("open"), false)
+  assert.equal(details.children[1], earlier)
+  assert.equal(earlier.children.length, 2)
+  assert.equal(byClass(cardFor(nodes, "codex"), "banked-history").length, 0)
+  assert.equal(byClass(nodes.get("#overview-banked"), "banked-history").length, 0)
+  assert.match(text(cardFor(nodes, "baseline")), /No changes recorded yet/)
+  assert.doesNotMatch(text(cardFor(nodes, "baseline")), /last change/)
+})
