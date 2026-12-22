@@ -340,5 +340,6 @@ export function preferExpiringBankedResets(
   })
   if (boosted.length === 0) return models
   boosted.sort((left, right) => left.expiresAt - right.expiresAt || left.index - right.index)
-  return [...boosted.map((entry) => entry.model), ...rest]
+  const next = [...boosted.map((entry) => entry.model), ...rest]
+  return next.every((model, index) => model === models[index]) ? models : next
 }

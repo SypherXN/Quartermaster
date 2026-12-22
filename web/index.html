@@ -2976,41 +2976,53 @@ function providerClock(source){
   const usable=sourceUsable(source)
   for(const window of source.windows||[]){
    const percent=finite(window.percent)??finite(window.usedPercent), resetsAt=epoch(window.resetsAt)
-   if(resetsAt===undefined)continue
-   if(!soonest||resetsAt<soonest.resetsAt||(resetsAt===soonest.resetsAt&&(percent??-1)>(soonest.percent??-1)))soonest={label:window.label,percent,resetsAt}
+   if(resetsAt>Date.now()&&(!soonest||resetsAt<soonest.resetsAt||(resetsAt===soonest.resetsAt&&(percent??-1)>(soonest.percent??-1))))soonest={label:window.label,percent,resetsAt}
    if(source.stale===true||percent===undefined)continue
-   const minutes=(resetsAt-Date.now())/60000
-   if(!(minutes>0))continue
-   const value=(100-percent)/minutes
-   if(!pace||value<pace.value)pace={value,label:window.label,percent,resetsAt}
-   if(!usable)continue
-   // Fresh pace only from well-formed windows (percent 0..100). A guessed reset
-   // (resetEstimated) still sets the pace but never feeds the risk factor.
-   if(percent>=0&&percent<=100){
-    if(!freshPace||value<freshPace.value)freshPace={value,label:window.label,percent,resetsAt}
+   // No reset boundary leaves minutes undefined; a passed one means the percentage is stale.
+   const minutes=resetsAt===undefined?undefined:(resetsAt-Date.now())/60000
+   if(minutes<=0)continue
+   // Fresh figures only from well-formed windows (percent 0..100); fresh pace and
+   // headroom also need a readable one. A missing state reads as ok.
+   const wellFormed=usable&&percent>=0&&percent<=100
+   const readable=wellFormed&&(window.state??'ok')==='ok'
+   const name=String(window.name??window.label??'')
+   if(readable){
     // Headroom is the remaining percentage points of the tightest window; window
     // length is deliberately excluded so a short window gets no extra weight.
-    const remaining=100-percent
+    // Antigravity's Gemini lane is already unusable from 99.5%.
+    const blocked=source.sourceID==='antigravity'&&name.toLowerCase().startsWith('gemini_')&&percent>=99.5
+    const remaining=blocked?0:100-percent
     if(!freshHeadroom||remaining<freshHeadroom.value)freshHeadroom={value:remaining,label:window.label,percent,resetsAt}
-    // The router boosts a provider behind its monthly reserve line: a monthly
-    // allowance is about twice a weekly one, so 50% must be spent with a week to
-    // go, ramping to 100% at the reset. Missing or past-reset months add nothing.
-    if(/^monthly$/i.test(String(window.label??''))){
-     const required=Math.min(100,50+Math.max(0,168-minutes/60)*(50/168))
-     const behind=Math.max(0,required-percent)
-     if(monthlyDeficit===undefined||behind>monthlyDeficit)monthlyDeficit=behind
-    }
-    if(window.resetEstimated!==true){
-     const rate=forecastRate(window)
-     if(rate!==undefined){
-      const windowFactor=Math.min(1,Math.max(0,value/rate))
-      if(worstFactor===undefined||windowFactor<worstFactor)worstFactor=windowFactor
-     }
+   }
+   if(minutes===undefined)continue
+   // As in the router, no window is paced over more than seven days.
+   const value=(100-percent)/Math.min(minutes,7*24*60)
+   if(!pace||value<pace.value)pace={value,label:window.label,percent,resetsAt}
+   if(!wellFormed)continue
+   if(readable&&(!freshPace||value<freshPace.value))freshPace={value,label:window.label,percent,resetsAt}
+   // The router boosts a provider behind its monthly reserve line: a monthly
+   // allowance is about twice a weekly one, so 50% must be spent with a week to
+   // go, ramping to 100% at the reset. Missing or past-reset months add nothing.
+   if(/^(?:.+_)?monthly$/i.test(name)){
+    const required=Math.min(100,50+Math.max(0,168-minutes/60)*(50/168))
+    const behind=Math.max(0,required-percent)
+    if(monthlyDeficit===undefined||behind>monthlyDeficit)monthlyDeficit=behind
+   }
+   // A guessed reset (resetEstimated) still sets the pace but never feeds the risk
+   // factor, which measures the whole time to reset, without the seven-day cap.
+   if(window.resetEstimated!==true){
+    const rate=forecastRate(window)
+    if(rate!==undefined){
+     const windowFactor=Math.min(1,Math.max(0,(100-percent)/minutes/rate))
+     if(worstFactor===undefined||windowFactor<worstFactor)worstFactor=windowFactor
     }
    }
   }
  }
- return {soonest,pace,freshPace,freshHeadroom,monthlyDeficit,factor:freshPace?worstFactor??1:undefined,stale:source?source.stale===true:false,known:!!source}
+ // pace and soonest are what the cards show; the order* pair is what they sort by, since the
+ // router ranks on neither without fresh evidence.
+ const fresh=sourceUsable(source)
+ return {soonest,pace,orderSoonest:fresh?soonest:undefined,orderPace:fresh?pace:undefined,freshPace,freshHeadroom,monthlyDeficit,factor:freshPace?worstFactor??1:undefined,stale:source?source.stale===true:false,known:!!source}
 }
 // Where Settings' preferred providers place a model. The earliest matching provider:family entry
 // wins over a bare provider ID, as in the router; undefined means not listed.
@@ -3052,8 +3064,8 @@ function routingOrder(category){
  const tail=(left,right)=>rank(left.providerID)-rank(right.providerID)||left.index-right.index
  const asc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return left-right}
  const desc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return right-left}
- if(pick.by==='pace')rows.sort((left,right)=>desc(left.clock.pace?.value,right.clock.pace?.value)||tail(left,right))
- else if(pick.by==='reset-soonest')rows.sort((left,right)=>asc(left.clock.soonest?.resetsAt,right.clock.soonest?.resetsAt)||desc(left.clock.soonest?.percent,right.clock.soonest?.percent)||tail(left,right))
+ if(pick.by==='pace')rows.sort((left,right)=>desc(left.clock.orderPace?.value,right.clock.orderPace?.value)||tail(left,right))
+ else if(pick.by==='reset-soonest')rows.sort((left,right)=>asc(left.clock.orderSoonest?.resetsAt,right.clock.orderSoonest?.resetsAt)||desc(left.clock.orderSoonest?.percent,right.clock.orderSoonest?.percent)||tail(left,right))
  else if(pick.by==='window-protection')rows.sort((left,right)=>desc(protectionScore(left.clock),protectionScore(right.clock))||byPlace(left,right)||tail(left,right))
  else if(routingWeighted(pick)){
   // The draw between quota groups stays the gateway's, so each group keeps its declared slots; only
@@ -3082,8 +3094,8 @@ function routingStrategyRows(){
  const rows=(usageData||[]).map(source=>({providerID:source?.providerID,clock:providerClock(source)})).filter(row=>typeof row.providerID==='string'&&row.providerID!=='')
  const asc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return left-right}
  const desc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return right-left}
- const pace=[...rows].sort((left,right)=>desc(left.clock.pace?.value,right.clock.pace?.value)||left.providerID.localeCompare(right.providerID))
- const reset=[...rows].sort((left,right)=>asc(left.clock.soonest?.resetsAt,right.clock.soonest?.resetsAt)||desc(left.clock.soonest?.percent,right.clock.soonest?.percent)||left.providerID.localeCompare(right.providerID))
+ const pace=[...rows].sort((left,right)=>desc(left.clock.orderPace?.value,right.clock.orderPace?.value)||left.providerID.localeCompare(right.providerID))
+ const reset=[...rows].sort((left,right)=>asc(left.clock.orderSoonest?.resetsAt,right.clock.orderSoonest?.resetsAt)||desc(left.clock.orderSoonest?.percent,right.clock.orderSoonest?.percent)||left.providerID.localeCompare(right.providerID))
  const fresh=[...rows].sort((left,right)=>desc(left.clock.freshHeadroom?.value,right.clock.freshHeadroom?.value)||left.providerID.localeCompare(right.providerID))
  const protection=[...rows].sort((left,right)=>desc(protectionScore(left.clock),protectionScore(right.clock))||left.providerID.localeCompare(right.providerID))
  return {pace,reset,fresh,protection}

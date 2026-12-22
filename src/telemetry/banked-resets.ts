@@ -11,6 +11,7 @@ import {
   type UsageSource,
   type UsageSourceID,
 } from "../usage.ts"
+import { exclusive } from "./lock.ts"
 
 // A derived, content-free history of banked quota resets. opencode-usage only
 // publishes point-in-time inventories; this ledger diffs them per source so a
@@ -24,7 +25,6 @@ export const BANKED_RESET_MAX_EVENTS_PER_SOURCE = 500
 export const BANKED_RESET_EXPIRY_TOLERANCE_MS = 5 * 60_000
 export const BANKED_RESET_CLOCK_SKEW_MS = 5 * 60_000
 export const BANKED_RESET_MAX_PRIOR_AGE_MS = 15 * 60_000
-export const BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS = 5 * 60_000
 /** Minimum percentage-point drop before resetsAt to retain a pre-drop reading while inventory may be cached. */
 export const BANKED_RESET_SHARP_DROP_POINTS = 10
 /** Post-drop reading must land near empty so partial corrections are not mistaken for resets. */
@@ -112,12 +112,15 @@ interface PendingWindowDrop {
 interface StoredState {
   version: 1
   sourceID: string
+  /** checkedAt of the last observation that changed inventory or events. */
   checkedAt: number
+  /** checkedAt of the most recent accepted observation (newer or equal to checkedAt). */
+  lastObservedAt: number
   inventory: InventoryEntry[]
   events: BankedResetEvent[]
   /** Set on read when the stored inventory was damaged: events survive, the next observation re-baselines. */
   damaged?: true
-  /** Last clean, non-stale window snapshot captured before the next inventory change. */
+  /** Latest clean, non-stale window snapshot observed. */
   lastWindows?: StoredWindowSnapshot
   /** Persisted sharp pre-reset drops awaiting a possibly delayed/cached inventory removal. */
   pendingDrops?: PendingWindowDrop[]
@@ -269,43 +272,17 @@ function asPendingDrops(value: unknown): PendingWindowDrop[] | undefined {
   return drops.length > 0 ? drops : undefined
 }
 
-function mergePendingDrops(
-  a: readonly PendingWindowDrop[],
-  b: readonly PendingWindowDrop[],
-): PendingWindowDrop[] {
-  const byName = new Map<string, PendingWindowDrop>()
-  for (const list of [a, b]) {
-    for (const drop of list) {
-      const existing = byName.get(drop.name)
-      if (!existing) {
-        byName.set(drop.name, drop)
-        continue
-      }
-      // Ambiguity always wins; two distinct qualifying drops also become ambiguous.
-      if (existing.ambiguous) continue
-      if (drop.ambiguous) {
-        byName.set(drop.name, drop)
-      } else if (drop.observedAt !== existing.observedAt) {
-        byName.set(drop.name, { ...existing, ambiguous: true })
-      }
-    }
-  }
-  return [...byName.values()]
-}
-
-function pickPendingDrops(
-  memory: readonly PendingWindowDrop[] | undefined,
-  stored: readonly PendingWindowDrop[] | undefined,
+function activePendingDrops(
+  drops: readonly PendingWindowDrop[] | undefined,
   minObservedAt: number,
   currentCheckedAt: number,
 ): PendingWindowDrop[] {
-  const filter = (list: readonly PendingWindowDrop[] | undefined) => (list ?? []).filter((drop) =>
+  return (drops ?? []).filter((drop) =>
     drop.observedAt >= minObservedAt &&
     drop.observedAt < currentCheckedAt &&
     currentCheckedAt - drop.observedAt <= BANKED_RESET_DROP_TTL_MS &&
     currentCheckedAt < drop.resetsAt,
   )
-  return mergePendingDrops(filter(stored), filter(memory))
 }
 
 function updatePendingDrops(
@@ -340,20 +317,6 @@ function updatePendingDrops(
     }
   }
   return [...byName.values()]
-}
-
-function pickPriorWindows(
-  memory: StoredWindowSnapshot | undefined,
-  stored: StoredWindowSnapshot | undefined,
-  checkedAt: number,
-  minCheckedAt: number,
-): StoredWindowSnapshot | undefined {
-  const candidates = [memory, stored].filter(
-    (item): item is StoredWindowSnapshot =>
-      item !== undefined && item.checkedAt < checkedAt && item.checkedAt >= minCheckedAt,
-  )
-  if (candidates.length === 0) return undefined
-  return candidates.reduce((best, item) => item.checkedAt > best.checkedAt ? item : best)
 }
 
 function asEvent(value: unknown): BankedResetEvent | undefined {
@@ -400,8 +363,13 @@ function asState(value: unknown, sourceID: string): StoredState | undefined {
   })
   const lastWindows = asStoredWindows(value.lastWindows)
   const pendingDrops = asPendingDrops(value.pendingDrops)
+  // Older records lack lastObservedAt: the latest known clock is the change or
+  // window snapshot time.
+  const lastObservedAt = whole(value.lastObservedAt)
+    ? Math.max(value.checkedAt, value.lastObservedAt)
+    : Math.max(value.checkedAt, lastWindows?.checkedAt ?? 0)
   return {
-    version: 1, sourceID, checkedAt: value.checkedAt, inventory: damaged ? [] : inventory, events,
+    version: 1, sourceID, checkedAt: value.checkedAt, lastObservedAt, inventory: damaged ? [] : inventory, events,
     ...(damaged ? { damaged: true as const } : {}),
     ...(lastWindows === undefined ? {} : { lastWindows }),
     ...(pendingDrops === undefined ? {} : { pendingDrops }),
@@ -558,8 +526,6 @@ function totalsOf(events: readonly BankedResetEvent[]): BankedResetHistoryTotals
 
 export class BankedResetLedger {
   private pending = Promise.resolve()
-  private readonly lastWindows = new Map<string, StoredWindowSnapshot>()
-  private readonly pendingDrops = new Map<string, PendingWindowDrop[]>()
   private readonly storage: StorageDomain
   private readonly now: () => number
   private readonly retentionMs: number
@@ -579,7 +545,7 @@ export class BankedResetLedger {
 
   /**
    * Observe one usage read. Only sources with a defined `bankedResets` and a
-   * valid `checkedAt` newer than the stored one change state; `undefined` is
+   * valid `checkedAt` newer than the last observed clock change state; `undefined` is
    * ignored, `[]` is checked-none. Fail-soft: per-source storage or parse
    * failures are swallowed so routing and quota observations keep working.
    */
@@ -624,82 +590,59 @@ export class BankedResetLedger {
     const inventory = normalizeResets(source.bankedResets)
     const currentWindows = captureWindows(source, now)
     const key = keyFor(sourceID)
-    const previous = asState(await this.storage.get(key), sourceID)
-    // Same or older clock: a repeated or out-of-order snapshot changes nothing.
-    if (previous && checkedAt <= previous.checkedAt) return
-    const minPriorAt = previous && !previous.damaged ? previous.checkedAt : 0
-    const priorWindows = pickPriorWindows(this.lastWindows.get(sourceID), previous?.lastWindows, checkedAt, minPriorAt)
-    const activeDrops = pickPendingDrops(this.pendingDrops.get(sourceID), previous?.pendingDrops, minPriorAt, checkedAt)
-    const diff = previous && !previous.damaged
-      ? diffInventory(sourceID, previous.inventory, inventory, checkedAt, priorWindows, currentWindows, activeDrops)
-      : { events: [], consumedDropNames: new Set<string>() }
-    const { events, consumedDropNames } = diff
-    const hasRemoval = events.some((event) => event.type === "used" || event.type === "expired")
-    const inventoryUnchanged = previous && !previous.damaged && events.length === 0 &&
-      JSON.stringify(previous.inventory) === JSON.stringify(inventory)
-    // Refresh the persisted window checkpoint at most once per interval while
-    // resets are banked, or immediately when a sharp pre-reset drop is captured
-    // so cached-inventory providers (e.g. Claude 6h TTL) survive a restart.
-    // `checkedAt` stays the last inventory-change time.
-    if (inventoryUnchanged) {
-      const nextDrops = inventory.length > 0
-        ? updatePendingDrops(activeDrops, priorWindows, currentWindows, checkedAt)
-        : []
-      if (currentWindows) this.lastWindows.set(sourceID, currentWindows)
-      if (nextDrops.length > 0) this.pendingDrops.set(sourceID, nextDrops)
-      else this.pendingDrops.delete(sourceID)
-      const dropsChanged = JSON.stringify(nextDrops) !== JSON.stringify(previous.pendingDrops ?? [])
-      const windowsNeedPersist = currentWindows !== undefined &&
-        inventory.length > 0 &&
-        (previous.lastWindows === undefined ||
-          currentWindows.checkedAt - previous.lastWindows.checkedAt >= BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS)
-      if (!windowsNeedPersist && !dropsChanged) return
-      // Re-read before checkpoint write so another ledger instance's just-recorded event is never overwritten.
-      const latest = asState(await this.storage.get(key), sourceID)
-      if (!latest || latest.damaged || latest.checkedAt !== previous.checkedAt ||
-        JSON.stringify(latest.inventory) !== JSON.stringify(previous.inventory)) return
-      const mergeClock = Math.max(checkedAt, ...(latest.pendingDrops ?? []).map((drop) => drop.observedAt + 1))
-      const mergedDrops = mergePendingDrops(
-        pickPendingDrops(latest.pendingDrops, undefined, minPriorAt, mergeClock),
-        nextDrops,
-      )
-      if (mergedDrops.length > 0) this.pendingDrops.set(sourceID, mergedDrops)
-      else this.pendingDrops.delete(sourceID)
-      const persistedWindows = currentWindows && (!latest.lastWindows || currentWindows.checkedAt >= latest.lastWindows.checkedAt)
-        ? currentWindows
-        : latest.lastWindows
+    // Shared storage means several plugin instances observe one source; the
+    // read-diff-write must be process-wide exclusive per source. Per observation
+    // the record also persists its latest window snapshot, so "last observed"
+    // is always durable and no in-memory checkpoint or merge is needed.
+    await exclusive(`banked-reset:${sourceID}`, async () => {
+      const previous = asState(await this.storage.get(key), sourceID)
+      // Same or older clock: a repeated or out-of-order snapshot changes nothing.
+      if (previous && checkedAt <= previous.lastObservedAt) return
+      const minPriorAt = previous && !previous.damaged ? previous.checkedAt : 0
+      const priorWindows = previous?.lastWindows !== undefined &&
+        previous.lastWindows.checkedAt < checkedAt && previous.lastWindows.checkedAt >= minPriorAt
+        ? previous.lastWindows
+        : undefined
+      const activeDrops = activePendingDrops(previous?.pendingDrops, minPriorAt, checkedAt)
+      const { events, consumedDropNames } = previous && !previous.damaged
+        ? diffInventory(sourceID, previous.inventory, inventory, checkedAt, priorWindows, currentWindows, activeDrops)
+        : { events: [] as BankedResetEvent[], consumedDropNames: new Set<string>() }
+      const hasRemoval = events.some((event) => event.type === "used" || event.type === "expired")
+      const inventoryUnchanged = previous !== undefined && !previous.damaged && events.length === 0 &&
+        JSON.stringify(previous.inventory) === JSON.stringify(inventory)
+      let checkedAtOut = checkedAt
+      let nextWindows: StoredWindowSnapshot | undefined
+      let nextDrops: PendingWindowDrop[]
+      let nextEvents: readonly BankedResetEvent[]
+      if (inventoryUnchanged && previous) {
+        // `checkedAt` stays the last inventory-change time; only the checkpoint advances.
+        nextDrops = inventory.length > 0
+          ? updatePendingDrops(activeDrops, priorWindows, currentWindows, checkedAt)
+          : []
+        nextWindows = currentWindows ?? previous.lastWindows
+        nextEvents = previous.events
+        checkedAtOut = previous.checkedAt
+      } else {
+        // After a removal event, never carry an older pre-removal window snapshot or
+        // older pending drop forward (even if this removal arrived stale/windowless).
+        nextDrops = hasRemoval
+          ? []
+          : activeDrops.filter((drop) => !consumedDropNames.has(drop.name))
+        nextWindows = hasRemoval ? currentWindows : (currentWindows ?? priorWindows)
+        nextEvents = [...(previous?.events ?? []), ...events]
+      }
       const state: StoredState = {
         version: 1,
         sourceID,
-        checkedAt: latest.checkedAt,
-        inventory: latest.inventory,
-        events: this.pruneEvents(latest.events, now),
-        ...(persistedWindows === undefined ? {} : { lastWindows: persistedWindows }),
-        ...(mergedDrops.length > 0 ? { pendingDrops: mergedDrops } : {}),
+        checkedAt: checkedAtOut,
+        lastObservedAt: checkedAt,
+        inventory,
+        events: this.pruneEvents(nextEvents, now),
+        ...(nextWindows === undefined ? {} : { lastWindows: nextWindows }),
+        ...(nextDrops.length === 0 ? {} : { pendingDrops: nextDrops }),
       }
       await this.storage.set(key, state as unknown as Schema.Json)
-      return
-    }
-    // After a removal event, never carry an older pre-removal window snapshot or
-    // older pending drop forward (even if this removal arrived stale/windowless).
-    const nextDrops = hasRemoval
-      ? []
-      : activeDrops.filter((drop) => !consumedDropNames.has(drop.name))
-    const nextWindows = hasRemoval ? currentWindows : (currentWindows ?? priorWindows)
-    if (currentWindows) this.lastWindows.set(sourceID, currentWindows)
-    else if (hasRemoval) this.lastWindows.delete(sourceID)
-    if (nextDrops.length > 0) this.pendingDrops.set(sourceID, nextDrops)
-    else this.pendingDrops.delete(sourceID)
-    const state: StoredState = {
-      version: 1,
-      sourceID,
-      checkedAt,
-      inventory,
-      events: this.pruneEvents([...(previous?.events ?? []), ...events], now),
-      ...(nextWindows === undefined ? {} : { lastWindows: nextWindows }),
-      ...(nextDrops.length > 0 ? { pendingDrops: nextDrops } : {}),
-    }
-    await this.storage.set(key, state as unknown as Schema.Json)
+    })
   }
 
   private pruneEvents(events: readonly BankedResetEvent[], now: number): BankedResetEvent[] {

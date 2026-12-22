@@ -128,6 +128,7 @@ function asRecord(value: unknown): CompactionRecord | undefined {
 
 export class CompactionLedger {
   private pending = Promise.resolve()
+  private readonly lastPrunedAt = new Map<string | null, number>()
   private readonly storage: StorageDomain
   private readonly now: () => number
   private readonly retentionMs: number
@@ -145,16 +146,16 @@ export class CompactionLedger {
       const existing = asRecord(await this.storage.get(keyFor(record.hostEventID)).catch(() => undefined))
       if (existing) return
       await this.storage.set(keyFor(record.hostEventID), record as unknown as Schema.Json)
-      await this.prune(record.projectID)
+      await this.pruneDaily(record.projectID)
     })
     this.pending = write.then(() => {}, () => {})
     return write
   }
 
   async list(projectID?: string): Promise<CompactionRecord[]> {
-    await this.serialize(() => this.prune(projectID ?? null))
+    const entries = await this.serialize(() => this.prune(projectID))
     const cutoff = this.now() - this.retentionMs
-    return (await this.scan())
+    return entries
       .map((entry) => asRecord(entry.value))
       .filter((record): record is CompactionRecord => record !== undefined && (projectID === undefined || record.projectID === projectID) && record.completedAt >= cutoff)
       .sort((a, b) => a.completedAt - b.completedAt || a.hostEventID.localeCompare(b.hostEventID))
@@ -219,18 +220,35 @@ export class CompactionLedger {
     }
   }
 
-  private async prune(projectID: string | null): Promise<void> {
+  // Reads enforce retention and the cap themselves; a write only tidies daily.
+  private async pruneDaily(projectID: string | null): Promise<void> {
+    const now = this.now()
+    const last = this.lastPrunedAt.get(projectID)
+    if (last !== undefined && now - last < DAY_MS) return
+    await this.prune(projectID)
+    this.lastPrunedAt.set(projectID, now)
+  }
+
+  // Applies retention to one project's bucket, or to every bucket when unscoped
+  // (the cap stays per project). Returns the entries left in storage so a read
+  // needs no second scan.
+  private async prune(projectID?: string | null) {
     const cutoff = this.now() - this.retentionMs
-    const valid = (await this.scan()).flatMap((entry) => {
+    const entries = await this.scan()
+    const valid = entries.flatMap((entry) => {
       const record = asRecord(entry.value)
       return record && entry.key === keyFor(record.hostEventID) ? [{ entry, record }] : []
     })
-    const projectRows = valid
-      .filter(({ record }) => record.projectID === projectID && record.completedAt >= cutoff)
-      .sort((a, b) => b.record.completedAt - a.record.completedAt || a.entry.key.localeCompare(b.entry.key))
-    const keep = new Set(projectRows.slice(0, this.maxRecords).map(({ entry }) => entry.key))
-    await Promise.all(valid
-      .filter(({ record, entry }) => record.projectID === projectID && !keep.has(entry.key))
-      .map(({ entry }) => this.storage.remove(entry.key)))
+    const counts = new Map<string | null, number>()
+    const drop = new Set<string>()
+    for (const { entry, record } of valid
+      .filter(({ record }) => projectID === undefined || record.projectID === projectID)
+      .sort((a, b) => b.record.completedAt - a.record.completedAt || a.entry.key.localeCompare(b.entry.key))) {
+      const count = counts.get(record.projectID) ?? 0
+      if (record.completedAt < cutoff || count >= this.maxRecords) drop.add(entry.key)
+      else counts.set(record.projectID, count + 1)
+    }
+    await Promise.all([...drop].map((key) => this.storage.remove(key)))
+    return entries.filter((entry) => !drop.has(entry.key))
   }
 }

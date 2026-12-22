@@ -112,3 +112,24 @@ test("retry remains recorded but unattributed when session lookup fails", async 
   assert.equal(rows[0].projectID, null)
   await collector.dispose()
 })
+
+test("a list scans once, and a write between daily prunes never counts an expired row", async () => {
+  const storage = new MemoryStorage()
+  let scans = 0
+  const scan = storage.scan.bind(storage)
+  storage.scan = async (options) => { scans += 1; return scan(options) }
+  let now = 1_000
+  const ledger = new ProviderErrorLedger(storage, () => now, 100)
+  await ledger.ingest(projectRetryError(event(429), "old", 950)!)
+  assert.equal(scans, 1, "the first write prunes")
+  await ledger.ingest(projectRetryError(event(429), "new", 1_000)!)
+  assert.equal(scans, 1, "a second write the same day does not scan")
+  now = 1_060
+  assert.deepEqual((await ledger.list()).map((record) => record.id), ["new"])
+  assert.equal(scans, 2)
+  assert.equal(storage.values.size, 1, "the read removed the expired row")
+  now += 86_400_000
+  await ledger.ingest(projectRetryError(event(429), "later", now)!)
+  assert.equal(scans, 3, "the next day's write prunes again")
+  assert.equal(storage.values.size, 1)
+})

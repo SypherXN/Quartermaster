@@ -2640,7 +2640,7 @@ test("an empty ledger range stays a zero lower bound that is never complete", as
   assert.equal(checkpoint?.apiValue?.observedAt, at, "the observation itself survives")
 })
 
-test("repeated reads within the TTL reuse one ledger scan", async () => {
+test("an unchanged head reuses its measurement until the age limit", async () => {
   const { storage, map } = fakeStorage()
   const at = t0
   map.set(seriesKeyFor("go", "weekly"), measuredHead("go", "weekly", at, at - 30 * MIN))
@@ -2655,10 +2655,76 @@ test("repeated reads within the TTL reuse one ledger scan", async () => {
   await read()
   assert.equal(calls.length, 1, "an unchanged head is served from the cache")
 
-  // A new observation clock changes one of the four cache keys, so it rescans.
-  clock = at + 31_000
+  // The page polls every 30 s: elapsed time alone must not rescan.
+  clock = at + 4 * MIN
+  await read()
+  assert.equal(calls.length, 1)
+
+  // The age limit picks up what no revision sees, such as a new price catalog.
+  clock = at + 5 * MIN
   await read()
   assert.equal(calls.length, 2)
+})
+
+test("a row written or removed by another ledger instance is measured on the next read", async () => {
+  const { storage, map } = fakeStorage()
+  const at = t0
+  map.set(seriesKeyFor("go", "weekly"), measuredHead("go", "weekly", at, at - 30 * MIN))
+  const reader = new TokenLedger(storage as never)
+  let scans = 0
+  const history = new QuotaHistory(storage, () => at, async (_sourceID, since, through) => {
+    scans++
+    const rows = await reader.recordsBetween(since, through)
+    return { usd: rows.length, pricedRecords: rows.length, unpricedRecords: 0, partialRecords: 0, complete: false, since, through }
+  })
+  const measured = async () => (await history.currentCheckpoint("go", "weekly", at))?.apiValue?.measuredUSD
+  const collector = new TokenLedger(storage as never, { now: () => at })
+  const row = (id: string) => ({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended",
+    hostEventID: id, hostMessageID: id, hostSessionID: "s", hostProjectID: "p",
+    parentSessionID: null, hostAgentID: null, providerID: "p", modelID: "m", variant: null,
+    completedAt: at - MIN, counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false, hostCostUSD: null,
+  }) as const
+
+  assert.equal(await measured(), 0)
+  await collector.ingest(row("one"))
+  assert.equal(await measured(), 1)
+  assert.equal(await measured(), 1)
+  assert.equal(scans, 2, "nothing changed, so nothing is rescanned")
+  await collector.removeProject("p")
+  assert.equal(await measured(), 0)
+})
+
+test("several sources that miss together share one ledger scan", async () => {
+  const { storage, map } = fakeStorage()
+  const now = t0 + 20 * MIN
+  const seed = (sourceID: string, observedAt: number, anchor: number) => map.set(seriesKeyFor(sourceID, "weekly"), {
+    ...measuredHead(sourceID, "weekly", observedAt, anchor),
+  })
+  seed("go", now, t0)
+  seed("codex", now - MIN, t0 - 10 * MIN)
+  const scans: Array<[number, number]> = []
+  const calls: Array<[string, number, number]> = []
+  const history = new QuotaHistory(storage, () => now, async (sourceID, since, through, scanned) => {
+    assert.ok(scanned, "every window reads the shared rows")
+    calls.push([sourceID, since, through])
+    return { usd: 1, pricedRecords: 1, unpricedRecords: 0, partialRecords: 0, complete: false, since, through }
+  }, async (from, through) => {
+    scans.push([from, through])
+    return []
+  })
+  const requests = [
+    { sourceID: "go", windowNames: ["weekly"], at: now },
+    { sourceID: "codex", windowNames: ["weekly"], at: now - MIN },
+  ]
+  const found = await history.checkpointBatches(requests)
+
+  assert.deepEqual(scans, [[t0 - 10 * MIN, now]])
+  assert.deepEqual(calls, [["go", t0, now], ["codex", t0 - 10 * MIN, now - MIN]], "each window keeps its own range")
+  assert.deepEqual(found.map((batch) => batch.get("weekly")?.apiValue?.measuredUSD), [1, 1])
+  await history.checkpointBatches(requests)
+  assert.equal(scans.length, 1)
 })
 
 test("the open measurement equals the close-time total without further spend", async () => {

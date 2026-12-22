@@ -432,3 +432,64 @@ test("checkout UI notes a process without a loopback serve endpoint", async () =
   assert.equal(lines.length, 1)
   assert.match(lines[0], /no loopback serve endpoint/)
 })
+
+test("a module-driven settings adoption also clears the banked reset latch", async () => {
+  const day = 24 * 60 * 60_000
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const base = { authenticated: true, checkedAt: nowIso, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const snapshot = (usedPercent: number) => ({
+    schemaVersion: 1, updatedAt: nowIso, models: { go: {} },
+    sources: {
+      go: base,
+      codex: {
+        ...base,
+        windows: [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt: new Date(nowMs + 3 * day).toISOString() }],
+        bankedResets: [{ kind: "weekly", count: 1, expiresAt: new Date(nowMs + 2 * day).toISOString() }],
+      },
+      cursor: base,
+    },
+  })
+  const settings = (preferExpiringBankedResets: boolean) => ({
+    categories: { main: { models: ["provider-a/primary"] } },
+    plans: { review: [{ category: "main" }] },
+    agents: { reviewer: "review" },
+    usageSources: { "provider-a": "codex" },
+    modules: { opr: { models: ["provider-a/primary"] } },
+    preferExpiringBankedResets,
+    bankedResetExpiryHorizonMs: day,
+  })
+  const directory = await settingsProject(settings(true))
+  const path = join(directory, "quartermaster.jsonc")
+  let current = snapshot(30) // behind pace, so startup latches
+  let handlers!: Record<string, (input: unknown, call?: unknown) => Promise<Record<string, unknown>>>
+  const rpc = Object.assign(() => ({ status: async () => current }), {
+    register: async (_definition: unknown, methods: typeof handlers) => {
+      handlers = methods
+      return { dispose: async () => {} }
+    },
+  })
+  const cleanup = await plugin.setup(fakeContext({
+    location: { directory, project: { id: "project-test" } },
+    quartermasterConfigurationReader: fixtureConfiguration,
+    model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    rpc,
+  }) as never)
+  try {
+    const boosted = async () => (await handlers.status({})).boostedModels as unknown[] | undefined
+    assert.equal((await boosted())?.length, 1, "sanity: latch is active initially")
+
+    await writeFile(path, JSON.stringify(settings(false)))
+    await handlers.selectModule({ module: "opr" }, { signal: new AbortController().signal })
+
+    // A different size, so the change is seen whatever the mtime resolution.
+    await writeFile(path, `${JSON.stringify(settings(true))}\n\n`)
+    current = snapshot(70) // 105% projection: boosted only by a surviving latch
+    await handlers.explain({ agent: "reviewer" })
+    assert.equal(await boosted(), undefined)
+  } finally {
+    if (typeof cleanup === "function") await cleanup()
+    await rm(directory, { recursive: true, force: true })
+  }
+})

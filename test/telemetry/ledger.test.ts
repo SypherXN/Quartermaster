@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Schema } from "effect"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
-import { TokenLedger } from "../../src/telemetry/ledger.ts"
+import { rawLedgerRevision, TokenLedger } from "../../src/telemetry/ledger.ts"
 import { performanceSample } from "../../src/telemetry/performance.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
 
@@ -95,6 +95,25 @@ test("removes unattributed rows and keeps attributed ones", async () => {
   const removed = await ledger.removeUnattributed({ projectID: "project-a" })
   assert.equal(removed.records, 1)
   assert.deepEqual((await ledger.list({ projectID: "project-a" })).map((row) => row.hostEventID), ["attributed"])
+})
+
+test("removeUnattributed bumps rawLedgerRevision when a raw delete succeeds before a later failure", async () => {
+  const storage = new MemoryStorage()
+  const ledger = new TokenLedger(storage)
+  await ledger.ingest(record("unattributed-1", "project-a"))
+  await ledger.ingest(record("unattributed-2", "project-a"))
+
+  const originalRemove = storage.remove.bind(storage)
+  let calls = 0
+  storage.remove = async (key: string) => {
+    calls += 1
+    if (calls === 2) throw new Error("delete failed")
+    return originalRemove(key)
+  }
+
+  const before = rawLedgerRevision()
+  await assert.rejects(ledger.removeUnattributed({ projectID: "project-a" }), /delete failed/)
+  assert.ok(rawLedgerRevision() > before, "successful raw delete must bump revision even on partial failure")
 })
 
 test("upserts replayed and revised host events across ledger instances", async () => {

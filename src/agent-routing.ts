@@ -25,14 +25,14 @@ import { adoptProjectQuartermasterOptions, readNativeConfiguration, type Configu
 import { isCandidateEligible, modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
 import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
-import { QuotaHistory, type QuotaCurrentCheckpoint, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
+import { QuotaHistory, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
 import { estimateQuotaModelRates } from "./quota-model-rates.ts"
 import { peekGoAllowances } from "./go-allowance-catalog.ts"
 import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
 import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
 import { BankedResetLedger } from "./telemetry/banked-resets.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
-import { TokenLedger } from "./telemetry/ledger.ts"
+import { rawLedgerRevision, TokenLedger } from "./telemetry/ledger.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 
 const COOLDOWN_STORAGE_KEY = "availability/cooldowns-v1"
@@ -202,7 +202,8 @@ export async function registerAgentRouting(
   // Forecasts adjust ranking only for window-protection; they never change
   // eligibility or cooldowns.
   const estimates = await QuotaEstimates.load(ctx.storage)
-  // Read-only ledger view: one scan per close or open measurement cache miss.
+  // Read-only ledger view: one scan per close, and one per status read that
+  // misses the open measurement cache.
   // It never ingests, prunes or folds, so it cannot disturb the collector.
   const measuredLedger = new TokenLedger(ctx.storage)
   let quotaPrices: PriceTable | undefined
@@ -224,17 +225,28 @@ export async function registerAgentRouting(
     return { ...measureSpend(records, sourceID, config, prices, windowName), since, through }
   }
   const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
-    (from, through) => measuredLedger.recordsBetween(from, through))
+    (from, through) => measuredLedger.recordsBetween(from, through),
+    // Adopting project options rewrites `config` in place, so its pricing
+    // settings are part of what a cached measurement was computed from.
+    { measurementKey: () => JSON.stringify([rawLedgerRevision(), config.usageSources, config.quotaExemptModels, config.tokenRates]) })
   const bankedResetHistory = new BankedResetLedger(ctx.storage)
   // Which banked resets are behind pace, for the higher stop line. Only a new
   // usage reading moves it, so status and diagnostics cannot.
   // ponytail: per instance and in memory; after a restart a reset between the
   // start and stop lines reads as on track. Persist it if that ever matters.
   let behindResets: ReadonlySet<string> = new Set()
+  // Every adoption of saved settings ends here, so turning the preference off
+  // drops the latch even if it is back on before the next usage reading.
+  const settingsAdopted = () => {
+    if (!config.preferExpiringBankedResets && behindResets.size > 0) behindResets = new Set()
+  }
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
     // Before the first await: routing must not see this reading with the old set.
-    behindResets = bankedResetsBehind(behindResets, config.usageSources, result, config.bankedResetExpiryHorizonMs, now)
+    settingsAdopted()
+    if (config.preferExpiringBankedResets) {
+      behindResets = bankedResetsBehind(behindResets, config.usageSources, result, config.bankedResetExpiryHorizonMs, now)
+    }
     try {
       if (result && estimates.observe(result, now)) await estimates.save(ctx.storage)
     } catch {
@@ -433,7 +445,7 @@ export async function registerAgentRouting(
     const beforeBoosted = boostedState
     eligibility = failures.apply(baseSnapshot(now), registry, now)
     boostedState = boostedFingerprint(eligibility, now)
-    const changed = before !== fingerprint(eligibility) || beforeBoosted !== boostedState
+    const changed = reloadPending || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
     if (changed) await requestReload()
     return changed
   }
@@ -444,13 +456,20 @@ export async function registerAgentRouting(
     return persistence
   }
 
+  // Set until a reload succeeds, so the next refresh retries a rejected one
+  // whoever asked for it.
+  let reloadPending = false
   const requestReload = () => {
     if (!registration) return Promise.resolve()
+    reloadPending = true
     if (reloadPromise) return reloadPromise
     reloadPromise = new Promise<void>((resolve, reject) => {
       reloadTimer = setTimeout(() => {
         reloadTimer = undefined
-        void ctx.agent.reload().then(resolve, reject).finally(() => {
+        void ctx.agent.reload().then(() => {
+          reloadPending = false
+          resolve()
+        }, reject).finally(() => {
           reloadPromise = undefined
         })
       }, AGENT_RELOAD_DEBOUNCE_MS)
@@ -483,7 +502,7 @@ export async function registerAgentRouting(
       eligibility = failures.apply(baseSnapshot(now), registry, now)
       boostedState = boostedFingerprint(eligibility, now)
       availabilityCheckedAt = now
-      const changed = registryChanged || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
+      const changed = reloadPending || registryChanged || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
       if (changed) await requestReload()
       return changed
     })().finally(() => {
@@ -711,6 +730,7 @@ export async function registerAgentRouting(
     const before = lastSettingsPath === undefined ? undefined : await settingsKey(lastSettingsPath)
     const entry: Adopted = { directory, at: Date.now(), pending: Promise.resolve() }
     entry.pending = adoptProjectQuartermasterOptions(config, directory, readConfiguration).then(async (loaded) => {
+      settingsAdopted()
       entry.path = lastSettingsPath = loaded.path
       entry.key = await settingsKey(loaded.path)
       if (before !== undefined && before !== entry.key) entry.at = -Infinity
@@ -1397,20 +1417,25 @@ export async function registerAgentRouting(
     const currentUsage = usage
     if (!currentUsage) return { apiVersion: 1, ...currentPlans, status: Object.keys(config.usageSources).length > 0 ? "unavailable" : "unconfigured", ...(Object.keys(config.usageSources).length > 0 ? { reason: "not-read" } : {}), sources: {} }
     if (currentUsage.status === "unavailable") return { apiVersion: 1, ...currentPlans, status: "unavailable", reason: currentUsage.reason, sources: {} }
+    const usageSources = Object.entries(config.usageSources)
+    // One batch across all sources, so a cache miss costs a single raw-ledger
+    // scan instead of one per source.
+    const batches = await history.checkpointBatches(usageSources.map(([, sourceID]) => {
+      const source = currentUsage.snapshot.sources[sourceID as UsageSourceID]
+      return !source || source.checkedAt === null
+        ? { sourceID, windowNames: [], at: 0 }
+        : { sourceID, windowNames: source.windows.map((window) => window.name), at: source.checkedAt }
+    }))
     return {
       apiVersion: 1,
       ...currentPlans,
       status: "ok",
       updatedAt: currentUsage.snapshot.updatedAt,
-      sources: Object.fromEntries(await Promise.all(Object.entries(config.usageSources).map(async ([providerID, sourceID]) => {
+      sources: Object.fromEntries(await Promise.all(usageSources.map(async ([providerID, sourceID], index) => {
         const source = currentUsage.snapshot.sources[sourceID as UsageSourceID]
         if (!source) return [providerID, { sourceID, authenticated: false, checkedAt: null, stale: true, availability: "unknown", nextAvailableAt: null, windows: [] }]
         const stale = freshObservationAt(source, Date.now()) === undefined
-        // Every window of a source shares one observation clock, so one batch
-        // resolves them with a single raw-ledger scan instead of one per window.
-        const checkpoints: Map<string, QuotaCurrentCheckpoint> = source.checkedAt === null
-          ? new Map()
-          : await history.currentCheckpoints(sourceID, source.windows.map((window) => window.name), source.checkedAt)
+        const checkpoints = batches[index]!
         const windows = source.windows.map((window) => {
           const { name, usedPercent, state, resetsAt, resetEstimated } = window
           const estimate = typeof usedPercent === "number"
@@ -1492,6 +1517,8 @@ export async function registerAgentRouting(
       }
     },
     diagnoseSession,
+    /** For an adoption made outside routing, on the same `config`. */
+    settingsAdopted,
     /** Drop the shared adoption so the next read re-adopts the saved settings at once. */
     invalidateProjectOptions() {
       adoptedProject = undefined

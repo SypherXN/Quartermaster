@@ -42,6 +42,7 @@ function asRecord(value: unknown): PluginAttributionClaim | undefined {
 
 export class PluginAttributionLedger {
   private pending = Promise.resolve()
+  private readonly lastPrunedAt = new Map<string | null, number>()
   private readonly storage: StorageDomain
   private readonly now: () => number
 
@@ -61,28 +62,23 @@ export class PluginAttributionLedger {
     if (!projectID || claims.some((claim) => !claim)) throw new TypeError("Invalid plugin attribution claim")
     const write = this.pending.catch(() => {}).then(async () => {
       for (const claim of claims) await this.storage.set(keyFor(claim!), claim as unknown as Schema.Json)
-      await this.prune(projectID)
+      await this.pruneDaily(projectID)
     })
     this.pending = write
     return write
   }
 
   async list(projectID: string): Promise<PluginAttributionClaim[]> {
-    await this.serialize(() => this.prune(projectID))
-    const entries: Awaited<ReturnType<StorageDomain["scan"]>>["entries"][number][] = []
-    let after: string | undefined
-    while (true) {
-      const page = await this.storage.scan({ prefix: PREFIX, after, limit: PAGE_SIZE })
-      entries.push(...page.entries)
-      if (!page.next || page.next === after) break
-      after = page.next
-    }
-    const cutoff = this.now() - RETENTION_MS
-    return entries
-      .map((entry) => ({ entry, claim: asRecord(entry.value) }))
-      .filter(({ entry, claim }) => claim !== undefined && entry.key === keyFor(claim))
-      .map(({ claim }) => claim!)
-      .filter((claim) => claim.projectID === projectID && claim.claimedAt >= cutoff)
+    return this.serialize(() => this.prune(projectID))
+  }
+
+  // Reads enforce retention and the cap themselves; a write only tidies daily.
+  private async pruneDaily(projectID: string): Promise<void> {
+    const now = this.now()
+    const last = this.lastPrunedAt.get(projectID)
+    if (last !== undefined && now - last < DAY_MS) return
+    await this.prune(projectID)
+    this.lastPrunedAt.set(projectID, now)
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -91,7 +87,8 @@ export class PluginAttributionLedger {
     return task
   }
 
-  private async prune(projectID: string): Promise<void> {
+  // Returns the project's retained claims so a read needs no second scan.
+  private async prune(projectID: string): Promise<PluginAttributionClaim[]> {
     const entries: Awaited<ReturnType<StorageDomain["scan"]>>["entries"][number][] = []
     let after: string | undefined
     while (true) {
@@ -109,5 +106,6 @@ export class PluginAttributionLedger {
     await Promise.all(valid
       .filter(({ claim, entry }) => claim!.projectID === projectID && !keep.has(entry.key))
       .map(({ entry }) => this.storage.remove(entry.key)))
+    return valid.filter(({ entry }) => keep.has(entry.key)).map(({ claim }) => claim!)
   }
 }

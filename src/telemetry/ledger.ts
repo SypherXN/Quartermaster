@@ -6,6 +6,7 @@ import type { CatalogPrice } from "./prices.ts"
 import { frozenApiCost } from "./costs.ts"
 import { asServedModel } from "./served-model.ts"
 import { addPerformance, asPerformanceHistogram, type PerformanceHistogram } from "./performance.ts"
+import { exclusive } from "./lock.ts"
 
 const PREFIX = "quartermaster:telemetry:v1:"
 // Read-only: daily rollups written before lifetime rows existed.
@@ -631,19 +632,18 @@ function asJournal(value: unknown): FoldJournal | undefined {
   return { version: 1, targets, rawKeys: [...rawKeys], tombstones: [...ids] }
 }
 
-// Process-wide: several plugin instances ingest the same host event into one
-// store, so each event's read-and-write must not interleave between them.
-const INGESTS = Symbol.for("quartermaster.token-ingests")
-const sharedIngests = globalThis as { [INGESTS]?: Map<string, Promise<void>> }
-const ingests = sharedIngests[INGESTS] ??= new Map<string, Promise<void>>()
+// Raw rows change through any instance on a shared store, so the count lives on
+// the process, not on one ledger or one copy of this module.
+const RAW_REVISION = Symbol.for("quartermaster.raw-ledger-revision")
+const processState = globalThis as { [RAW_REVISION]?: number }
 
-function exclusive(id: string, operation: () => Promise<void>): Promise<void> {
-  const task = (ingests.get(id) ?? Promise.resolve()).then(operation)
-  const settled: Promise<void> = task.catch(() => {}).then(() => {
-    if (ingests.get(id) === settled) ingests.delete(id)
-  })
-  ingests.set(id, settled)
-  return task
+/** Moves whenever any ledger in this process writes or removes a raw row. */
+export function rawLedgerRevision(): number {
+  return processState[RAW_REVISION] ?? 0
+}
+
+function rawRowsChanged(): void {
+  processState[RAW_REVISION] = rawLedgerRevision() + 1
 }
 
 export class TokenLedger {
@@ -695,7 +695,7 @@ export class TokenLedger {
     return this.serialize(async () => {
       await this.recoverLocked()
       let stored = false
-      await exclusive(record.hostEventID, async () => {
+      await exclusive(`token:${record.hostEventID}`, async () => {
         const key = keyFor(record.hostEventID)
         if ((await this.storage.get(tombstoneKey(record.hostEventID))) !== undefined) return
         const existingValue = await this.storage.get(key)
@@ -747,11 +747,12 @@ export class TokenLedger {
           ...(apiPrice === undefined ? {} : { apiPrice }),
           ...(performance === undefined ? {} : { performance }),
         } as unknown as Schema.Json)
+        this.written += 1
+        rawRowsChanged()
         stored = true
       })
       if (!stored) return
       await this.pruneLocked()
-      this.written += 1
     })
   }
 
@@ -776,8 +777,8 @@ export class TokenLedger {
    * Raw records whose `completedAt` falls in `(from, through]`. Read-only: no
    * prune, no fold recovery, no writes, so a quota close can measure a window
    * without mutating the ledger. Keys are host event ids, not timestamps, so a
-   * range read is one store scan; it runs once per closed window, never per
-   * HTTP request.
+   * range read is one full store scan. Window closes and rate analysis run one
+   * each; open-window measurements cache theirs until `rawLedgerRevision` moves.
    */
   async recordsBetween(from: number, through: number): Promise<TokenTelemetryRecord[]> {
     if (!Number.isFinite(from) || !Number.isFinite(through) || through < from) return []
@@ -862,10 +863,10 @@ export class TokenLedger {
           observedTokens: slices.reduce((sum, slice) => sum + slice.observedTokens, 0),
           unknownTokenRecords: slices.reduce((sum, slice) => sum + slice.unknownTokenRecords, 0),
         } as unknown as Parameters<StorageDomain["set"]>[1])
+        this.written += 1
       }
-      await Promise.all(keys.map((key) => this.storage.remove(key)))
+      await Promise.all(keys.map((key) => this.remove(key)))
       this.onRemove?.(removedRecords)
-      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
   }
@@ -883,24 +884,23 @@ export class TokenLedger {
         removedRecords.push(record)
         removed.records += 1
         removed.observedTokens += knownTokenTotal(record) ?? 0
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       for (const { key, value } of await scanAll(this.storage, LIFETIME_PREFIX)) {
         const row = asLifetime(value)
         if (!row || row.projectID !== projectID) continue
         removed.lifetime += 1
         removed.observedTokens += row.observedTokens
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       for (const { key, value } of await scanAll(this.storage, ROLLUP_PREFIX)) {
         const rollup = asRollup(value)
         if (!rollup || rollup.projectID !== projectID) continue
         removed.rollups += 1
         removed.observedTokens += rollup.observedTokens
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       this.onRemove?.(removedRecords)
-      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
   }
@@ -921,26 +921,33 @@ export class TokenLedger {
         removedRecords.push(record)
         removed.records += 1
         removed.observedTokens += knownTokenTotal(record) ?? 0
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       for (const { key, value } of await scanAll(this.storage, LIFETIME_PREFIX)) {
         const row = asLifetime(value)
         if (!row || !unbound(row.projectID)) continue
         removed.lifetime += 1
         removed.observedTokens += row.observedTokens
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       for (const { key, value } of await scanAll(this.storage, ROLLUP_PREFIX)) {
         const rollup = asRollup(value)
         if (!rollup || !unbound(rollup.projectID)) continue
         removed.rollups += 1
         removed.observedTokens += rollup.observedTokens
-        await this.storage.remove(key)
+        await this.remove(key)
       }
       this.onRemove?.(removedRecords)
-      if (removed.records > 0 || removed.lifetime > 0 || removed.rollups > 0) this.written += 1
       return removed
     })
+  }
+
+  // Revisions move as each delete commits, so a pass that fails partway still
+  // invalidates what was derived from the rows it did remove.
+  private async remove(key: string): Promise<void> {
+    await this.storage.remove(key)
+    this.written += 1
+    if (key.startsWith(PREFIX)) rawRowsChanged()
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -1001,7 +1008,7 @@ export class TokenLedger {
     for (const id of journal.tombstones) {
       await this.storage.set(tombstoneKey(id), { version: 1, foldedAt } as unknown as Schema.Json)
     }
-    for (const key of journal.rawKeys) await this.storage.remove(key)
+    for (const key of journal.rawKeys) await this.remove(key)
     await this.storage.remove(FOLD_JOURNAL_KEY)
     // A fold rewrites raw rows into lifetime rows, so any derived view is stale.
     this.written += 1
@@ -1011,7 +1018,7 @@ export class TokenLedger {
     for (const target of journal.targets) {
       await this.storage.set(target.key, target.row as unknown as Schema.Json)
     }
-    for (const key of journal.removeKeys) await this.storage.remove(key)
+    for (const key of journal.removeKeys) await this.remove(key)
     await this.storage.remove(COMPACT_JOURNAL_KEY)
     this.written += 1
   }
@@ -1141,7 +1148,7 @@ export class TokenLedger {
     await this.foldLifetime(folder)
     // Runs right after folding, before junk and tombstone maintenance.
     this.onRemove?.(folder)
-    for (const key of invalid) await this.storage.remove(key)
+    for (const key of invalid) await this.remove(key)
     const prunedTombstones = await this.pruneTombstonesLocked(now)
     const compactedLifetime = await this.compactLifetimeSessionsLocked(now)
     this.lastPrunedAt = now

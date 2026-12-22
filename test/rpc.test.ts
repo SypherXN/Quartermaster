@@ -8,6 +8,7 @@ import { parseConfig } from "../src/config.ts"
 import { QUARTERMASTER_RPC, REPORT_MEMO_TTL_MS, registerQuartermasterRpc, requestReport, requestSelection, requestPlanSelection, requestModuleSelection, reportModuleCooldown } from "../src/rpc.ts"
 import { ModuleCooldowns } from "../src/modules.ts"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
+import { TokenLedger } from "../src/telemetry/ledger.ts"
 
 const config = parseConfig({ plans: { p: ["provider-a/primary"] }, agents: { reviewer: "p" }, workTypes: { review: "p" }, usageSources: { "provider-a": "codex" } })
 const model = { providerID: "provider-a", modelID: "primary", variant: "thinking" }
@@ -730,4 +731,72 @@ test("plan selection returns a recommendation the caller applies itself", async 
   } as never, { plan: "review" }, 5)
   assert.equal(timed.reasonCode, "timeout")
   assert.equal(signal?.aborted, true)
+})
+
+test("a compact report omits only the dashboard-stripped sections and is memoised apart", async () => {
+  let claimReads = 0
+  let snapshots = 0
+  const reporting = {
+    projectID: "project-a",
+    tokenLedger: { revision: 0, list: async () => [], snapshot: async () => { snapshots += 1; return { records: [], rollups: [], lifetime: [] } } },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => { claimReads += 1; return [] } },
+    budgets: [],
+    tokenRates: undefined,
+    now: () => 123,
+  }
+  const testContext = context(undefined, reporting)
+  await testContext.register()
+  const client = testContext.client()
+  const compact = await client.report({ compact: true }) as unknown as Record<string, unknown>
+  assert.equal(claimReads, 0, "claims feed only omitted sections")
+  const full = await client.report({}) as unknown as Record<string, unknown>
+  assert.equal(claimReads, 1, "a compact memo entry never answers a full request")
+  const { pluginAttribution, planAttribution, breakdown, ...rest } = full
+  assert.ok(pluginAttribution && planAttribution && breakdown)
+  assert.deepEqual(compact, rest)
+  assert.equal(await client.report({ compact: true }), compact)
+  assert.equal(await client.report({ compact: false }), full)
+  assert.equal(snapshots, 2)
+  await client.report({ since: 1 })
+  assert.equal(snapshots, 2, "a ranged report reads raw records only")
+  await assert.rejects(client.report({ compact: "yes" }), (error: Error & { code?: string }) => error.code === "invalid_input")
+})
+
+test("a delete that fails partway still invalidates the report memo", async () => {
+  const rows = new Map<string, unknown>()
+  let failAfter = Infinity
+  const storage = {
+    get: async (key: string) => rows.get(key),
+    set: async (key: string, value: unknown) => { rows.set(key, structuredClone(value)) },
+    remove: async (key: string) => {
+      if (failAfter-- <= 0) throw new Error("delete failed")
+      rows.delete(key)
+    },
+    scan: async ({ prefix }: { prefix: string }) => ({
+      entries: [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+    }),
+  }
+  const tokenLedger = new TokenLedger(storage as never)
+  for (const id of ["one", "two"]) await tokenLedger.ingest({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended",
+    hostEventID: id, hostMessageID: id, hostSessionID: "s", hostProjectID: "project-x",
+    parentSessionID: null, hostAgentID: null, providerID: "p", modelID: "m", variant: null,
+    completedAt: Date.now(), counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false, hostCostUSD: null,
+  })
+  const testContext = context(undefined, {
+    projectID: "project-a", tokenLedger,
+    errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
+    budgets: [], tokenRates: undefined, now: () => 123,
+  })
+  await testContext.register()
+  const client = testContext.client()
+  const first = await client.report({})
+  assert.equal(await client.report({}), first)
+
+  failAfter = 1
+  await assert.rejects(client.pruneProject({ confirm: "delete-project", projectID: "project-x" }))
+  assert.equal((await tokenLedger.list()).length, 1, "one row was removed before the failure")
+  assert.notEqual(await client.report({}), first)
 })

@@ -194,12 +194,7 @@ export class TurnLedger {
   }
 
   async list(projectID?: string): Promise<TurnRecord[]> {
-    await this.serialize(() => this.prune())
-    return (await this.scan())
-      .flatMap(({ key, value }) => {
-        const record = asRecord(value)
-        return record && key === keyFor(record.sessionID, record.inboxID) ? [record] : []
-      })
+    return (await this.serialize(() => this.prune()))
       .filter((record) => projectID === undefined || record.projectID === projectID)
       .sort((a, b) => a.deliveredAt - b.deliveredAt || a.sessionID.localeCompare(b.sessionID) || a.inboxID.localeCompare(b.inboxID))
   }
@@ -244,7 +239,8 @@ export class TurnLedger {
   }
 
   // Retention and the per-project cap, applied to every project in one pass.
-  private async prune(): Promise<void> {
+  // Returns the surviving records so a read needs no second scan.
+  private async prune(): Promise<TurnRecord[]> {
     const cutoff = this.now() - this.retentionMs
     const rows = (await this.scan()).flatMap((entry) => {
       const record = asRecord(entry.value)
@@ -265,9 +261,11 @@ export class TurnLedger {
         .forEach(({ key }) => keep.add(key))
     }
     const drop = rows.filter(({ key }) => !keep.has(key))
-    if (drop.length === 0) return
-    await Promise.all(drop.map(({ key }) => this.storage.remove(key)))
-    this.written += 1
+    if (drop.length > 0) {
+      await Promise.all(drop.map(({ key }) => this.storage.remove(key)))
+      this.written += 1
+    }
+    return rows.filter(({ key }) => keep.has(key)).map(({ record }) => record)
   }
 }
 

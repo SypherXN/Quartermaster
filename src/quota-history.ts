@@ -5,6 +5,7 @@ import {
   MIN_PROOF_DELTA_PERCENT, MIN_PROOF_SPAN_MS, quotaValueFloors, RESET_DROP_PERCENT, VALUE_REASON_BASIS,
   type QuotaApiValue, type QuotaApiValueSnapshot, type QuotaValueRecovery,
 } from "./quota-values.ts"
+import { rawLedgerRevision } from "./telemetry/ledger.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow, UsageWindowState } from "./usage.ts"
 
@@ -33,13 +34,16 @@ export const QUOTA_HISTORY_DEFAULT_LIMIT = 200
  * unusually dense series; the newest points are kept first.
  */
 export const QUOTA_MODEL_RATES_MAX_POINTS = 5_000
+// An open measurement is reused until its span or `measurementKey` changes. The
+// age limit only picks up what neither sees: a refreshed price catalog, or rows
+// written by another process.
+const OPEN_MEASURED_MAX_AGE_MS = 5 * 60_000
 const MAX_TEXT = 128
 const MAX_CATALOG_CURSOR = 4_096
 const HOUR_MS = 3_600_000
 const PAGE_SIZE = 1_000
 const MIN_ESTIMATE_SPAN_MS = 15 * 60_000
 const MAX_API_VALUE_SNAPSHOTS = 4
-const OPEN_MEASURED_TTL_MS = 30_000
 
 export interface QuotaHistoryObservationValue {
   apiValue: QuotaApiValue
@@ -733,6 +737,11 @@ function addToCumulative(row: StoredCumulative, point: QuotaHistoryPoint): void 
 export interface QuotaHistoryOptions {
   closedWindowRetentionMs?: number
   maxClosedWindowsPerSeries?: number
+  /**
+   * Changes whenever an unchanged span could measure differently: raw rows or
+   * the settings that price them. Defaults to the raw ledger revision.
+   */
+  measurementKey?: () => string
 }
 
 export class QuotaHistory {
@@ -749,7 +758,8 @@ export class QuotaHistory {
   private pending = Promise.resolve()
   private lastCompactedAt: number | undefined
   // One entry per series; a different anchor or observation clock replaces it.
-  private readonly openMeasuredCache = new Map<string, { at: number; measured: QuotaHistorySavedMeasurement }>()
+  private readonly openMeasuredCache = new Map<string, { at: number; key: string; measured: QuotaHistorySavedMeasurement }>()
+  private readonly measurementKey: () => string
 
   constructor(
     storage: Storage,
@@ -763,6 +773,7 @@ export class QuotaHistory {
     this.measuredBetween = measuredBetween
     this.recordScan = recordScan
     this.closedWindowRetentionMs = Math.max(1, options.closedWindowRetentionMs ?? QUOTA_CLOSED_WINDOW_RETENTION_MS)
+    this.measurementKey = options.measurementKey ?? (() => String(rawLedgerRevision()))
     this.maxClosedWindowsPerSeries = Math.max(0, Math.floor(options.maxClosedWindowsPerSeries ?? QUOTA_CLOSED_WINDOWS_MAX_PER_SERIES))
   }
 
@@ -821,7 +832,9 @@ export class QuotaHistory {
     return { head, since }
   }
 
-  private async openMeasured(head: Head, since: number, now: number, scan?: () => Promise<readonly TokenTelemetryRecord[]>): Promise<QuotaHistorySavedMeasurement | undefined> {
+  // `ledgerKey` is taken before the rows are read, so a write during a scan
+  // leaves the result already out of date.
+  private async openMeasured(head: Head, since: number, now: number, ledgerKey: string, scan?: () => Promise<readonly TokenTelemetryRecord[]>): Promise<QuotaHistorySavedMeasurement | undefined> {
     const { sourceID, windowName, instanceAnchorAt, lastObservedAt: observedAt } = head
     // A deadline that elapsed between observations leaves an old head until the
     // next observation; do not report that old window's measurement as current.
@@ -836,7 +849,8 @@ export class QuotaHistory {
     const key = seriesKey(sourceID, windowName)
     const cached = this.openMeasuredCache.get(key)
     if (cached && cached.measured.instanceAnchorAt === instanceAnchorAt && cached.measured.observedAt === observedAt &&
-      cached.measured.measuredSince === since && now >= cached.at && now - cached.at < OPEN_MEASURED_TTL_MS) {
+      cached.measured.measuredSince === since && cached.key === ledgerKey &&
+      now >= cached.at && now - cached.at < OPEN_MEASURED_MAX_AGE_MS) {
       return cached.measured
     }
     this.openMeasuredCache.delete(key)
@@ -851,21 +865,21 @@ export class QuotaHistory {
       // retention, removeProject or removeUnlisted. Proving coverage would need
       // ledger coverage metadata; even nonempty ranges are lower bounds today.
       const measured = { measuredUSD: found.usd, measuredSince: since, measuredComplete: false, observedAt, instanceAnchorAt }
-      this.openMeasuredCache.set(key, { at: now, measured })
+      this.openMeasuredCache.set(key, { at: now, key: ledgerKey, measured })
       return measured
     } catch {
       return undefined
     }
   }
 
-  private async checkpointOf(head: Head, since: number, at: number, now: number, scan?: () => Promise<readonly TokenTelemetryRecord[]>): Promise<QuotaCurrentCheckpoint> {
+  private async checkpointOf(head: Head, since: number, at: number, now: number, ledgerKey: string, scan?: () => Promise<readonly TokenTelemetryRecord[]>): Promise<QuotaCurrentCheckpoint> {
     const current = quotaValueForWindow(head.currentValue, head.windowName)
     let apiValue = current
     if (current && this.measuredBetween !== undefined) {
       // Never fall back to segment carry if the ledger read fails; keep the
       // rest of the durable value, including its independent projection.
       const { measuredUSD: _usd, measuredSince: _since, measuredComplete: _complete, ...value } = current
-      const measured = await this.openMeasured(head, since, now, scan)
+      const measured = await this.openMeasured(head, since, now, ledgerKey, scan)
       apiValue = measured ? {
         ...value, measuredUSD: measured.measuredUSD,
         measuredSince: measured.measuredSince, measuredComplete: measured.measuredComplete,
@@ -879,7 +893,7 @@ export class QuotaHistory {
 
   /**
    * Exact-clock, read-only durable head view. Never repairs, seeds, folds or writes.
-   * A one-window batch: production uses `currentCheckpoints`; this stays a thin
+   * A one-window batch: production uses `checkpointBatches`; this stays a thin
    * delegate so there is a single implementation to keep correct.
    */
   currentCheckpoint(sourceID: string, windowName: string, at: number): Promise<QuotaCurrentCheckpoint | undefined> {
@@ -887,35 +901,47 @@ export class QuotaHistory {
   }
 
   /**
-   * Every open window of one source at one observation clock. The raw ledger is
-   * scanned once for the whole batch, from the earliest `since` through `at`;
-   * each window keeps its own `since`, so its measured figures are unchanged.
+   * Every open window of one source at one observation clock. A one-source
+   * `checkpointBatches`.
    */
   currentCheckpoints(sourceID: string, windowNames: readonly string[], at: number): Promise<Map<string, QuotaCurrentCheckpoint>> {
+    return this.checkpointBatches([{ sourceID, windowNames, at }]).then(([found]) => found!)
+  }
+
+  /**
+   * The open windows of several sources, one result per request. The raw ledger
+   * is scanned at most once, from the earliest `since` through the latest
+   * clock; each window keeps its own range, so its measured figures are
+   * unchanged.
+   */
+  checkpointBatches(
+    requests: readonly { sourceID: string; windowNames: readonly string[]; at: number }[],
+  ): Promise<Map<string, QuotaCurrentCheckpoint>[]> {
     return this.serialize(async () => {
-      const checkpoints = new Map<string, QuotaCurrentCheckpoint>()
+      const results = requests.map(() => new Map<string, QuotaCurrentCheckpoint>())
       // Per window: one unreadable head or failed read loses only that window,
       // which keeps the caller on its live value.
-      const open: { name: string; head: Head; since: number }[] = []
-      for (const name of windowNames) {
-        try {
-          const found = await this.readOpenHead(sourceID, name, at)
-          if (found) open.push({ name, ...found })
-        } catch { /* this window only */ }
+      const open: { index: number; name: string; head: Head; since: number; at: number }[] = []
+      for (const [index, { sourceID, windowNames, at }] of requests.entries()) {
+        for (const name of windowNames) {
+          try {
+            const found = await this.readOpenHead(sourceID, name, at)
+            if (found) open.push({ index, name, at, ...found })
+          } catch { /* this window only */ }
+        }
       }
       const now = this.clock()
-      // One scan per batch, and none at all when every window is still cached.
+      const ledgerKey = this.measurementKey()
+      // One scan per call, and none at all when every window is still cached.
       let shared: Promise<readonly TokenTelemetryRecord[]> | undefined
-      const scan = this.recordScan === undefined ? undefined : () => {
-        const from = Math.min(...open.map((item) => item.since))
-        return (shared ??= this.recordScan!(from, at))
-      }
-      for (const { name, head, since } of open) {
+      const scan = this.recordScan === undefined ? undefined : () =>
+        (shared ??= this.recordScan!(Math.min(...open.map((item) => item.since)), Math.max(...open.map((item) => item.at))))
+      for (const { index, name, head, since, at } of open) {
         try {
-          checkpoints.set(name, await this.checkpointOf(head, since, at, now, open.length > 1 ? scan : undefined))
+          results[index]!.set(name, await this.checkpointOf(head, since, at, now, ledgerKey, open.length > 1 ? scan : undefined))
         } catch { /* this window only */ }
       }
-      return checkpoints
+      return results
     })
   }
 
@@ -955,7 +981,7 @@ export class QuotaHistory {
   private async savedMeasurementFor(sourceID: string, windowName: string, now: number): Promise<QuotaHistorySavedMeasurement | undefined> {
     try {
       const open = await this.readOpenHead(sourceID, windowName)
-      const measured = open && await this.openMeasured(open.head, open.since, now)
+      const measured = open && await this.openMeasured(open.head, open.since, now, this.measurementKey())
       return measured && { ...measured }
     } catch {
       return undefined

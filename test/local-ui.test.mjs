@@ -1362,3 +1362,130 @@ test("ensureLocalUi default probe treats a >500 ms /api/health timeout as retrya
 })
 
 
+
+test("dashboard asks for a compact report and falls back for a plugin that rejects the flag", async (t) => {
+  let acceptsCompact = true
+  const inputs = []
+  const full = { ...report, breakdown: {}, planAttribution: {}, pluginAttribution: {} }
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    const answer = (status, body) => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)) }
+    if (url.pathname === "/api/location") return answer(200, locationBody())
+    if (url.pathname.endsWith("/status")) return answer(200, { output: plans })
+    if (url.pathname.endsWith("/report")) {
+      const input = JSON.parse(Buffer.concat(chunks).toString()).input
+      inputs.push(input)
+      if (!acceptsCompact && "compact" in input) return answer(400, { _tag: "RpcError", type: "invalid_input", message: "Unknown report field.", data: { path: "compact", message: "unknown field" } })
+      return answer(200, { output: full })
+    }
+    return answer(200, [])
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const local = createLocalUiServer({ openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "token",
+    projectDirectory: process.cwd(), port: 0 })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const dashboard = async () => (await fetch(`${origin}/api/dashboard`, { headers: { origin, "sec-fetch-site": "same-origin" } })).json()
+
+  const current = await dashboard()
+  assert.deepEqual(inputs.map((input) => input.compact), [true])
+  assert.deepEqual(current.report, report)
+  acceptsCompact = false
+  inputs.length = 0
+  const older = await dashboard()
+  assert.deepEqual(inputs.map((input) => input.compact), [true, undefined])
+  assert.deepEqual(older.report, report)
+  assert.equal(older.reportError, undefined)
+})
+
+async function dashboardFixture(t, handle, options = {}) {
+  const hosts = []
+  const listen = async () => {
+    const host = createServer(async (request, response) => {
+      const url = new URL(request.url, "http://127.0.0.1")
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      const answer = (status, body) => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)) }
+      if (url.pathname === "/api/location") return answer(200, locationBody())
+      handle({ host: hosts.indexOf(host), path: url.pathname, input: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()).input : undefined, answer })
+    })
+    hosts.push(host)
+    await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve))
+    t.after(() => new Promise((resolve) => { host.closeAllConnections(); host.close(resolve) }))
+    return { url: `http://127.0.0.1:${host.address().port}` }
+  }
+  const endpoints = [await listen(), await listen()]
+  const local = createLocalUiServer({ openCodeURL: endpoints[0].url, token: "token", projectDirectory: process.cwd(), port: 0,
+    ...options.server?.(endpoints) })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  return () => fetch(`${origin}/api/dashboard`, { headers: { origin, "sec-fetch-site": "same-origin" }, signal: AbortSignal.timeout(5_000) })
+}
+
+test("a failed or invalid status answers 502 without waiting for a stalled report", async (t) => {
+  let status = [500, { message: "status broke" }]
+  const dashboard = await dashboardFixture(t, ({ path, answer }) => {
+    if (path.endsWith("/status")) return answer(...status)
+    if (!path.endsWith("/report")) answer(200, [])
+  })
+  for (const next of [status, [200, { output: {} }], [200, { output: { ...plans, sources: [] } }]]) {
+    status = next
+    assert.equal((await dashboard()).status, 502)
+  }
+})
+
+test("a rejection unrelated to compact is not retried", async (t) => {
+  let reports = 0
+  let rejection
+  const dashboard = await dashboardFixture(t, ({ path, answer }) => {
+    if (path.endsWith("/status")) return answer(200, { output: plans })
+    if (!path.endsWith("/report")) return answer(200, [])
+    reports += 1
+    answer(400, rejection)
+  })
+  for (const next of [
+    { type: "invalid_input", message: "Invalid time range.", data: { path: "since" } },
+    { type: "rpc.invalid_input", message: "Expected a value at [\"limit\"]" },
+  ]) {
+    rejection = next
+    reports = 0
+    assert.equal((await (await dashboard()).json()).reportError, "Quartermaster report unavailable")
+    assert.equal(reports, 1)
+  }
+})
+
+test("the compact retry stays on the host that rejected the flag", async (t) => {
+  let current = 0
+  const reports = []
+  const dashboard = await dashboardFixture(t, ({ host, path, input, answer }) => {
+    if (path.endsWith("/status")) return answer(200, { output: plans })
+    if (!path.endsWith("/report")) return answer(200, [])
+    reports.push([host, input.compact])
+    if (input.compact === undefined) return answer(200, { output: report })
+    current = 1
+    answer(400, { type: "invalid_input", message: "Unknown report field.", data: { path: "compact" } })
+  }, { server: (endpoints) => ({ resolveEndpoint: async () => endpoints[current] }) })
+  assert.equal((await dashboard()).status, 200)
+  assert.deepEqual(reports, [[0, true], [0, undefined]])
+})
+
+test("a failed status posts no report when the project and config reads finish late", async (t) => {
+  let reports = 0
+  let releaseConfig
+  const dashboard = await dashboardFixture(t, ({ path, answer }) => {
+    if (path.endsWith("/status")) return answer(500, { message: "status broke" })
+    if (path.endsWith("/report")) reports += 1
+    if (path === "/api/config") releaseConfig = () => answer(200, [])
+    else answer(200, [])
+  })
+  assert.equal((await dashboard()).status, 502)
+  assert.equal(typeof releaseConfig, "function", "the config read was still pending at the 502")
+  releaseConfig()
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(reports, 0)
+})

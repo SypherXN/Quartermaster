@@ -570,6 +570,38 @@ function isLiveReset(entry: BankedReset, now: number): entry is LiveBankedReset 
 const bankedResetKey = (sourceID: UsageSourceID, entry: LiveBankedReset) =>
   `${sourceID}\n${entry.kind}\n${entry.model ?? ""}\n${entry.expiresAt}`
 
+function latchedResetKey(behind: ReadonlySet<string>, baseKey: string, cycle: string | undefined): string | undefined {
+  const prefix = `${baseKey}\n`
+  for (const key of behind) {
+    if (key.startsWith(prefix)) return cycle === undefined || key === `${prefix}${cycle}` ? key : undefined
+  }
+  return undefined
+}
+
+/**
+ * Reliable identity of the quota cycle(s) a banked reset is judged against, or
+ * `undefined` when any longest-cycle target window cannot be read reliably.
+ */
+function bankedResetCycle(
+  entry: LiveBankedReset,
+  sourceID: UsageSourceID,
+  source: UsageSource,
+  now: number,
+): string | undefined {
+  const targets = bankedResetWindows(entry, sourceID, source.windows)
+    .map((window) => ({ window, cycleMs: windowCycleMs(window.name) }))
+  if (targets.length === 0 || targets.some(({ cycleMs }) => cycleMs === undefined)) return undefined
+  const longest = Math.max(...targets.map(({ cycleMs }) => cycleMs as number))
+  const cycles: string[] = []
+  for (const { window, cycleMs } of targets) {
+    if (cycleMs !== longest) continue
+    if (window.state === "unknown" || window.resetEstimated === true) return undefined
+    if (typeof window.resetsAt !== "number" || !Number.isFinite(window.resetsAt) || !(window.resetsAt > now)) return undefined
+    cycles.push(`${window.name}=${window.resetsAt}`)
+  }
+  return cycles.length === 0 ? undefined : cycles.sort().join(",")
+}
+
 /** Length of one cycle of a quota window, or `undefined` when its name does not say. */
 function windowCycleMs(name: string): number | undefined {
   const day = 24 * 60 * 60_000
@@ -666,10 +698,12 @@ export function bankedResetsBehind(
     for (const key of next) if (key.startsWith(`${sourceID}\n`)) next.delete(key)
     for (const entry of source.bankedResets) {
       if (!isLiveReset(entry, now) || entry.expiresAt - now > Math.max(horizonMs, BANKED_RESET_EARLY_CAP_MS)) continue
-      const key = bankedResetKey(sourceID, entry)
-      const wasBehind = previous.has(key)
-      const pace = bankedResetPace(entry, sourceID, source, observedAt, now, wasBehind)
-      if (pace === "behind" || (pace === "unknown" && wasBehind)) next.add(key)
+      const baseKey = bankedResetKey(sourceID, entry)
+      const cycle = bankedResetCycle(entry, sourceID, source, now)
+      const latchedKey = latchedResetKey(previous, baseKey, cycle)
+      const pace = bankedResetPace(entry, sourceID, source, observedAt, now, latchedKey !== undefined)
+      if (pace === "behind" && cycle !== undefined) next.add(`${baseKey}\n${cycle}`)
+      else if (pace === "unknown" && latchedKey !== undefined) next.add(latchedKey)
     }
   }
   return next
@@ -709,7 +743,9 @@ function applicableExpiringResetAt(
   const remaining = entry.expiresAt - now
   if (remaining > Math.max(horizonMs, BANKED_RESET_EARLY_CAP_MS)) return undefined
   if (!resetApplies(entry, sourceID, source, model)) return undefined
-  const pace = bankedResetPace(entry, sourceID, source, observedAt, now, behind.has(bankedResetKey(sourceID, entry)))
+  const baseKey = bankedResetKey(sourceID, entry)
+  const cycle = bankedResetCycle(entry, sourceID, source, now)
+  const pace = bankedResetPace(entry, sourceID, source, observedAt, now, latchedResetKey(behind, baseKey, cycle) !== undefined)
   if (pace === "on-track") return undefined
   return pace === "behind" || remaining <= horizonMs ? entry.expiresAt : undefined
 }

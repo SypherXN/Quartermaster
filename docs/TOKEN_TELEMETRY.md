@@ -414,8 +414,9 @@ revoked and never spends resets); a full disappearance at/after `expiresAt`
 was first seen gone after its expiry, not that expiry was proven. Only clean
 reads count: a source that is unauthenticated or reports an `error` never
 changes state (staleness is not gated), and a `checkedAt` more than 5 minutes
-in the future is ignored. An unchanged re-observation is not written, so
-`lastCheckedAt` is the time of the last change, not the last check. A damaged
+in the future is ignored. Each accepted observation rewrites the source record
+with the latest clean window snapshot and observation clock, but `lastCheckedAt`
+stays the time of the last inventory or event change, not the last check. A damaged
 stored inventory keeps its events and re-baselines on the next read. Because
 `parseBankedResets` drops malformed entries and keeps at most 20, an entry
 dropped or truncated upstream can look like a disappearance (`used`). The additive
@@ -446,11 +447,13 @@ window is ambiguous or unidentifiable (including `claude-agent` `general`
 resets, whose scope the provider does not state), when an entry appears
 re-keyed in the same observation (e.g. `expiresAt` changing from `null` to a
 date), or when two separate `used` events in one observation claim the same
-window. The ledger keeps the latest clean window snapshot and pending drops in
-memory and persists them inside the source record when the record is written,
-on a sharp pre-reset drop, and at most once every 5 minutes while resets are
-banked (re-reading and merging pending drops first so another instance's event
-or ambiguity is never overwritten). `used` still means only "removed before
+window. The ledger stores the latest clean window snapshot and pending drops in
+the source record, rewritten on every new observation (so a repeated snapshot is
+ignored by its observation clock, and `lastCheckedAt` stays the last change
+time). Each source's read-diff-write runs under a process-wide per-source lock
+shared with the token ledger, so several plugin instances observing one source
+cannot double-count a drop, mark it ambiguous, or overwrite another instance's
+event. `used` still means only "removed before
 expiry"; `dropped: true` corroborates a drop that looked like a reset but does
 not prove a spend. Storage failures are swallowed per source and never break
 routing or quota observation.
@@ -491,6 +494,13 @@ does not poll providers, trigger ingestion, or recover missed events. Reports
 do not expose session/message IDs, prompt contents, or raw errors. Session rows
 carry a short hash of the root session id, so repeated observations group
 together without publishing the identifier.
+
+A report RPC caller may send `compact: true` to leave `pluginAttribution`,
+`planAttribution` and `breakdown` out; they are then not computed. The default
+response is unchanged. The local dashboard sends it. The host drops a field that an older plugin does not
+declare, so that plugin returns the full report; if a host passes the field
+through and the plugin rejects `compact` by name, the dashboard repeats the
+request without it on the same host.
 
 Configured `tokenRates` add a partial `costs` estimate. Rates match the exact
 provider/model/variant tuple and include input/output price per million tokens,
@@ -612,6 +622,12 @@ timer; an idle ledger catches up on its next activity. A failed prune is retried
 on the next activity. Rows awaiting the next sweep still count in reports, so
 all-time totals do not temporarily drop; raw detail can remain for up to an
 extra day during active use. Report timestamp filters still apply normally.
+
+Provider-error, compaction, window and attribution reads apply their age and
+row limits on every read, using the same store scan that returns the rows. Their
+writes prune at most once every 24 hours per ledger instance (per project where
+the limit is per project), so rows past a limit can stay on disk until the next
+read or daily sweep but are never reported. Turn rows prune on reads only.
 
 History is all-time only. A `since`/`until` report reads retained rows and
 leaves lifetime rows out, so a 24-hour, 7-day or 30-day view is exactly that

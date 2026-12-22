@@ -25,6 +25,8 @@ export interface ReportQuery {
   until?: number
   limit: number
   offset: number
+  // Leave out pluginAttribution, planAttribution and breakdown without computing them.
+  compact?: boolean
 }
 
 export interface ModelTurnCost {
@@ -2177,34 +2179,43 @@ export async function buildQuartermasterReport(
   // History is older than the raw window, so a since/until view leaves it out.
   // Only an unfiltered view is all-time.
   const allTime = query.since === undefined && query.until === undefined
-  const ledgerRows = deps.tokenLedger.snapshot
-    ? await deps.tokenLedger.snapshot({})
-    : {
-        records: await deps.tokenLedger.list({}),
-        rollups: await (deps.tokenLedger.listRollups?.({}) ?? []),
-        lifetime: await (deps.tokenLedger.listLifetime?.({}) ?? []),
-      }
-  const [allErrors, allClaims, catalog, directUsageRows, allCompaction, allWindows, allTurns] = await Promise.all([
+  // A ranged view discards history, so it reads raw records only.
+  const tokenRows = async () => {
+    if (!allTime) return {
+      records: await deps.tokenLedger.list({}),
+      rollups: [] as TokenRollup[],
+      lifetime: [] as TokenLifetime[],
+    }
+    if (deps.tokenLedger.snapshot) return deps.tokenLedger.snapshot({})
+    return {
+      records: await deps.tokenLedger.list({}),
+      rollups: await (deps.tokenLedger.listRollups?.({}) ?? []),
+      lifetime: await (deps.tokenLedger.listLifetime?.({}) ?? []),
+    }
+  }
+  const directRows = async () => {
+    const ledger = deps.directUsageLedger
+    const empty = { rollups: [] as DirectUsageRollup[], lifetime: [] as DirectUsageLifetime[] }
+    if (!ledger) return { records: [] as DirectUsageRecord[], ...empty }
+    if (!allTime) return { records: await ledger.list(), ...empty }
+    // Snapshot recovers, folds and prunes under one lock, so raw and lifetime
+    // rows cannot disagree across a fold. Older fixtures fall back to separate reads.
+    if (ledger.snapshot) return ledger.snapshot()
+    return {
+      records: await ledger.list(),
+      rollups: await (ledger.listRollups?.() ?? []),
+      lifetime: await (ledger.listLifetime?.() ?? []),
+    }
+  }
+  const [ledgerRows, allErrors, allClaims, catalog, directUsageRows, allCompaction, allWindows, allTurns] = await Promise.all([
+    tokenRows(),
     // Errors follow the token view: every project, so a provider line can carry
     // the retries that belong to it.
     deps.errorLedger.list({ limit: 10_000 }),
-    deps.attributionLedger.list(deps.projectID),
+    // Claims feed only the sections a compact report leaves out.
+    query.compact ? Promise.resolve([] as PluginAttributionClaim[]) : deps.attributionLedger.list(deps.projectID),
     deps.catalog ? deps.catalog() : Promise.resolve(undefined),
-    // Snapshot recovers, folds and prunes under one lock, so raw and lifetime
-    // rows cannot disagree across a fold. Older fixtures fall back to separate reads.
-    deps.directUsageLedger
-      ? deps.directUsageLedger.snapshot
-        ? deps.directUsageLedger.snapshot()
-        : deps.directUsageLedger.list().then(async (records) => ({
-            records,
-            rollups: await (deps.directUsageLedger?.listRollups?.() ?? []),
-            lifetime: await (deps.directUsageLedger?.listLifetime?.() ?? []),
-          }))
-      : Promise.resolve({
-          records: [] as DirectUsageRecord[],
-          rollups: [] as DirectUsageRollup[],
-          lifetime: [] as DirectUsageLifetime[],
-        }),
+    directRows(),
     deps.compactionLedger ? deps.compactionLedger.list() : Promise.resolve([]),
     deps.windowLedger ? deps.windowLedger.list(deps.projectID) : Promise.resolve([]),
     // Every project: a delivered turn is counted wherever its session lives.
@@ -2677,17 +2688,20 @@ export async function buildQuartermasterReport(
       items: page,
     },
     modelVersions: { total: modelVersionItems.length, items: modelVersionItems },
-    pluginAttribution: summarizePluginUsage(deps.projectID, tokens, allClaims, query, rollups),
+    ...(query.compact ? {} as Pick<QuartermasterReport, "pluginAttribution">
+      : { pluginAttribution: summarizePluginUsage(deps.projectID, tokens, allClaims, query, rollups) }),
     compaction: summarizeCompaction(compaction, query, catalog),
     directUsage: summarizeDirectUsage(direct, directRollups, query),
     agentAttribution: summarizeAgentUsage(tokens, query, rollups, turns, allTokens.filter((record) => !excluded(record.hostProjectID))),
-    planAttribution: summarizePlanUsage(deps.plans, tokens, query, rollups),
+    ...(query.compact ? {} as Pick<QuartermasterReport, "planAttribution">
+      : { planAttribution: summarizePlanUsage(deps.plans, tokens, query, rollups) }),
     budgets: evaluateTokenBudgets(deps.budgets, allTokens, now, deps.projectID, { rates: deps.tokenRates, prices }),
     costs: estimateTokenCosts(tokens, deps.tokenRates, prices, { fallbackPrices: catalog?.quotaPrices }),
     ...(apiEquivalent === undefined ? {} : { apiEquivalent }),
     ...(servedModels === undefined ? {} : { servedModels }),
     errors: summarizeErrors(errors),
-    breakdown: summarizeUsageBreakdown(deps.projectID, tokens, allClaims, rollups),
+    ...(query.compact ? {} as Pick<QuartermasterReport, "breakdown">
+      : { breakdown: summarizeUsageBreakdown(deps.projectID, tokens, allClaims, rollups) }),
     archived: {
       source: "daily-rollups",
       complete: false,

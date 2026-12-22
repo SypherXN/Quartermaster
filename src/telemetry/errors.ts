@@ -87,6 +87,7 @@ async function scanAll(storage: Context["storage"]) {
 
 export class ProviderErrorLedger {
   private pending = Promise.resolve()
+  private lastPrunedAt: number | undefined
   private readonly storage: Context["storage"]
   private readonly now: () => number
   private readonly retentionMs: number
@@ -104,20 +105,21 @@ export class ProviderErrorLedger {
     if (!record) return Promise.reject(new TypeError("Invalid provider error record"))
     const write = this.pending.catch(() => {}).then(async () => {
       await this.storage.set(keyFor(record.id), record as unknown as Schema.Json)
+      // Reads enforce retention and the cap themselves; a write only tidies daily.
+      const now = this.now()
+      if (this.lastPrunedAt !== undefined && now - this.lastPrunedAt < DAY_MS) return
       await this.prune()
+      this.lastPrunedAt = now
     })
     this.pending = write
     return write
   }
 
   async list(query: ProviderErrorQuery = {}): Promise<ProviderErrorRecord[]> {
-    await this.serialize(() => this.prune())
+    const retained = await this.serialize(() => this.prune())
     const cutoff = this.now() - this.retentionMs
-    const entries = await scanAll(this.storage)
     const limit = Math.max(1, Math.min(PROVIDER_ERROR_MAX_RECORDS, Math.floor(query.limit ?? PROVIDER_ERROR_MAX_RECORDS)))
-    return entries.map((entry) => ({ entry, record: asRecord(entry.value) }))
-      .filter(({ entry, record }) => record !== undefined && entry.key === keyFor(record.id))
-      .map(({ record }) => record!)
+    return retained
       .filter((record) => record.observedAt >= cutoff && (query.since === undefined || record.observedAt >= query.since) && (query.until === undefined || record.observedAt <= query.until))
       .filter((record) => query.projectID === undefined || record.projectID === query.projectID)
       .filter((record) => query.providerID === undefined || record.providerID === query.providerID)
@@ -132,7 +134,7 @@ export class ProviderErrorLedger {
     return task
   }
 
-  private async prune(): Promise<void> {
+  private async prune(): Promise<ProviderErrorRecord[]> {
     const rows = (await scanAll(this.storage)).map((entry) => ({ entry, record: asRecord(entry.value) }))
     const keep = rows.filter(({ entry, record }) => record !== undefined && entry.key === keyFor(record.id) && record.observedAt >= this.now() - this.retentionMs)
       .sort((a, b) => b.record!.observedAt - a.record!.observedAt || b.record!.id.localeCompare(a.record!.id))
@@ -140,6 +142,7 @@ export class ProviderErrorLedger {
     const keys = new Set(keep.map(({ entry }) => entry.key))
     await Promise.all(rows.filter(({ entry, record }) => !record || (entry.key === keyFor(record.id) && !keys.has(entry.key)))
       .map(({ entry }) => this.storage.remove(entry.key)))
+    return keep.map(({ record }) => record!)
   }
 }
 

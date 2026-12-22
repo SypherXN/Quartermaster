@@ -137,6 +137,7 @@ async function scanAll(storage: StorageDomain) {
 
 export class WindowLedger {
   private pending = Promise.resolve()
+  private readonly lastPrunedAt = new Map<string | null, number>()
   private readonly storage: StorageDomain
   private readonly now: () => number
 
@@ -163,27 +164,33 @@ export class WindowLedger {
         ...(promptsSince === undefined ? {} : { promptsSince }),
       }
       await this.storage.set(keyFor(stored.sessionID), next as unknown as Schema.Json)
-      await this.prune(stored.projectID)
+      await this.pruneDaily(stored.projectID)
     })
     this.pending = write
     return write
   }
 
   async list(projectID: string): Promise<WindowRecord[]> {
-    await this.serialize(() => this.prune(projectID))
-    const cutoff = this.now() - RETENTION_MS
-    return (await scanAll(this.storage))
-      .map((entry) => asRecord(entry.value))
-      .filter((record): record is WindowRecord => record !== undefined && record.projectID === projectID && record.observedAt >= cutoff)
+    return this.serialize(() => this.prune(projectID))
   }
 
-  private serialize(work: () => Promise<void>) {
+  private serialize<T>(work: () => Promise<T>): Promise<T> {
     const run = this.pending.catch(() => {}).then(work)
-    this.pending = run
+    this.pending = run.then(() => {}, () => {})
     return run
   }
 
-  private async prune(projectID: string | null) {
+  // Reads enforce retention and the cap themselves; a write only tidies daily.
+  private async pruneDaily(projectID: string | null): Promise<void> {
+    const now = this.now()
+    const last = this.lastPrunedAt.get(projectID)
+    if (last !== undefined && now - last < DAY_MS) return
+    await this.prune(projectID)
+    this.lastPrunedAt.set(projectID, now)
+  }
+
+  // Returns the project's retained rows so a read needs no second scan.
+  private async prune(projectID: string | null): Promise<WindowRecord[]> {
     const cutoff = this.now() - RETENTION_MS
     const rows = (await scanAll(this.storage))
       .map((entry) => ({ key: entry.key, record: asRecord(entry.value) }))
@@ -195,5 +202,6 @@ export class WindowLedger {
     for (const row of rows) {
       if (!keep.has(row.key)) await this.storage.remove(row.key)
     }
+    return rows.filter((row) => keep.has(row.key)).map((row) => row.record!)
   }
 }

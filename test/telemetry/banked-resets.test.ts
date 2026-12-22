@@ -6,7 +6,6 @@ import {
   BANKED_RESET_EXPIRY_TOLERANCE_MS,
   BANKED_RESET_MAX_EVENTS_PER_SOURCE,
   BANKED_RESET_MAX_PRIOR_AGE_MS,
-  BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS,
   BankedResetLedger,
   type BankedResetEvent,
 } from "../../src/telemetry/banked-resets.ts"
@@ -157,7 +156,7 @@ test("[] is checked-none and removes inventory, while undefined leaves state unt
 
   await ledger.record(usageAt(3_000, []))
   history = await ledger.history("codex")
-  assert.equal(history?.lastCheckedAt, 2_500, "an unchanged observation is not written, so lastCheckedAt stays at the last change")
+  assert.equal(history?.lastCheckedAt, 2_500, "an unchanged observation keeps lastCheckedAt at the last change")
   assert.equal(history?.events.length, 1)
 })
 
@@ -512,7 +511,7 @@ test("windowValues are omitted when prior reading is missing, stale, too old, ro
   }
 })
 
-test("window snapshot persists across restarts with throttled writes", async () => {
+test("window snapshot persists on every observation while lastCheckedAt stays at the last change", async () => {
   const backing = new MemoryStorage()
   let writes = 0
   const storage: StorageDomain = {
@@ -529,15 +528,16 @@ test("window snapshot persists across restarts with throttled writes", async () 
   await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 50, futureReset)]))
   assert.equal(writes, 1, "baseline write")
 
-  // Unchanged inventory within the persist interval does not write.
+  // Unchanged inventory at a newer observation clock persists the latest window
+  // snapshot without advancing lastCheckedAt.
   now += 60_000
   await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 70, futureReset)]))
-  assert.equal(writes, 1, "no extra write within persist interval")
+  assert.equal(writes, 2, "one write per new observation")
+  assert.equal((await first.history("codex"))?.lastCheckedAt, 40_000_000, "lastCheckedAt remains last inventory change")
 
-  // Once the interval elapses while resets are banked, the checkpoint refreshes without advancing lastCheckedAt.
-  now += BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS
+  now += 60_000
   await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 85, futureReset)]))
-  assert.equal(writes, 2, "one throttled checkpoint write")
+  assert.equal(writes, 3)
   assert.equal((await first.history("codex"))?.lastCheckedAt, 40_000_000, "lastCheckedAt remains last inventory change")
 
   // Restart: a brand new ledger instance uses the persisted window snapshot.
@@ -554,6 +554,57 @@ test("window snapshot persists across restarts with throttled writes", async () 
     windowValues: [{ name: "secondary_7d", usedPercent: 85, dropped: true }],
     windowValuesAt: now - 60_000,
   })
+})
+
+test("two ledgers on one store: both observe 90 then both observe 0, and the later removal still records 90", async () => {
+  const storage = new MemoryStorage()
+  let now = 45_000_000
+  const preDropAt = now
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+  const a = new BankedResetLedger(storage, () => now)
+  const b = new BankedResetLedger(storage, () => now)
+
+  const full = snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)])
+  await Promise.all([a.record(full), b.record(full)])
+
+  now += 60_000
+  const empty = snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)])
+  await Promise.all([a.record(empty), b.record(empty)])
+
+  now += 4 * 60 * 60_000
+  const removal = snapshotWith("claude-agent", now, [], [win("7d", 10, futureReset)])
+  await a.record(removal)
+  const [event] = (await a.history("claude-agent"))?.events ?? []
+  assert.equal(event.type, "used")
+  assert.deepEqual(event.windowValues, [{ name: "7d", usedPercent: 90, dropped: true }])
+  assert.equal(event.windowValuesAt, preDropAt)
+})
+
+test("concurrent same removal from two ledgers records one used event", async () => {
+  const storage = new MemoryStorage()
+  let now = 46_000_000
+  const preDropAt = now
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+  const a = new BankedResetLedger(storage, () => now)
+  const b = new BankedResetLedger(storage, () => now)
+
+  const base = snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)])
+  await Promise.all([a.record(base), b.record(base)])
+  now += 60_000
+  const dropped = snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)])
+  await Promise.all([a.record(dropped), b.record(dropped)])
+
+  now += 60_000
+  const removal = snapshotWith("claude-agent", now, [], [win("7d", 10, futureReset)])
+  await Promise.all([a.record(removal), b.record(removal)])
+
+  const events = (await a.history("claude-agent"))?.events ?? []
+  assert.equal(events.length, 1, "the same removal is recorded once")
+  assert.equal(events[0].type, "used")
+  assert.deepEqual(events[0].windowValues, [{ name: "7d", usedPercent: 90, dropped: true }])
+  assert.equal(events[0].windowValuesAt, preDropAt)
 })
 
 test("cached inventory: 90% -> 0% still listed -> removed later records 90 (never 0), survives restart, and consumes once", async () => {
@@ -707,41 +758,28 @@ test("re-keyed Codex entry, null resetsAt, and conflicting used events in one ob
   }
 })
 
-test("checkpoint write re-reads and does not overwrite another ledger instance's event", async () => {
-  const backing = new MemoryStorage()
-  let injectOnSecondRead = false
+test("concurrent writes from two ledger instances keep the removal event", async () => {
+  const storage = new MemoryStorage()
   let now = 90_000_000
   const expiresAt = now + DAY
   const futureReset = now + 3 * DAY
 
-  const writerA = new BankedResetLedger(backing, () => now)
+  const writerA = new BankedResetLedger(storage, () => now)
   await writerA.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 50, futureReset)]))
 
-  let gets = 0
-  const racyStorage: StorageDomain = {
-    get: async (key) => {
-      gets += 1
-      if (injectOnSecondRead && gets === 2) {
-        // Simulate instance B recording a removal event between A's initial read and checkpoint write.
-        const writerB = new BankedResetLedger(backing, () => now)
-        await writerB.record(snapshotWith("codex", now + 1, [], [win("secondary_7d", 0, futureReset + DAY)]))
-      }
-      return backing.get(key)
-    },
-    set: (key, value) => backing.set(key, value),
-    remove: (key) => backing.remove(key),
-    scan: (options) => backing.scan(options),
-  }
-
-  now += BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS
-  injectOnSecondRead = true
-  const writerARacy = new BankedResetLedger(racyStorage, () => now)
-  await writerARacy.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 80, futureReset)]))
+  const writerB = new BankedResetLedger(storage, () => now)
+  now += 60_000
+  // A newer window reading from A races B's removal: the newer clock must win
+  // and the removal event must never be overwritten by the older observation.
+  const observation = snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 80, futureReset)])
+  now += 60_000
+  const removal = snapshotWith("codex", now, [], [win("secondary_7d", 0, futureReset + DAY)])
+  await Promise.all([writerA.record(observation), writerB.record(removal)])
 
   const history = await writerA.history("codex")
-  assert.equal(history?.events.length, 1, "instance B's event survived instance A's checkpoint write")
+  assert.equal(history?.events.length, 1)
   assert.equal(history?.events[0].type, "used")
-  assert.equal(history?.events[0].observedAt, now + 1)
+  assert.equal(history?.events[0].observedAt, now)
 })
 
 test("two qualifying drops before removal mark the window ambiguous and omit the figure", async () => {
@@ -801,45 +839,27 @@ test("partial drop (90 -> 70) and claude-agent general resets omit figures", asy
   }
 })
 
-test("interleaved checkpoint write merges pending drops and ambiguity wins across two ledgers", async () => {
-  const backing = new MemoryStorage()
+test("two distinct qualifying drops across ledger instances mark the window ambiguous", async () => {
+  const storage = new MemoryStorage()
   let now = 120_000_000
   const expiresAt = now + DAY
   const futureReset = now + 7 * DAY
+  const a = new BankedResetLedger(storage, () => now)
+  const b = new BankedResetLedger(storage, () => now)
 
-  const setup = new BankedResetLedger(backing, () => now)
-  await setup.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)]))
-
-  // Instance A captures a pending drop at t+1m, and before its write commits,
-  // instance B records a second qualifying drop at t+2m (same checkedAt/inventory).
-  let injectOnSecondRead = false
-  let gets = 0
-  const racyStorage: StorageDomain = {
-    get: async (key) => {
-      gets += 1
-      if (injectOnSecondRead && gets === 2) {
-        let bNow = now
-        const writerB = new BankedResetLedger(backing, () => bNow)
-        await writerB.record(snapshotWith("claude-agent", bNow, [weekly(1, expiresAt)], [win("7d", 80, futureReset)]))
-        bNow = now + 60_000
-        await writerB.record(snapshotWith("claude-agent", bNow, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
-      }
-      return backing.get(key)
-    },
-    set: (key, value) => backing.set(key, value),
-    remove: (key) => backing.remove(key),
-    scan: (options) => backing.scan(options),
-  }
+  await a.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)]))
+  // Instance A captures the first qualifying drop at t+1m.
+  now += 60_000
+  await a.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
+  // Instance B sees usage climb and drop sharply a second time before removal.
+  now += 60_000
+  await b.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 80, futureReset)]))
+  now += 60_000
+  await b.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 2, futureReset)]))
 
   now += 60_000
-  injectOnSecondRead = true
-  const writerA = new BankedResetLedger(racyStorage, () => now)
-  await writerA.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
-
-  // Because A and B recorded distinct qualifying drops, the merged state must be ambiguous -> no figure.
-  const reader = new BankedResetLedger(backing, () => now + 180_000)
-  await reader.record(snapshotWith("claude-agent", now + 180_000, [], [win("7d", 0, futureReset)]))
-  const [event] = (await reader.history("claude-agent"))?.events ?? []
+  await a.record(snapshotWith("claude-agent", now, [], [win("7d", 2, futureReset)]))
+  const [event] = (await a.history("claude-agent"))?.events ?? []
   assert.equal(event.type, "used")
-  assert.equal("windowValues" in event, false, "merged ambiguity wins over single pending drop")
+  assert.equal("windowValues" in event, false, "ambiguous across two ledger instances")
 })

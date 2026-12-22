@@ -93,6 +93,7 @@ export const QUARTERMASTER_RPC = Rpc.define({
         limit: { type: "integer", minimum: 1, maximum: REPORT_MAX_PAGE_SIZE },
         offset: { type: "integer", minimum: 0, maximum: REPORT_MAX_OFFSET },
         refresh: { type: "boolean" },
+        compact: { type: "boolean" },
         projects: {
           type: "array",
           items: object({ id: string, name: string, bucket: string, fallback: { type: "boolean" }, exclude: { type: "boolean" } }, ["id"]),
@@ -616,7 +617,7 @@ export async function registerQuartermasterRpc(
     async report(input, call) {
       if (!isRecord(input)) throw call.error("invalid_input", "Invalid report request.", { path: "request", message: "expected an object" })
       for (const key of Object.keys(input)) {
-        if (!["projectID", "since", "until", "limit", "offset", "refresh", "projects"].includes(key)) {
+        if (!["projectID", "since", "until", "limit", "offset", "refresh", "projects", "compact"].includes(key)) {
           throw call.error("invalid_input", "Unknown report field.", { path: key, message: "unknown field" })
         }
       }
@@ -641,6 +642,9 @@ export async function registerQuartermasterRpc(
       }
       if (input.refresh !== undefined && typeof input.refresh !== "boolean") {
         throw call.error("invalid_input", "Invalid refresh flag.", { path: "refresh", message: "expected a boolean" })
+      }
+      if (input.compact !== undefined && typeof input.compact !== "boolean") {
+        throw call.error("invalid_input", "Invalid compact flag.", { path: "compact", message: "expected a boolean" })
       }
       if (!reporting) return {
         apiVersion: QUARTERMASTER_API_VERSION,
@@ -682,6 +686,7 @@ export async function registerQuartermasterRpc(
         ...(input.until === undefined ? {} : { until: input.until as number }),
         limit,
         offset,
+        ...(input.compact === true ? { compact: true } : {}),
       }
       // Taken BEFORE the build: the build reads a snapshot from its own start, so a
       // write that lands mid-build is newer than the content. Stamping the later
@@ -696,7 +701,7 @@ export async function registerQuartermasterRpc(
       // `generatedAt` and `freshness` repeat on a memo hit: the same ledger state
       // is described by the same report, and the page polls for the figures.
       const memoKey = JSON.stringify([limit, offset, query.since === undefined, query.until ?? null,
-        input.projectID ?? null, input.projects ?? null])
+        input.projectID ?? null, input.projects ?? null, query.compact === true])
       const now = Date.now()
       const seq = ++reportBuilds
       // Takes the clock and revision as arguments: after a build both have moved.

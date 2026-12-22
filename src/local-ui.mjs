@@ -219,7 +219,7 @@ const ERROR_BODY_BYTES = 2_048
 // that cannot be read or parsed just means there is nothing extra to say. Only a
 // parsed message field is ever used, so a raw body is never echoed; a rejected
 // credential (401) says its piece from the status line alone, without the body.
-async function errorBodyMessage(response) {
+async function errorBodyMessage(response, rejected) {
   if (response.status === 401) return ""
   try {
     const reader = response.body?.getReader()
@@ -237,6 +237,7 @@ async function errorBodyMessage(response) {
     let message = ""
     try {
       const body = JSON.parse(text)
+      if (rejected && body?.type === "invalid_input") rejected.field = body.data?.path
       const found = body?.error?.message ?? body?.message ?? body?.error
       if (typeof found === "string") message = found
     } catch {
@@ -806,8 +807,12 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
     if (!response.ok) {
       // The host's own words are what tell a slow read from a rejected one. Only a
       // bounded slice is read; `target.pathname` carries no credentials or query.
-      const said = await errorBodyMessage(response)
-      throw Object.assign(new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}${said ? `: ${said}` : ""}`), { status: response.status })
+      const rejected = {}
+      const said = await errorBodyMessage(response, rejected)
+      const error = Object.assign(new Error(`OpenCode ${target.pathname} returned HTTP ${response.status}${response.status === 401 ? (endpoint.auth ? " (host rejected the supplied credentials)" : " (no credentials supplied)") : ""}${said ? `: ${said}` : ""}`), { status: response.status, rejectedField: rejected.field })
+      // Lets a caller repeat a rejected request on the host that rejected it.
+      // Non-enumerable: it holds a credential and must not show in a dumped error.
+      throw Object.defineProperty(error, "endpoint", { value: endpoint })
     }
     return JSON.parse(await readLimited(response))
   }
@@ -902,11 +907,12 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       return { id: provider.id, name: provider.name, models: byProvider.get(provider.id) ?? [] }
     })
   }
-  async function rpc(method, input) {
+  async function rpc(method, input, pinned) {
     const endpoint = new URL(`/api/rpc/quartermaster/${method}`, upstream)
     endpoint.searchParams.set("location[directory]", directory)
     // Reports scan the whole ledger; give the RPC calls more room than page reads.
-    const body = await upstreamJSON(endpoint, { method: "POST", body: JSON.stringify({ input }), timeoutMs: 60_000 })
+    const request = { method: "POST", body: JSON.stringify({ input }), timeoutMs: 60_000 }
+    const body = pinned ? await upstreamRequest(pinned, endpoint, request) : await upstreamJSON(endpoint, request)
     return body?.output
   }
   // `/api/location` guards the project scope on every provenance read; a caller
@@ -1139,18 +1145,35 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         const projectID = await projectIDForDirectory()
         // The plugin cannot see the host's project list, so the view is built here:
         // chat directories fold into one row, the reviewer's isolation sandbox is left out.
-        const [view, loaded] = await Promise.all([
+        // Everything below waits only on the location read, which also recovers a
+        // replaced host before any POST (a POST is never replayed).
+        let statusError
+        let requestedAt
+        const statusRequest = rpc("status", {}).catch((error) => { statusError = error; return null })
+        const reportRequest = Promise.all([
           projectView(upstream, upstreamJSON).catch(() => ({ entries: [], rows: [], listed: false })),
           // The request already resolved this project; one location read is enough.
           readProjectQuartermasterOptions(directory, readConfigurationSources).catch(() => null),
-        ])
-        const projects = ignoredProjectView(view, loaded?.config.ignoredProjectDirectories ?? [])
-        let statusError
-        const requestedAt = Date.now()
-        const [plans, reportResult] = await Promise.all([
-          rpc("status", {}).catch((error) => { statusError = error; return null }),
-          rpc("report", { limit: 100, offset: 0, ...range, ...forced, projects }).catch(() => null),
-        ])
+        ]).then(([view, loaded]) => {
+          const projects = ignoredProjectView(view, loaded?.config.ignoredProjectDirectories ?? [])
+          const input = { limit: 100, offset: 0, ...range, ...forced, projects }
+          requestedAt = Date.now()
+          // Already answered (a bad status): do not start a ledger scan nobody will read.
+          if (res.writableEnded) return null
+          // The page reads none of the sections `compact` omits. The host strips a
+          // field an older plugin does not declare; if it passes the field through
+          // instead, that plugin names it in its rejection, so ask the same host again.
+          return rpc("report", { ...input, compact: true })
+            .catch((error) => {
+              if (error?.status !== 400 || error.rejectedField !== "compact" || res.writableEnded) throw error
+              return rpc("report", input, error.endpoint)
+            })
+            .catch(() => null)
+        })
+        // Awaited only once status is known to be good; a rejection before then is not unhandled.
+        reportRequest.catch(() => {})
+        const sessionRequest = upstreamJSON(new URL("/api/session", upstream)).catch(() => null)
+        const plans = await statusRequest
         if (plans?.apiVersion !== 1 || !plans.plans || !plans.agents || !plans.workTypes)
           // Without this the page can only say "unavailable"; the status RPC's own
           // words are what distinguish a slow read from a rejected one.
@@ -1193,13 +1216,14 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
             ...(bankedResets === undefined ? {} : { bankedResets }),
             ...(bankedResetHistory === undefined ? {} : { bankedResetHistory }), windows }
         })
+        const reportResult = await reportRequest
         const report = reportResult?.apiVersion === 1 && reportResult.status === "ok" &&
           reportResult.totals && reportResult.costs ? reportResult : null
         // Titles live on the host, not in the ledger; attach them so the sessions
         // table can name a row instead of showing only an id prefix.
         if (report?.sessions?.items?.length) {
           try {
-            const listed = await upstreamJSON(new URL("/api/session", upstream))
+            const listed = await sessionRequest
             const rows = Array.isArray(listed) ? listed : Array.isArray(listed?.data) ? listed.data : []
             const titles = new Map(rows
               .filter((row) => typeof row?.id === "string" && typeof row.title === "string" && row.title.trim())
@@ -1239,8 +1263,8 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
           ...(Number.isSafeInteger(plans.bankedResetExpiryHorizonMs) && plans.bankedResetExpiryHorizonMs > 0
             ? { bankedResetExpiryHorizonMs: plans.bankedResetExpiryHorizonMs } : {}),
           ...(cooldowns ? { cooldowns } : {}),
-          // The page reads none of the three stripped sections; the status RPC
-          // keeps them for other consumers.
+          // The page reads none of the three stripped sections; the report RPC
+          // still returns them to other consumers.
           report: report ? dashboardReport(report) : null,
           // Additive. True when the report was built before this request, i.e. the
           // plugin's memo answered; the page then labels telemetry with the report's

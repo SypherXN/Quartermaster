@@ -1322,6 +1322,37 @@ test("bankedResetsBehind keeps its answer when a reading says nothing", () => {
   assert.equal(quotaExpiringBankedReset(sources, [], read(70), DAY, at, cleared)(model), undefined, "after drop, 105% reads as on track")
 })
 
+test("bankedResetsBehind scopes the latch to its target quota cycle across rollovers", () => {
+  const at = 100 * DAY
+  const horizon = 10 * DAY
+  const sources = { openai: "codex" }
+  const model: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
+  const readAt = (now: number, usedPercent: number, resetsAt: number, over: Partial<UsageSource> = {}) => readingAt(now, {
+    codex: {
+      ...freshSourceAt(now, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt }]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 9 * DAY }], ...over,
+    },
+  })
+
+  // Behind pace in cycle 1 (resets at at + 3d, 4d elapsed, 30% used -> 52.5% before reset).
+  const behind = bankedResetsBehind(new Set(), sources, readAt(at, 30, at + 3 * DAY), horizon, at)
+  assert.equal(behind.size, 1)
+
+  // Unreadable reading keeps the cycle-1 latch.
+  const unreadable = bankedResetsBehind(behind, sources, readAt(at, 30, at + 3 * DAY, {
+    windows: [{ name: "secondary_7d", usedPercent: 30, state: "unknown", resetsAt: at + 10 * DAY }],
+  }), horizon, at)
+  assert.deepEqual(unreadable, behind, "unreliable rollover keeps the old latch")
+
+  // Next cycle already past 1/7 elapsed with no earlier reading (at + 7d, resets at at + 10d, 4d elapsed,
+  // 2d left until expiry at at + 9d -> 70% * 6/4 = 105% projected).
+  const rolledRead = readAt(at + 7 * DAY, 70, at + 10 * DAY)
+  const rolled = bankedResetsBehind(behind, sources, rolledRead, horizon, at + 7 * DAY)
+  assert.equal(rolled.size, 0, "new cycle drops the old cycle's latch even without a reading in its first 1/7")
+  assert.equal(quotaExpiringBankedReset(sources, [], rolledRead, horizon, at + 7 * DAY, behind)(model), undefined,
+    "old cycle's latch cannot keep a 105% projection boosted in the new cycle")
+})
+
 test("banked reset pace handles multiple resets per source, same-length windows, long horizons, and antigravity 99.5/109.5", () => {
   const at = 100 * DAY
   const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }

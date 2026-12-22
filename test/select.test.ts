@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { modelKey, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS } from "../src/select.ts"
+import { preferExpiringBankedResets } from "../src/decision.ts"
 import type { ModelEligibility } from "../src/select.ts"
 import type { ModelRef } from "../src/config.ts"
 
@@ -231,6 +232,31 @@ test("earlier plan slots beat a sticky fallback and pins keep precedence", () =>
 test("a literal-only plan ignores category stickiness", () => {
   const config = { plans: { review: [primary, backup] }, agents: { reviewer: "review" } }
   const result = selectAgentModel(config, "reviewer", registry, bothEligible, 100, undefined, undefined, undefined, { model: backup, lastActiveAt: 0 })
+  assert.equal(result.status, "selected")
+  if (result.status === "selected") {
+    assert.equal(result.model, primary)
+    assert.equal(result.reason.code, "highest-priority-eligible")
+  }
+})
+
+test("a sticky fallback does not jump ahead of a hard-priority model already first when promotion keeps order", () => {
+  const config = {
+    categories: { hard: { models: [primary, backup] } },
+    plans: { review: [{ category: "hard" }] },
+    agents: { reviewer: "review" },
+    providerPriority: ["a"],
+  }
+  const order = Object.assign(
+    (category: { models: readonly ModelRef[] }) => category.models,
+    {
+      promote: (models: readonly ModelRef[]) =>
+        preferExpiringBankedResets(models, (model) => model === primary ? 1_000 : undefined, () => true),
+    },
+  )
+  const result = selectAgentModel(
+    config, "reviewer", registry, bothEligible, 100, undefined, undefined, order,
+    { model: backup, lastActiveAt: 0 },
+  )
   assert.equal(result.status, "selected")
   if (result.status === "selected") {
     assert.equal(result.model, primary)

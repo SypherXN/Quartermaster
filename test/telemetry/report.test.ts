@@ -7,6 +7,7 @@ import { projectRetryError, ProviderErrorLedger } from "../../src/telemetry/erro
 import { PluginAttributionLedger } from "../../src/telemetry/attribution.ts"
 import { DirectUsageLedger } from "../../src/telemetry/direct-usage.ts"
 import { TokenLedger } from "../../src/telemetry/ledger.ts"
+import { CompactionLedger } from "../../src/telemetry/compaction.ts"
 import { buildQuartermasterReport } from "../../src/telemetry/report.ts"
 import { sessionKey } from "../../src/telemetry/session-key.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
@@ -950,4 +951,27 @@ test("model rows expose observed completed turnCost with mixed, unpriced, range,
   assert.equal(allGpt5?.minUsd, 0.1)
   assert.equal(allGpt5?.maxUsd, 9)
   assert.ok(Math.abs((allGpt5?.avgUsd ?? 0) - (0.1 + 0.3 + 9 + 9) / 4) < 1e-12)
+})
+
+test("an unscoped compaction read applies the per-project cap to every project", async () => {
+  const values = new Map<string, any>()
+  const storage = {
+    get: async (key: string) => values.get(key),
+    set: async (key: string, value: any) => { values.set(key, value) },
+    remove: async (key: string) => { values.delete(key) },
+    scan: async ({ prefix }: { prefix: string }) => ({
+      entries: [...values].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })),
+    }),
+  }
+  const ledger = new CompactionLedger(storage as never, () => 1_000, 10_000, 1)
+  for (const [index, projectID] of ["a", "a", "b", "b", null, null].entries()) {
+    await ledger.ingest({
+      hostEventID: `event-${index}`, projectID, sessionKey: null, sourceEvent: "session.compaction.ended",
+      reason: null, providerID: null, modelID: null, variant: null, completedAt: index,
+      counts: null, usageStatus: "missing", partial: false,
+    })
+  }
+  assert.equal(values.size, 6, "later writes the same day leave every project over its cap")
+  assert.deepEqual((await ledger.list()).map((record) => record.hostEventID), ["event-1", "event-3", "event-5"])
+  assert.equal(values.size, 3)
 })

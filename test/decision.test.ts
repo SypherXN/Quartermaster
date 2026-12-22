@@ -414,4 +414,12 @@ test("preferExpiringBankedResets promotes only eligible expiring models in soone
     ["a/two", "c/four", "a/one", "b/three"],
     "ineligible candidate stays unpromoted in its original relative position",
   )
+
+  // Already-first qualifying model(s) in order return the input reference untouched.
+  const firstOnly = (entry: ModelRef) => entry.modelID === "one" ? now + 20 * minute : undefined
+  assert.equal(
+    preferExpiringBankedResets(models, firstOnly, () => true),
+    models,
+    "returns the original list untouched when order is unchanged",
+  )
 })

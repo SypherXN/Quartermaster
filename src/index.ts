@@ -260,8 +260,12 @@ export default Plugin.define({
       const windowLedger = new WindowLedger(ctx.storage)
       const turnLedger = new TurnLedger(ctx.storage)
       const projectID = ctx.location.project.id
+      let routing: Awaited<ReturnType<typeof registerAgentRouting>> = undefined
       const modules = await ModuleCooldowns.load(config, ctx.storage, projectID, Date.now,
-        directory ? () => adoptProjectQuartermasterOptions(config, directory, readConfiguration) : undefined,
+        directory ? async () => {
+          await adoptProjectQuartermasterOptions(config, directory, readConfiguration)
+          routing?.settingsAdopted()
+        } : undefined,
         () => readUsageStatus(ctx))
       if (configurationError) modules.noteConfigurationFailure(configurationError)
       const budgetGate = config.budgets?.length
@@ -279,7 +283,7 @@ export default Plugin.define({
           console.warn(`[quartermaster] opencode-usage status unavailable: ${usage.reason}`)
         }
       }
-      const routing = await registerAgentRouting(ctx, config, usage, budgetGate, readConfiguration, quotaValues, globalThis.fetch)
+      routing = await registerAgentRouting(ctx, config, usage, budgetGate, readConfiguration, quotaValues, globalThis.fetch)
       try {
         const rpc = await registerQuartermasterRpc(ctx, config, routing, usage, {
           projectID,

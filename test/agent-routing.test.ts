@@ -1087,6 +1087,240 @@ test("routing.status passes bankedResets through only when the usage source carr
   }
 })
 
+test("refresh retries host reload when boostedFingerprint changed and reload rejected", async () => {
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const expiresAt = new Date(nowMs + 2 * 60 * 60_000).toISOString()
+  const routed = parseConfig({
+    categories: { main: { models: ["provider-a/primary", "provider-b/backup"] } },
+    plans: { review: [{ category: "main" }] },
+    agents: { reviewer: "review" },
+    usageSources: { "provider-a": "codex" },
+    preferExpiringBankedResets: true,
+    bankedResetExpiryHorizonMs: 24 * 60 * 60_000,
+  })
+  const base = { authenticated: true, checkedAt: nowIso, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const snapshot = (bankedResets: unknown[]) => ({
+    schemaVersion: 1, updatedAt: nowIso, models: { go: {} },
+    sources: { go: base, codex: { ...base, bankedResets }, cursor: base },
+  })
+  let current = snapshot([])
+  let failReload = false
+  let reloads = 0
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [
+      { providerID: "provider-a", id: "primary", enabled: true },
+      { providerID: "provider-b", id: "backup", enabled: true },
+    ] }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => current }),
+    agent: {
+      transform: async () => ({ dispose: async () => {} }),
+      reload: async () => {
+        reloads += 1
+        if (failReload) throw new Error("reload rejected")
+      },
+    },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  } as never, routed, normalizeUsageSnapshot(current, nowMs))
+  try {
+    assert.ok(routing)
+    reloads = 0
+    // Only boosted state changes (eligibility and registry stay identical).
+    current = snapshot([{ kind: "weekly", count: 1, expiresAt }])
+    failReload = true
+    await assert.rejects(routing.refresh(), /reload rejected/)
+    assert.equal(reloads, 1)
+    failReload = false
+    const retried = await routing.refresh()
+    assert.equal(retried, true, "rejected reload must be retried on the next refresh")
+    assert.equal(reloads, 2)
+  } finally {
+    await routing?.dispose()
+  }
+})
+
+test("behind-pace banked reset latch is skipped and cleared while preferExpiringBankedResets is off", async () => {
+  const day = 24 * 60 * 60_000
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const expiresAt = new Date(nowMs + 2 * day).toISOString()
+  const resetsAt = new Date(nowMs + 3 * day).toISOString()
+  const base = { authenticated: true, checkedAt: nowIso, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const snapshot = (usedPercent: number) => ({
+    schemaVersion: 1, updatedAt: nowIso, models: { go: {} },
+    sources: {
+      go: base,
+      codex: {
+        ...base,
+        windows: [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt }],
+        bankedResets: [{ kind: "weekly", count: 1, expiresAt }],
+      },
+      cursor: base,
+    },
+  })
+  const routed = parseConfig({
+    categories: { main: { models: ["provider-a/primary"] } },
+    plans: { review: [{ category: "main" }] },
+    agents: { reviewer: "review" },
+    usageSources: { "provider-a": "codex" },
+    preferExpiringBankedResets: false,
+    bankedResetExpiryHorizonMs: day,
+  })
+  let current = snapshot(30) // behind pace (30% at 4d/7d)
+  const initial = normalizeUsageSnapshot(current, nowMs)
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => current }),
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  } as never, routed, initial)
+  try {
+    assert.ok(routing)
+    // Flip on and read 70% (105% projection): must NOT be boosted because 30% was ignored while off.
+    ;(routed as { preferExpiringBankedResets: boolean }).preferExpiringBankedResets = true
+    current = snapshot(70)
+    await routing.refresh()
+    const afterOff = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(afterOff.boostedModels, undefined, "latch must not accumulate while preferExpiringBankedResets is off")
+
+    // Latch at 30% while on, then turn off and refresh to clear it, then flip back on at 70% (105%).
+    current = snapshot(30)
+    await routing.refresh()
+    const whileLatched = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(whileLatched.boostedModels?.length, 1, "sanity: behind-pace reading latches while enabled")
+
+    ;(routed as { preferExpiringBankedResets: boolean }).preferExpiringBankedResets = false
+    await routing.refresh()
+    ;(routed as { preferExpiringBankedResets: boolean }).preferExpiringBankedResets = true
+    current = snapshot(70)
+    await routing.refresh()
+    const afterClear = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(afterClear.boostedModels, undefined, "turning preferExpiringBankedResets off clears any existing latch")
+  } finally {
+    await routing?.dispose()
+  }
+})
+
+test("refresh retries host reload after a rejected eligibility or registry reload", async () => {
+  const routed = parseConfig({
+    categories: { main: { models: ["provider-a/primary", "provider-b/backup"] } },
+    plans: { review: [{ category: "main" }] },
+    agents: { reviewer: "review" },
+  })
+  let models = [
+    { providerID: "provider-a", id: "primary", enabled: true },
+    { providerID: "provider-b", id: "backup", enabled: true },
+  ]
+  let failReload = false
+  let reloads = 0
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: models }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => { throw new Error("not configured") } }),
+    agent: {
+      transform: async () => ({ dispose: async () => {} }),
+      reload: async () => {
+        reloads += 1
+        if (failReload) throw new Error("reload rejected")
+      },
+    },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  } as never, routed)
+  try {
+    assert.ok(routing)
+    reloads = 0
+    // Registry change whose reload rejects must still be retried when nothing else changes.
+    models = [{ providerID: "provider-a", id: "primary", enabled: true }]
+    failReload = true
+    await assert.rejects(routing.refresh(), /reload rejected/)
+    assert.equal(reloads, 1)
+    failReload = false
+    const retriedRegistry = await routing.refresh()
+    assert.equal(retriedRegistry, true, "rejected registry reload must be retried")
+    assert.equal(reloads, 2)
+
+    // Eligibility change whose reload rejects must also be retried.
+    const next = new Map([["provider-a/primary", { status: "limited" as const }]])
+    failReload = true
+    await assert.rejects(routing.refresh(next), /reload rejected/)
+    assert.equal(reloads, 3)
+    failReload = false
+    const retriedEligibility = await routing.refresh(next)
+    assert.equal(retriedEligibility, true, "rejected eligibility reload must be retried")
+    assert.equal(reloads, 4)
+  } finally {
+    await routing?.dispose()
+  }
+})
+
+test("adopting preferExpiringBankedResets=false via status clears the reset latch without a usage read", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-adopt-clear-"))
+  const day = 24 * 60 * 60_000
+  const nowMs = Date.now()
+  const nowIso = new Date(nowMs).toISOString()
+  const expiresAt = new Date(nowMs + 2 * day).toISOString()
+  const resetsAt = new Date(nowMs + 3 * day).toISOString()
+  const base = { authenticated: true, checkedAt: nowIso, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const snapshot = (usedPercent: number) => ({
+    schemaVersion: 1, updatedAt: nowIso, models: { go: {} },
+    sources: {
+      go: base,
+      codex: {
+        ...base,
+        windows: [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt }],
+        bankedResets: [{ kind: "weekly", count: 1, expiresAt }],
+      },
+      cursor: base,
+    },
+  })
+  const settingsPath = join(directory, "quartermaster.jsonc")
+  const settings = (preferExpiringBankedResets: boolean) => JSON.stringify({
+    categories: { main: { models: ["provider-a/primary"] } },
+    plans: { review: [{ category: "main" }] },
+    agents: { reviewer: "review" },
+    usageSources: { "provider-a": "codex" },
+    preferExpiringBankedResets,
+    bankedResetExpiryHorizonMs: day,
+  })
+  const routed = parseConfig(JSON.parse(settings(true)))
+  let current = snapshot(30) // behind pace -> latches on startup
+  await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+  await writeFile(settingsPath, settings(true))
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [{ providerID: "provider-a", id: "primary", enabled: true }] }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => current }),
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+    location: { directory },
+  } as never, routed, normalizeUsageSnapshot(current, nowMs), undefined, fixtureConfiguration)
+  try {
+    assert.ok(routing)
+    const latched = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(latched.boostedModels?.length, 1, "sanity: latch is active initially")
+
+    // Adopt preferExpiringBankedResets=false through status() without any refresh()/recordUsage().
+    await writeFile(settingsPath, settings(false))
+    const disabledStatus = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(disabledStatus.boostedModels, undefined)
+
+    // Now re-enable with a 105% projection reading: the cleared latch must not revive the old stop line.
+    // Adopt the re-enabled settings first: a refresh under the disabled ones
+    // would clear the latch by itself.
+    await writeFile(settingsPath, settings(true))
+    await routing.status()
+    current = snapshot(70)
+    await routing.refresh()
+    const afterReenable = await routing.status() as { boostedModels?: unknown[] }
+    assert.equal(afterReenable.boostedModels, undefined, "adopting disabled settings must clear the latch")
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test("the options RPC write invalidates routing's shared adoption at once", async () => {
   const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-rpc-"))
   let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
@@ -2363,6 +2597,42 @@ test("a quota-text persistence failure is caught, capped, and later events still
     assert.deepEqual(sessions.s.model, { providerID: "provider-b", id: "backup" })
   } finally {
     console.warn = originalWarn
+    await routing?.dispose()
+  }
+})
+
+test("a rejected pin or budget reload is retried by the next refresh", async () => {
+  const routed = parseConfig({ plans: { review: ["provider-a/primary", "provider-b/backup"] }, agents: { reviewer: "review" } })
+  let failReload = false
+  let reloads = 0
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [
+      { providerID: "provider-a", id: "primary", enabled: true },
+      { providerID: "provider-b", id: "backup", enabled: true },
+    ] }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => { throw new Error("not configured") } }),
+    agent: {
+      transform: async () => ({ dispose: async () => {} }),
+      reload: async () => {
+        reloads += 1
+        if (failReload) throw new Error("reload rejected")
+      },
+    },
+    session: { hook: async () => ({ dispose: async () => {} }) },
+  } as never, routed)
+  try {
+    assert.ok(routing)
+    for (const change of [() => routing.pin("reviewer", { providerID: "provider-b", modelID: "backup" }), () => routing.refreshBudgets()]) {
+      reloads = 0
+      failReload = true
+      await assert.rejects(change(), /reload rejected/)
+      failReload = false
+      assert.equal(await routing.refresh(), true, "the rejected reload is retried")
+      assert.equal(reloads, 2)
+      assert.equal(await routing.refresh(), false, "a successful reload is not repeated")
+    }
+  } finally {
     await routing?.dispose()
   }
 })
