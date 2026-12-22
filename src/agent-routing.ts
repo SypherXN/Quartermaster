@@ -11,7 +11,7 @@ import {
   orderCategoryByWeightedPriority, preferExpiringBankedResets,
 } from "./decision.ts"
 import {
-  buildQuotaEligibility, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  bankedResetsBehind, buildQuotaEligibility, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
 } from "./eligibility.ts"
 import { classifyAssistantQuotaText, classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
 import { applyLocalHealth, LocalHealth } from "./local-health.ts"
@@ -226,8 +226,15 @@ export async function registerAgentRouting(
   const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
     (from, through) => measuredLedger.recordsBetween(from, through))
   const bankedResetHistory = new BankedResetLedger(ctx.storage)
+  // Which banked resets are behind pace, for the higher stop line. Only a new
+  // usage reading moves it, so status and diagnostics cannot.
+  // ponytail: per instance and in memory; after a restart a reset between the
+  // start and stop lines reads as on track. Persist it if that ever matters.
+  let behindResets: ReadonlySet<string> = new Set()
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
+    // Before the first await: routing must not see this reading with the old set.
+    behindResets = bankedResetsBehind(behindResets, config.usageSources, result, config.bankedResetExpiryHorizonMs, now)
     try {
       if (result && estimates.observe(result, now)) await estimates.save(ctx.storage)
     } catch {
@@ -309,7 +316,7 @@ export async function registerAgentRouting(
       ? new Set(registry.map(modelKey))
       : undefined
     const expiringResetAt = registered !== undefined
-      ? quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now)
+      ? quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
       : undefined
     const eligible = registered !== undefined && currentEligibility !== undefined
       ? (model: ModelRef) => isCandidateEligible(model, registered, currentEligibility, now, busy)
@@ -394,11 +401,39 @@ export async function registerAgentRouting(
   const fingerprint = (map: ReadonlyMap<string, ModelEligibility>) =>
     JSON.stringify([...map].sort(([a], [b]) => a.localeCompare(b)))
 
+  const boostedFingerprint = (map: ReadonlyMap<string, ModelEligibility>, now: number) => {
+    if (!config.preferExpiringBankedResets) return ""
+    const registered = new Set(registry.map(modelKey))
+    const expiringResetAt = quotaExpiringBankedReset(
+      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
+    const entries: Array<[string, number]> = []
+    const seen = new Set<string>()
+    for (const planID of Object.values(config.agents)) {
+      const plan = Object.hasOwn(config.plans, planID) ? config.plans[planID] : undefined
+      if (!plan) continue
+      for (const item of plan) {
+        if (!("category" in item) || !Object.hasOwn(config.categories, item.category)) continue
+        for (const model of config.categories[item.category].models) {
+          const key = modelKey(model)
+          if (seen.has(key)) continue
+          seen.add(key)
+          if (!isCandidateEligible(model, registered, map, now)) continue
+          const expiresAt = expiringResetAt(model)
+          if (expiresAt !== undefined) entries.push([key, expiresAt])
+        }
+      }
+    }
+    return entries.length === 0 ? "" : JSON.stringify(entries.sort(([a], [b]) => a.localeCompare(b)))
+  }
+  let boostedState = boostedFingerprint(eligibility, Date.now())
+
   const applyCurrent = async () => {
     const now = Date.now()
     const before = fingerprint(eligibility)
+    const beforeBoosted = boostedState
     eligibility = failures.apply(baseSnapshot(now), registry, now)
-    const changed = before !== fingerprint(eligibility)
+    boostedState = boostedFingerprint(eligibility, now)
+    const changed = before !== fingerprint(eligibility) || beforeBoosted !== boostedState
     if (changed) await requestReload()
     return changed
   }
@@ -427,6 +462,7 @@ export async function registerAgentRouting(
     if (refreshPromise) return refreshPromise
     refreshPromise = (async () => {
       const before = fingerprint(eligibility)
+      const beforeBoosted = boostedState
       const nextRegistry = (await ctx.model.list()).data.filter((model) => model.enabled).map(modelRef)
       const registryChanged = registry.length !== nextRegistry.length || registry.some((model) =>
         !nextRegistry.some((candidate) => sameModelRef(model, candidate)),
@@ -445,8 +481,9 @@ export async function registerAgentRouting(
       }
       const now = Date.now()
       eligibility = failures.apply(baseSnapshot(now), registry, now)
+      boostedState = boostedFingerprint(eligibility, now)
       availabilityCheckedAt = now
-      const changed = registryChanged || before !== fingerprint(eligibility)
+      const changed = registryChanged || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
       if (changed) await requestReload()
       return changed
     })().finally(() => {
@@ -1338,7 +1375,7 @@ export async function registerAgentRouting(
     const registered = new Set(registry.map(modelKey))
     const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
     const expiringResetAt = quotaExpiringBankedReset(
-      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now)
+      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
     // No session ID is empty, so every live exclusive hold counts as busy.
     const busy = (model: ModelRef) => leases.peekBlocks("", model)
     const members = new Map(Object.values(config.categories)

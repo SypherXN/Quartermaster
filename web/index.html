@@ -2083,6 +2083,7 @@ function bankedResetChip(item,now,horizon,source){
  const advice=bankedSpendSuggestion(item,source,now,horizon)
  const expired=item.expiresAt!==null&&item.expiresAt<=now
  const expiring=bankedResetExpiring(item,now,horizon)
+ // Fixed horizon notice; routing has its own pace-aware trigger (see PROVIDER_STRATEGY.md).
  const expiry=item.expiresAt===null?'':expired?` · expired ${ageText(item.expiresAt,now)}`:` · expires ${ageText(item.expiresAt,now)}`
  const title=[item.expiresAt===null?'No expiry reported':`${expired?'Expired':'Expires'} ${new Date(item.expiresAt).toLocaleString()}`,
   ...(expiring?['Expiring soon.']:[]),
@@ -2153,6 +2154,7 @@ function paintOverviewBanked(){
   h('div',{class:'panel-head'},
    h('div',{},h('h2',{id:'overview-banked-heading',text:'Banked resets'}),h('p',{text:`Informational · display-only by default; used for routing only when enabled, never spent. Expiring soon: expires ${ageText(now+horizon,now)} or less.`})),
    expiringTotal?h('span',{class:'badge amber',text:`${expiringTotal} expiring soon`}):null),
+  h('p',{class:'hint',text:'Expiring soon is a fixed notice, not the routing rule. Routing may start up to 7 days out when projected use falls short; it stops once on track.'}),
   h('div',{class:'banked-summary'},...providers)))
 }
 // The visible quota view; paintUsage repaints the Efficiency pane only while it shows.
@@ -3021,7 +3023,7 @@ function preferredPlace(row,list){
  const at=family<0?list.indexOf(row.providerID):family
  return at<0?undefined:at
 }
-// Models the router moves to the front because a banked reset expires soon. This is current state,
+// Models the router moves to the front: a banked reset expires soon and the pace is behind. This is current state,
 // so it comes from the newest dashboard read, never from a cached time range, and it lapses with
 // the expiry or when no read has succeeded for five minutes.
 function currentBoosts(){
@@ -3099,7 +3101,7 @@ function routingBoostBadge(items){
  const models=items.slice(0,3).map(item=>multi?`${item.modelID} (${routingTime(item.expiresAt)})`:item.modelID)
  if(items.length>3)models.push(`+${items.length-3} more`)
  return h('div',{class:'boost-row',title:items.map(item=>`${item.providerID}/${item.modelID} · expires ${timeText(item.expiresAt)}`).join('\n')},
-  h('span',{class:'badge amber',text:`reset imminent · expires ${routingTime(soonest)}`}),
+  h('span',{class:'badge amber',text:`reset soon · expires ${routingTime(soonest)}`}),
   h('span',{class:'mono boost-models',text:models.join(', ')}))
 }
 function routingStrategyCard(title,description,badge,rows,basis,providerBoosts=boostsByProvider()){
@@ -3179,13 +3181,13 @@ function routingInOrderCard(){
    const item=row.boost
     ?h('span',{class:'chain-item reset-imminent-item',title:`Expires ${timeText(row.boost)}`},
       h('span',{class:'mono',text:label}),
-      h('span',{class:'badge amber',text:`reset imminent · expires ${routingTime(row.boost)}`}))
+      h('span',{class:'badge amber',text:`reset soon · expires ${routingTime(row.boost)}`}))
     :h('span',{class:'chain-item mono',text:label})
    return index?[h('span',{class:'chain-sep','aria-hidden':'true',text:'→'}),item]:[item]
   })):h('span',{class:'mono',text:'This chain is empty.'})
   return h('tr',hasBoost?{class:'reset-imminent'}:{},h('td',{class:'mono',text:`@${name}`}),h('td',{},chain))
  })
- card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},anyBoost?h('caption',{class:'hint',text:'Models marked reset imminent move to the front for new sessions, soonest expiry first, behind any sticky session or manual pin.'}):null,h('thead',{},h('tr',{},h('th',{scope:'col',text:'Category'}),h('th',{scope:'col',text:'Order'}))),h('tbody',{},...body))))
+ card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},anyBoost?h('caption',{class:'hint',text:'Models marked reset soon move to the front for new sessions, soonest expiry first, behind any sticky session or manual pin.'}):null,h('thead',{},h('tr',{},h('th',{scope:'col',text:'Category'}),h('th',{scope:'col',text:'Order'}))),h('tbody',{},...body))))
  return card
 }
 function routingCategoryCard(name,category){
@@ -3197,7 +3199,7 @@ function routingCategoryCard(name,category){
  // Weighted pace previews each provider's slice of the fresh headroom; one provider's weight
  // is counted once no matter how many of its models or variants the category lists.
  const weighted=routingWeighted(pick), boosted=rows.some(row=>row.boost)
- if(boosted)card.append(h('p',{class:'hint',text:`Models marked reset imminent go first for new sessions, soonest expiry first, behind any sticky session or manual pin.${weighted?' This overrides the weighted draw, so the shares show the split without it.':''}`}))
+ if(boosted)card.append(h('p',{class:'hint',text:`Models marked reset soon go first for new sessions while projected use of the refilled window falls short of its cutoff; when pace can't be measured, the horizon alone decides. Soonest expiry first, behind any sticky session or manual pin.${weighted?' This overrides the weighted draw, so the shares show the split without it.':''}`}))
  const weightProducts=[]
  if(weighted)for(const row of rows){
   const value=row.clock.freshHeadroom?.value
@@ -3232,7 +3234,7 @@ function routingCategoryCard(name,category){
   const line=[window?.label||'',known(window?.percent)?`${number(window.percent)}% used`:'',...notes].filter(Boolean).join(' · ')
   const label=row.variant?`${row.id} · ${row.variant}`:row.id
     const shownPace=weighted?row.clock.freshHeadroom:pick.by==='window-protection'?row.clock.freshPace||row.clock.pace:row.clock.pace
-   const cells=[h('td',{class:'num',text:String(position+1)}),h('td',{},h('div',{},h('span',{class:'mono',text:label})),row.boost?h('div',{class:'boost-row'},h('span',{class:'badge amber',title:`Expires ${timeText(row.boost)}`,text:`reset imminent · expires ${routingTime(row.boost)}`})):null,h('div',{class:'hint',text:line||'no window'})),h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),h('td',{class:'num mono',text:known(shownPace?.value)?(weighted?number(shownPace.value):shownPace.value.toFixed(3)):'—'})]
+   const cells=[h('td',{class:'num',text:String(position+1)}),h('td',{},h('div',{},h('span',{class:'mono',text:label})),row.boost?h('div',{class:'boost-row'},h('span',{class:'badge amber',title:`Expires ${timeText(row.boost)}`,text:`reset soon · expires ${routingTime(row.boost)}`})):null,h('div',{class:'hint',text:line||'no window'})),h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),h('td',{class:'num mono',text:known(shownPace?.value)?(weighted?number(shownPace.value):shownPace.value.toFixed(3)):'—'})]
    if(weighted){const share=shareOfProvider(row.providerID);cells.push(h('td',{class:boosted?'num muted':'num',text:share===undefined?'—':`${share}%`}))}
   if(pick.by==='window-protection'){
    const risk=row.clock.freshPace?row.clock.factor:undefined, score=protectionScore(row.clock)
@@ -4414,7 +4416,7 @@ function renderBoard(){
   mounts.limits.append(h('div',{class:'plan settings-card'},
     h('label',{class:'check',for:'prefer-expiring-banked-resets'},preferBanked,h('span',{text:'Prefer expiring banked resets'})),
     h('label',{class:'field',for:'banked-reset-horizon'},h('span',{text:'Banked reset expiry horizon (ms)'}),bankedHorizon),
-    h('p',{class:'hint',id:'banked-reset-routing-hint',text:"Off by default. When enabled, promotes eligible models with an applicable banked reset expiring within the horizon ahead of the strategy's normal order (and ahead of preferred providers where they apply) on all routing strategies. An active one-hour sticky model stays first. Quartermaster never spends a reset. Horizon bounds how soon the expiry must be (default 86400000 ms / 24h)."})))
+    h('p',{class:'hint',id:'banked-reset-routing-hint',text:"Off by default. When enabled, promotes eligible models while a banked reset is due (see the routing strategy guide): within the horizon (default 86400000 ms / 24h), or 7 days if longer. It applies while projected use of the refilled window falls short of its cutoff; when pace can't be measured, the horizon alone decides. An active one-hour sticky model stays first. Quartermaster never spends a reset."})))
   const ignoredPaths=Array.isArray(draft.ignoredProjectDirectories)?draft.ignoredProjectDirectories:[]
   const ignoredInput=h('textarea',{id:'ignored-projects-input',rows:'4',spellcheck:'false',placeholder:'/absolute/path/to/project','aria-describedby':'ignored-projects-hint',value:ignoredPaths.join('\n')})
   ignoredInput.addEventListener('input',()=>{draft.ignoredProjectDirectories=ignoredInput.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean)})

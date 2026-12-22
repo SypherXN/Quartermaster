@@ -367,7 +367,7 @@ test("weighted previews never swap models between two quota families of one prov
   assert.deepEqual(ids(h, "two"), ["ag/claude-sonnet", "ag/gemini-3"], "a single family is one group, as in the router")
 })
 
-test("reset imminent highlights affected rows across all strategy cards and categories, without reordering providers", async () => {
+test("reset soon highlights affected rows across all strategy cards and categories, without reordering providers", async () => {
   const page = await readPage()
   assert.doesNotMatch(page, /id="routing-boost"/, "top boost bar is removed")
   assert.match(page, /\.ledger tr\.reset-imminent td:first-child\{border-left:4px solid var\(--accent\)/, "highlight includes a non-color left accent border")
@@ -406,7 +406,7 @@ test("reset imminent highlights affected rows across all strategy cards and cate
     const highlighted = collect(card).filter(n => n.attributes?.class === "reset-imminent")
     assert.equal(highlighted.length, 1, "only the boosted provider row is highlighted")
     const rowText = textOf(highlighted[0])
-    assert.match(rowText, /^2 ag reset imminent · expires in \d+h claude-sonnet \(in \d+h\), claude-opus \(in \d+h\)/)
+    assert.match(rowText, /^2 ag reset soon · expires in \d+h claude-sonnet \(in \d+h\), claude-opus \(in \d+h\)/)
     const boostWrap = collect(highlighted[0]).find(n => n.attributes?.class === "boost-row")
     assert.match(boostWrap.attributes?.title ?? "", /ag\/claude-sonnet · expires .+ag\/claude-opus · expires/s)
     assert.doesNotMatch(textOf(card), /Ranking position does not include/)
@@ -419,16 +419,16 @@ test("reset imminent highlights affected rows across all strategy cards and cate
   assert.match(textOf(inOrderRows[0]), /^@listed /)
   const boostedItems = collect(inOrderRows[0]).filter(n => n.attributes?.class === "chain-item reset-imminent-item")
   assert.equal(boostedItems.length, 3, "gamma/m, beta/m · high and beta/m are highlighted inside the chain")
-  assert.match(textOf(boostedItems[0]), /^gamma\/m reset imminent · expires in \d+h$/)
-  assert.match(textOf(boostedItems[1]), /^beta\/m · high reset imminent · expires in \d+h$/)
+  assert.match(textOf(boostedItems[0]), /^gamma\/m reset soon · expires in \d+h$/)
+  assert.match(textOf(boostedItems[1]), /^beta\/m · high reset soon · expires in \d+h$/)
   assert.match(boostedItems[0].attributes?.title ?? "", /^Expires /)
 
-  // Categories tab uses the same row highlight and "reset imminent" badge wording.
+  // Categories tab uses the same row highlight and "reset soon" badge wording.
   const catRows = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent")
   assert.equal(catRows.length, 4)
   const badges = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "badge amber")
   assert.equal(badges.length, 4)
-  assert.match(badges[0].textContent, /^reset imminent · expires in \d+h$/)
+  assert.match(badges[0].textContent, /^reset soon · expires in \d+h$/)
   assert.match(badges[0].attributes?.title ?? "", /^Expires /)
   assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset priority/)
 
@@ -436,13 +436,13 @@ test("reset imminent highlights affected rows across all strategy cards and cate
   boost(h, [["ag", "claude-sonnet", 2]])
   h.run("paintRouting()")
   const singleRow = collect(h.nodes.get("#routing-strategies").children[0]).find(n => n.attributes?.class === "reset-imminent")
-  assert.match(textOf(singleRow), /^2 ag reset imminent · expires in \d+h claude-sonnet 5h · 80% used /)
+  assert.match(textOf(singleRow), /^2 ag reset soon · expires in \d+h claude-sonnet 5h · 80% used /)
 
   boost(h, [["gamma", "m", -1], ["ag", "claude-sonnet", -1]])
   h.run("paintRouting()")
   assert.equal(collect(h.nodes.get("#routing-strategies")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
   assert.equal(collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
-  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset imminent|Ranking position does not include/, "a passed expiry clears all highlights and captions")
+  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset soon · expires|Ranking position does not include/, "a passed expiry clears all highlights and captions")
 })
 
 test("a boost marks weighted shares as overridden and leaves position weights on the declared order", async () => {

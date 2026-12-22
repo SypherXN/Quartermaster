@@ -144,11 +144,15 @@ export interface QuartermasterConfig {
   providerPriority: string[]
   /**
    * Opt-in (default false): prefer already-eligible models inside a category
-   * when an unambiguously applicable banked reset expires within
-   * `bankedResetExpiryHorizonMs`. Never alters eligibility or spends resets.
+   * while an unambiguously applicable banked reset is expiring and its quota
+   * window is behind pace. Never alters eligibility or spends resets.
    */
   preferExpiringBankedResets: boolean
-  /** Horizon in milliseconds for `preferExpiringBankedResets` (default 24h). */
+  /**
+   * Horizon in milliseconds for `preferExpiringBankedResets` (default 24h).
+   * A reset behind pace is preferred from up to 7 days out; one whose pace is
+   * unknown only inside this horizon.
+   */
   bankedResetExpiryHorizonMs: number
 }
 

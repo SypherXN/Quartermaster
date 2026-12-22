@@ -65,9 +65,9 @@ By default (`preferExpiringBankedResets: false`), `bankedResets` is never used
 for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
 
 - Inside each category, already-eligible models that have an unambiguously
-  applicable banked reset expiring within `(now, now + bankedResetExpiryHorizonMs]`
-  (default `86400000` ms / 24h) are promoted ahead of non-expiring candidates,
-  ordered by soonest `expiresAt` with ties preserving the underlying order.
+  applicable banked reset that is due (see **When a reset is due** below) are
+  promoted ahead of the other candidates, ordered by soonest `expiresAt` with
+  ties preserving the underlying order.
 - Eligibility, cooldowns, blocking, exclusive reservations, manual pins, and
   plan slot order are unchanged. Ineligible models are never promoted, and the
   banked-reset preference never feeds group scores. With the flag on and no
@@ -87,15 +87,13 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   `kind: "weekly"` also qualifies, scoped exactly like `general`, but only on the
   `codex` and `claude-agent` sources (declared weekly by the user; not verified
   by this repo). That scope still fails closed if either source reports two or
-  more window families with no known own family. The boost keys on the entry's
-  expiry and count, not on the weekly window's `usedPercent`, so it can promote a
-  model whose weekly window is nearly exhausted. `weekly` on any other source is
+  more window families with no known own family. `weekly` on any other source is
   skipped because its kind-to-window mapping is unverified. `kind: "session"`
   refers to the 5-hour window only and is ignored on every source; it still shows
   on the dashboard and in history. Entries with `count <= 0`,
-  `expiresAt: null`, past/non-finite `expiresAt`, or expiry beyond
-  `bankedResetExpiryHorizonMs`, as well as stale usage sources, quota-exempt
-  models, absent `bankedResets`, and `[]`, add no preference.
+  `expiresAt: null`, or past/non-finite `expiresAt`, as well as stale usage
+  sources, quota-exempt models, absent `bankedResets`, and `[]`, add no
+  preference.
 - Promoted models rank ahead of the category strategy's normal order on **all**
   strategies: on `weighted-pace`, `weighted-priority`, and `window-protection`
   (where `providerPriority` is only a tie-break) they rank ahead of the
@@ -104,6 +102,48 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   which still outranks the rest. The one exception is an active category-sticky
   model, which stays first when a promotion happens: `sticky > promoted
   (soonest expiry first) > rest in strategy/priority order`.
+
+### When a reset is due
+
+Redeeming a reset empties a quota window, so it is worth as much as that window
+is full. The preference exists to fill the window before the reset expires, and
+runs only while your current pace would not.
+
+- **Pace** is the average over the window's current cycle: `usedPercent` divided
+  by the time from the cycle's start (`resetsAt` minus the window length) to the
+  observation.
+- **Projected fill** is `usedPercent` carried at that pace to whichever comes
+  first, the reset's expiry or the window's own `resetsAt`. A later cycle starts
+  from zero, so at the same pace none can beat the whole of the current one.
+- **Behind**: the projection is below the block cutoff (100%, or 99.5% for
+  antigravity `gemini_*`). The model is preferred once expiry is within
+  `max(bankedResetExpiryHorizonMs, 7 days)`, including at 0% usage.
+- **On track**: no preference, even inside the horizon. A full or rate-limited
+  window is on track.
+- **Stop line**: a preference already running stops only once the projection
+  reaches the cutoff plus 10 points. It is updated when a new usage reading
+  arrives, so status and diagnostics never change it. Unreadable readings keep
+  it; a new cycle clears it. It is held in memory per routing instance: after a
+  restart, a reset between the two lines reads as on track.
+- **Pace unknown**: the model is preferred only within
+  `bankedResetExpiryHorizonMs` of expiry. This covers a missing `usedPercent` or
+  `resetsAt`, an estimated or past `resetsAt`, a cycle less than one seventh over
+  (a day of a weekly window), and a reset whose windows cannot be identified
+  (for example a `claude-agent` `general` reset).
+
+The windows judged are those the reset refreshes, and only the longest-cycle
+ones among them: a 5-hour window refills by itself. If several share that
+length, one on track is enough to make the reset worth redeeming.
+
+Example: a weekly window that started 4 days ago is at 30%, and a reset expires
+in 2 days while the window resets in 3. The pace is 7.5 points a day, so the
+projection is 30 + 2 × 7.5 = 45%: behind. At 70% it would be 70 + 2 × 17.5 =
+105%: on track if the preference was off, and still preferred if it was already
+running (below 110%).
+
+After a redemption or a provider correction that empties a window without moving
+`resetsAt`, the cycle average understates the pace until the next cycle, so the
+preference errs towards staying on.
 
 ### `boostedModels` in status and `/api/dashboard`
 

@@ -544,8 +544,144 @@ export function bankedResetWindows<T extends Pick<UsageWindow, "name">>(
 }
 
 /**
- * Soonest expiry if one banked reset unambiguously applies to `model` and
- * expires within `(now, now + horizonMs]`.
+ * How long before expiry a reset that is behind pace may start steering routing.
+ * A longer `bankedResetExpiryHorizonMs` wins over it.
+ */
+const BANKED_RESET_EARLY_CAP_MS = 7 * 24 * 60 * 60_000
+/** A running preference stops only when the projection clears the cutoff by this many points. */
+const BANKED_RESET_ON_TRACK_MARGIN = 10
+/** Share of a cycle (one day of a week) that must have passed before its average pace means anything. */
+const BANKED_RESET_MIN_CYCLE_SHARE = 1 / 7
+
+/**
+ * `unknown` means unreadable data (horizon-only, and a running stop line stays);
+ * `young` means a new cycle under 1/7 elapsed (horizon-only, never carries the
+ * previous cycle's stop line).
+ */
+type BankedResetPace = "behind" | "on-track" | "young" | "unknown"
+
+type LiveBankedReset = BankedReset & { expiresAt: number }
+
+function isLiveReset(entry: BankedReset, now: number): entry is LiveBankedReset {
+  return typeof entry.count === "number" && Number.isSafeInteger(entry.count) && entry.count >= 1 &&
+    typeof entry.expiresAt === "number" && Number.isFinite(entry.expiresAt) && entry.expiresAt > now
+}
+
+const bankedResetKey = (sourceID: UsageSourceID, entry: LiveBankedReset) =>
+  `${sourceID}\n${entry.kind}\n${entry.model ?? ""}\n${entry.expiresAt}`
+
+/** Length of one cycle of a quota window, or `undefined` when its name does not say. */
+function windowCycleMs(name: string): number | undefined {
+  const day = 24 * 60 * 60_000
+  // opencode-usage's name for Claude's `seven_day_overage_included`.
+  if (name === "7d_overage_included") return 7 * day
+  const cadence = parseWindowName(name)?.cadence
+  if (cadence === undefined) return undefined
+  if (cadence === "daily") return day
+  if (cadence === "weekly") return 7 * day
+  // ponytail: a month counts as 30 days; use the calendar if a monthly window ever matters here.
+  if (cadence === "monthly") return 30 * day
+  const length = Number(cadence.slice(0, -1)) * (cadence.endsWith("d") ? day : 60 * 60_000)
+  return length > 0 ? length : undefined
+}
+
+/**
+ * Whether the window's average pace over its current cycle fills it while a
+ * redemption can still use that fill: before the reset expires and before the
+ * window clears on its own. Later cycles start from zero, so none of them can
+ * do better at the same pace than the whole of this one.
+ */
+function windowResetPace(
+  sourceID: UsageSourceID,
+  window: UsageWindow,
+  cycleMs: number,
+  expiresAt: number,
+  observedAt: number,
+  now: number,
+  margin: number,
+): BankedResetPace {
+  const { usedPercent, resetsAt, state } = window
+  if (state === "unknown" || window.resetEstimated === true) return "unknown"
+  if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) return "unknown"
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || !(resetsAt > now)) return "unknown"
+  const cutoff = quotaBlockPercent(sourceID, window.name)
+  if (state === "rate-limited" || usedPercent >= cutoff) return "on-track"
+  const cycleStart = resetsAt - cycleMs
+  const elapsed = observedAt - cycleStart
+  if (elapsed < cycleMs * BANKED_RESET_MIN_CYCLE_SHARE) return "young"
+  const projected = usedPercent * (Math.min(expiresAt, resetsAt) - cycleStart) / elapsed
+  return projected >= cutoff + margin ? "on-track" : "behind"
+}
+
+/**
+ * Pace of one banked reset, judged on the longest-cycle windows it refreshes:
+ * a short window refills by itself, so its fill is worth little. Where several
+ * share that length, one on track is enough, since it makes the reset worth
+ * redeeming. `latched` applies the higher stop line to a running preference.
+ */
+function bankedResetPace(
+  entry: LiveBankedReset,
+  sourceID: UsageSourceID,
+  source: UsageSource,
+  observedAt: number,
+  now: number,
+  latched: boolean,
+): BankedResetPace {
+  const targets = bankedResetWindows(entry, sourceID, source.windows)
+    .map((window) => ({ window, cycleMs: windowCycleMs(window.name) }))
+  if (targets.length === 0 || targets.some(({ cycleMs }) => cycleMs === undefined)) return "unknown"
+  const longest = Math.max(...targets.map(({ cycleMs }) => cycleMs as number))
+  let pace: BankedResetPace = "behind"
+  for (const { window, cycleMs } of targets) {
+    if (cycleMs !== longest) continue
+    const verdict = windowResetPace(sourceID, window, longest, entry.expiresAt, observedAt, now,
+      latched ? BANKED_RESET_ON_TRACK_MARGIN : 0)
+    if (verdict === "on-track") return verdict
+    if (verdict === "young") pace = "young"
+    else if (verdict === "unknown" && pace !== "young") pace = "unknown"
+  }
+  return pace
+}
+
+/**
+ * The banked resets that are behind pace as of this usage reading, to be passed
+ * back to `quotaExpiringBankedReset` so their preference holds until they are
+ * comfortably on track. Call it once per new reading; reading it never changes
+ * it. Unreadable readings keep a running stop line; a new cycle under 1/7
+ * elapsed clears it.
+ */
+export function bankedResetsBehind(
+  previous: ReadonlySet<string>,
+  usageSources: QuartermasterConfig["usageSources"],
+  usage: UsageReadResult | undefined,
+  horizonMs: number,
+  now = Date.now(),
+): ReadonlySet<string> {
+  if (usage?.status !== "ok") return previous
+  const next = new Set(previous)
+  for (const sourceID of new Set(Object.values(usageSources) as UsageSourceID[])) {
+    const source = usage.snapshot.sources[sourceID]
+    const observedAt = source && freshObservationAt(source, now)
+    if (!source || observedAt === undefined || !Array.isArray(source.bankedResets)) continue
+    for (const key of next) if (key.startsWith(`${sourceID}\n`)) next.delete(key)
+    for (const entry of source.bankedResets) {
+      if (!isLiveReset(entry, now) || entry.expiresAt - now > Math.max(horizonMs, BANKED_RESET_EARLY_CAP_MS)) continue
+      const key = bankedResetKey(sourceID, entry)
+      const wasBehind = previous.has(key)
+      const pace = bankedResetPace(entry, sourceID, source, observedAt, now, wasBehind)
+      if (pace === "behind" || (pace === "unknown" && wasBehind)) next.add(key)
+    }
+  }
+  return next
+}
+
+/**
+ * The reset's expiry if it unambiguously applies to `model` and should steer
+ * routing now:
+ *
+ * - behind pace: from `max(horizonMs, 7 days)` before expiry;
+ * - on track to fill: not at all;
+ * - pace unknown: within `horizonMs` of expiry.
  *
  * Only `model` (with a non-empty `model` matching `modelID` or
  * `providerID/modelID`) and `general` (scoped to the provider's own family on
@@ -554,42 +690,52 @@ export function bankedResetWindows<T extends Pick<UsageWindow, "name">>(
  * scope as `general`, but only on the `codex` and `claude-agent` sources, where
  * it is declared weekly per user (not verified in this repo). That scope still
  * fails closed when the source reports two or more window families and has no
- * known own family. The boost keys only on the entry's expiry and count, not on
- * the weekly window's `usedPercent`, so it can promote a model whose weekly
- * window is nearly exhausted. `weekly` on any other source is skipped because
- * its kind-to-window mapping is unverified. `session` refers to the 5-hour
- * window only and never affects routing.
+ * known own family. A window that is full, rate-limited, or projected to reach
+ * its block cutoff is on track and not promoted, while one whose pace is
+ * unknown is still promoted inside the horizon. `weekly` on any other source is skipped because its kind-to-window mapping is unverified.
+ * `session` refers to the 5-hour window only and never affects routing.
  */
 function applicableExpiringResetAt(
   entry: BankedReset,
   sourceID: UsageSourceID,
   source: UsageSource,
   model: Pick<ModelRef, "providerID" | "modelID">,
+  observedAt: number,
   now: number,
   horizonMs: number,
+  behind: ReadonlySet<string>,
 ): number | undefined {
-  if (typeof entry.count !== "number" || !Number.isSafeInteger(entry.count) || entry.count < 1) return undefined
-  const expiresAt = entry.expiresAt
-  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined
-  if (!(expiresAt > now) || expiresAt - now > horizonMs) return undefined
+  if (!isLiveReset(entry, now)) return undefined
+  const remaining = entry.expiresAt - now
+  if (remaining > Math.max(horizonMs, BANKED_RESET_EARLY_CAP_MS)) return undefined
+  if (!resetApplies(entry, sourceID, source, model)) return undefined
+  const pace = bankedResetPace(entry, sourceID, source, observedAt, now, behind.has(bankedResetKey(sourceID, entry)))
+  if (pace === "on-track") return undefined
+  return pace === "behind" || remaining <= horizonMs ? entry.expiresAt : undefined
+}
+
+function resetApplies(
+  entry: BankedReset,
+  sourceID: UsageSourceID,
+  source: UsageSource,
+  model: Pick<ModelRef, "providerID" | "modelID">,
+): boolean {
   if (entry.kind === "model") {
     const target = typeof entry.model === "string" ? entry.model.trim() : ""
-    if (!target) return undefined
-    return target === model.modelID || target === `${model.providerID}/${model.modelID}` ? expiresAt : undefined
+    if (!target) return false
+    return target === model.modelID || target === `${model.providerID}/${model.modelID}`
   }
-  if (entry.kind === "general") {
-    return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
-  }
+  if (entry.kind === "general") return generalResetApplies(sourceID, source, model.modelID)
   if (entry.kind === "weekly") {
-    if (!WEEKLY_RESET_SOURCES.has(sourceID)) return undefined
-    return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
+    return WEEKLY_RESET_SOURCES.has(sourceID) && generalResetApplies(sourceID, source, model.modelID)
   }
-  return undefined
+  return false
 }
 
 /**
  * Soonest qualifying banked-reset expiry (epoch ms) for a model, or `undefined`
- * when no unambiguous banked reset expires within `horizonMs`.
+ * when no unambiguous banked reset should steer routing now. `behind` comes from
+ * `bankedResetsBehind`; without it no preference gets the higher stop line.
  *
  * Uses the same freshness rule as `quotaFreshHeadroom`: authenticated,
  * error-free, non-stale source observed within five minutes. Quota-exempt
@@ -602,6 +748,7 @@ export function quotaExpiringBankedReset(
   usage: UsageReadResult | undefined,
   horizonMs: number,
   now = Date.now(),
+  behind: ReadonlySet<string> = new Set(),
 ): (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined {
   if (typeof horizonMs !== "number" || !Number.isFinite(horizonMs) || horizonMs <= 0) return () => undefined
   const exemptions = new Set(quotaExemptModels)
@@ -610,11 +757,12 @@ export function quotaExpiringBankedReset(
     if (exemptions.has(`${model.providerID}/${model.modelID}`)) return undefined
     const sourceID = usageSources[model.providerID] as UsageSourceID
     const source = usage.snapshot.sources[sourceID]
-    if (!source || freshObservationAt(source, now) === undefined) return undefined
+    const observedAt = source && freshObservationAt(source, now)
+    if (!source || observedAt === undefined) return undefined
     if (!Array.isArray(source.bankedResets) || source.bankedResets.length === 0) return undefined
     let soonest: number | undefined
     for (const entry of source.bankedResets) {
-      const expiresAt = applicableExpiringResetAt(entry, sourceID, source, model, now, horizonMs)
+      const expiresAt = applicableExpiringResetAt(entry, sourceID, source, model, observedAt, now, horizonMs, behind)
       if (expiresAt !== undefined && (soonest === undefined || expiresAt < soonest)) soonest = expiresAt
     }
     return soonest

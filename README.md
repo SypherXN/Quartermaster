@@ -203,8 +203,11 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   family on multi-family sources — `antigravity`'s own family is always
   `gemini` regardless of which windows the snapshot currently reports —
   source-wide on single-/no-family sources, and fail-closed on unknown
-  multi-family sources) has `count > 0` and expires within
-  `bankedResetExpiryHorizonMs` on a fresh usage observation. Promoted models
+  multi-family sources) has `count > 0` and is due on a fresh usage
+  observation: you are behind on using up the window the reset would refill,
+  and it expires within 7 days (or `bankedResetExpiryHorizonMs` if longer).
+  When pace cannot be measured, expiry within the horizon alone decides. See
+  [When a reset is due](docs/PROVIDER_STRATEGY.md#when-a-reset-is-due). Promoted models
   rank ahead of the category strategy's normal order on all strategies: on
   `weighted-pace`, `weighted-priority`, and `window-protection` (where
   `providerPriority` is only a tie-break) they rank ahead of the
@@ -215,8 +218,7 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   flag-off. `kind: "weekly"` also qualifies, scoped like `general`, but only on
   the `codex` and `claude-agent` sources (declared weekly by the user; not
   verified by this repo). That scope fails closed when either source reports two
-  or more window families, and the promotion keys on the entry's expiry and
-  count rather than the weekly window's usage. `weekly` on any other source is
+  or more window families. `weekly` on any other source is
   ignored because its kind-to-window mapping is unverified. `kind: "session"`
   refers to the 5-hour window only and is ignored by routing on every source; it
   still shows on the dashboard and in history. Eligibility, cooldowns, blocking, group

@@ -2145,3 +2145,131 @@ test("preferExpiringBankedResets promotes weekly resets on codex and claude-agen
     await h.routing.dispose()
   }
 })
+
+test("status and routing agree on a paced banked reset, and only a new reading moves the stop line", async (t) => {
+  const day = 24 * 60 * MIN
+  let at = 100 * day
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [{ providerID: "go", modelID: "glm-5" }, { providerID: "codex", modelID: "gpt-5.4" }]
+  const config = parseConfig({
+    categories: { primary: { models: ["go/glm-5", "codex/gpt-5.4"] } },
+    plans: { review: ["@primary"] },
+    agents: { reviewer: "review" },
+    usageSources: { go: "go", codex: "codex" },
+    preferExpiringBankedResets: true,
+  })
+  const start = at
+  let usedPercent = 70
+  // A weekly cycle 4 days old, with a reset expiring in 2 days: beyond the 24h horizon.
+  const read = () => reading(at, {
+    go: providerSource(at, []),
+    codex: {
+      ...providerSource(at, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt: start + 3 * day }]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: start + 2 * day }],
+    },
+  })
+  const h = await harness(config, models, { usage: read(), read })
+  const boosted = async () => "boostedModels" in await h.routing.status() as boolean
+  const step = async (percent: number) => {
+    usedPercent = percent
+    at += MIN
+    return selectedProvider(await h.routing.select("reviewer"))
+  }
+  try {
+    assert.equal(await boosted(), false, "105% projected does not start a preference")
+    assert.equal(await boosted(), false, "status does not move the stop line")
+    assert.equal(await step(30), "codex")
+    assert.equal(await boosted(), true)
+    assert.equal(await step(70), "codex", "held until comfortably on track")
+    assert.equal(await boosted(), true)
+    assert.equal(await boosted(), true)
+    assert.equal(await step(80), "go")
+    assert.equal(await boosted(), false)
+    assert.equal(await step(70), "go", "not restarted above the cutoff")
+  } finally {
+    await h.routing.dispose()
+  }
+})
+
+test("refresh reloads agent registration when banked-reset preference flips without churn", async (t) => {
+  const day = 24 * 60 * MIN
+  let at = 100 * day
+  t.mock.method(Date, "now", () => at)
+  const start = at
+  let usedPercent = 70
+  const read = () => reading(at, {
+    go: providerSource(at, []),
+    codex: {
+      ...providerSource(at, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt: start + 3 * day }]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: start + 2 * day }],
+    },
+  })
+  const agents: Record<string, { id: string; model?: { providerID: string; id: string } }> = { reviewer: { id: "reviewer" } }
+  const editor = {
+    get: (id: string) => agents[id],
+    update: (id: string, fn: (agent: (typeof agents)[string]) => void) => fn(agents[id]),
+  }
+  let transform: ((e: typeof editor) => void) | undefined
+  let reloads = 0
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [
+      { providerID: "go", id: "glm-5", enabled: true },
+      { providerID: "codex", id: "gpt-5.4", enabled: true },
+    ] }) },
+    storage: {
+      get: async () => undefined,
+      set: async () => {},
+      remove: async () => {},
+      scan: async () => ({ entries: [] }),
+    },
+    rpc: () => ({ status: async () => rawReading(read()) }),
+    agent: {
+      transform: async (cb: (e: typeof editor) => void) => { transform = cb; return { dispose: async () => {} } },
+      reload: async () => { reloads++; transform?.(editor) },
+    },
+    location: { directory: "project-reload-pace" },
+  } as never, parseConfig({
+    categories: { primary: { models: ["go/glm-5", "codex/gpt-5.4"] } },
+    plans: { review: ["@primary"] },
+    agents: { reviewer: "review" },
+    usageSources: { go: "go", codex: "codex" },
+    preferExpiringBankedResets: true,
+  }), read())
+  try {
+    assert.deepEqual(agents.reviewer.model, { providerID: "go", id: "glm-5" })
+    assert.equal(reloads, 1)
+
+    // Unchanged reading does not reload.
+    at += MIN
+    assert.equal(await routing!.refresh(), false)
+    assert.equal(reloads, 1)
+
+    // Pace drops behind: status and registered agent model both switch to codex.
+    usedPercent = 30
+    at += MIN
+    assert.equal(await routing!.refresh(), true)
+    assert.equal(reloads, 2)
+    assert.deepEqual(agents.reviewer.model, { providerID: "codex", id: "gpt-5.4" })
+    assert.equal("boostedModels" in await routing!.status(), true)
+
+    // Repeated readings while still boosted (including held by stop line) do not churn reloads.
+    usedPercent = 40
+    at += MIN
+    assert.equal(await routing!.refresh(), false)
+    usedPercent = 70
+    at += MIN
+    assert.equal(await routing!.refresh(), false)
+    assert.equal(reloads, 2)
+    assert.deepEqual(agents.reviewer.model, { providerID: "codex", id: "gpt-5.4" })
+
+    // Crossing the stop line reloads agent registration back to go.
+    usedPercent = 80
+    at += MIN
+    assert.equal(await routing!.refresh(), true)
+    assert.equal(reloads, 3)
+    assert.deepEqual(agents.reviewer.model, { providerID: "go", id: "glm-5" })
+    assert.equal("boostedModels" in await routing!.status(), false)
+  } finally {
+    await routing!.dispose()
+  }
+})
