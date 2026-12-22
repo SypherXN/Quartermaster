@@ -78,8 +78,9 @@ function costFixture() {
       counts: { input: 200, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
       hostCostUSD: 0.25, apiPrice: apiPrice(2, 10, 0.1, 2.5), performance: perf(50, 400),
     }),
+    // Before any recorded version, so nothing can be assumed for it.
     record("c", {
-      completedAt: E + 20,
+      completedAt: E - 10,
       counts: { input: 10, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
     }),
     record("f", {
@@ -226,7 +227,7 @@ test("turn cost per version counts a turn spanning two versions as mixed, as mix
   const records = [
     record("a", { servedModel: "claude-sonnet-5-6", completedAt: E }),
     record("b", { servedModel: "claude-sonnet-5-5", completedAt: E + 10 }),
-    record("c", { completedAt: E + 20 }),
+    record("c", { completedAt: E - 10 }),
   ]
   const turns: TurnRecord[] = [
     turn("t1", E, { completedAt: E, models: ["claude-agent/sonnet"], versions: [{ model: "claude-agent/sonnet", servedModel: "claude-sonnet-5-6" }], steps: 1, fullyPriced: true, apiCostUSD: 0.2, hasUnknownModel: false }),
@@ -234,9 +235,9 @@ test("turn cost per version counts a turn spanning two versions as mixed, as mix
     turn("t2", E + 5, { completedAt: E + 5, models: ["claude-agent/sonnet"], versions: [
       { model: "claude-agent/sonnet", servedModel: "claude-sonnet-5-5" }, { model: "claude-agent/sonnet", servedModel: "claude-sonnet-5-6" },
     ], steps: 2, fullyPriced: true, apiCostUSD: 0.5, hasUnknownModel: false }),
-    // Old record without versions: falls to the unknown-version row, never guessed.
-    turn("t3", E + 6, { completedAt: E + 6, models: ["claude-agent/sonnet"], steps: 1, fullyPriced: false, apiCostUSD: null, hasUnknownModel: false }),
-    turn("t4", E + 7, { completedAt: E + 7, models: ["claude-agent/sonnet"], versions: [{ model: "claude-agent/sonnet", servedModel: null }], steps: 1, fullyPriced: true, apiCostUSD: 0.1, hasUnknownModel: false }),
+    // No versions and none recorded yet: falls to the unknown-version row, never guessed.
+    turn("t3", E - 8, { completedAt: E - 8, models: ["claude-agent/sonnet"], steps: 1, fullyPriced: false, apiCostUSD: null, hasUnknownModel: false }),
+    turn("t4", E - 7, { completedAt: E - 7, models: ["claude-agent/sonnet"], versions: [{ model: "claude-agent/sonnet", servedModel: null }], steps: 1, fullyPriced: true, apiCostUSD: 0.1, hasUnknownModel: false }),
   ]
   const page = await report(records, { turns })
   const alias = aliasRow(page, "claude-agent/sonnet")!.turnCost!
@@ -271,7 +272,7 @@ test("turn cost per version counts a turn spanning two versions as mixed, as mix
 
   // A step with no recorded version beside a recorded one also makes the turn mixed.
   const partly = await report(records, { turns: [
-    turn("t5", E, { completedAt: E, models: ["claude-agent/sonnet"], versions: [
+    turn("t5", E - 1, { completedAt: E - 1, models: ["claude-agent/sonnet"], versions: [
       { model: "claude-agent/sonnet", servedModel: null }, { model: "claude-agent/sonnet", servedModel: "claude-sonnet-5-6" },
     ], steps: 2, fullyPriced: true, apiCostUSD: 0.4, hasUnknownModel: false }),
   ] })
@@ -281,7 +282,7 @@ test("turn cost per version counts a turn spanning two versions as mixed, as mix
     assert.equal(cost.mixedModelTurns, 1, String(served))
   }
 
-  // A ranged view only counts turns inside the range: t1, t2 and t3 here.
+  // A ranged view only counts turns inside the range: t1 and t2 here.
   const ranged = await report(records, { turns, since: E, until: E + 6 })
   const ranged56 = rowOf(ranged, "claude-agent", "sonnet", "claude-sonnet-5-6")!.turnCost!
   assert.equal(ranged56.pricedTurns, 1)
@@ -291,7 +292,7 @@ test("turn cost per version counts a turn spanning two versions as mixed, as mix
 
 test("modelVersions respects date ranges and folds archived lifetime rows by their served model", async () => {
   const records = costFixture()
-  const ranged = await report(records, { since: E + 15, until: E + 25 })
+  const ranged = await report(records, { since: E - 15, until: E - 5 })
   // Only record c (unknown version) is inside the range.
   assert.deepEqual(split(ranged, "sonnet").map((item) => [item.servedModel, item.records]), [[null, 1]])
   assert.equal(aliasRow(ranged, "claude-agent/sonnet")?.records, 1)
@@ -446,7 +447,7 @@ test("turn ledger accepts and validates version lists", async () => {
 
 const CUTOFF = 1_797_954_508_753
 
-test("usage from before versions were recorded is assumed to be the previous version, only at report time", async () => {
+test("usage with no recorded version is assumed one only at report time", async () => {
   const old = CUTOFF - 1
   const records = [
     record("s", { completedAt: old, performance: perf(100, 200), apiPrice: apiPrice(2, 10, 0.1, 2.5) }),
@@ -472,7 +473,7 @@ test("usage from before versions were recorded is assumed to be the previous ver
   const versions = (modelID: string) =>
     split(page, modelID).map((item) => `${item.providerID}:${item.servedModel}:${item.records}:${item.assumedVersionRecords}`).sort()
 
-  assert.deepEqual(versions("sonnet"), ["anthropic:null:1:0", "claude-agent:claude-sonnet-5-5:2:1", "claude-agent:null:1:0"])
+  assert.deepEqual(versions("sonnet"), ["anthropic:null:1:0", "claude-agent:claude-sonnet-5-5:3:2"])
   assert.deepEqual(versions("opus"), ["claude-agent:claude-opus-5-5:1:1"])
   assert.deepEqual(versions("haiku"), ["claude-agent:claude-haiku-5-5:2:1"])
   assert.deepEqual(versions("fable"), ["claude-agent:null:1:0"])
@@ -481,18 +482,18 @@ test("usage from before versions were recorded is assumed to be the previous ver
   const v55 = rowOf(page, "claude-agent", "sonnet", "claude-sonnet-5-5")!
   assert.equal(v55.apiCosts?.pricedRecords, 1)
   assert.equal(v55.performance?.outputTokensPerSecondSamples, 1)
-  assert.equal(v55.costs!.pricedRecords + v55.costs!.unpricedRecords, 2)
-  assert.equal(v55.turnCost!.pricedTurns, 2)
+  assert.equal(v55.costs!.pricedRecords + v55.costs!.unpricedRecords, 3)
+  assert.equal(v55.turnCost!.pricedTurns, 3)
   assert.equal(v55.turnCost!.mixedModelTurns, 0)
-  assert.equal(rowOf(page, "claude-agent", "sonnet", null)!.turnCost!.pricedTurns, 1)
+  assert.equal(rowOf(page, "claude-agent", "sonnet", null), undefined)
 
   // The served models panel agrees, per item and per day.
   const served = page.servedModels!.items.filter((item) => item.modelID === "sonnet")
     .map((item) => `${item.servedModel}:${item.records}:${item.assumedVersionRecords}`).sort()
-  assert.deepEqual(served, ["claude-sonnet-5-5:2:1", "null:1:0"])
+  assert.deepEqual(served, ["claude-sonnet-5-5:3:2"])
   const days = page.servedModels!.days.filter((day) => day.modelID === "sonnet" && day.servedModel === "claude-sonnet-5-5")
-  assert.equal(days.reduce((sum, day) => sum + day.records, 0), 2)
-  assert.equal(days.reduce((sum, day) => sum + day.assumedVersionRecords, 0), 1)
+  assert.equal(days.reduce((sum, day) => sum + day.records, 0), 3)
+  assert.equal(days.reduce((sum, day) => sum + day.assumedVersionRecords, 0), 2)
 
   // Alias-level rows are untouched and nothing stored is rewritten.
   assert.equal(aliasRow(page, "claude-agent/sonnet")!.records, 3)
@@ -509,4 +510,32 @@ test("timing from a differing timing model is not assumed a version, so no timin
   assert.equal(split(page, "sonnet").some((item) => item.records === 0), false)
   assert.equal(rowOf(page, "claude-agent", "opus", "claude-opus-5-5"), undefined)
   assert.equal(rowOf(page, "claude-agent", "opus", null)?.performance?.outputTokensPerSecondSamples, 1)
+})
+
+test("later unrecorded usage is assumed the version last recorded for its alias by then", async () => {
+  const at = (offset: number) => CUTOFF + offset
+  const records = [
+    record("old", { completedAt: CUTOFF - 1 }),
+    record("too-early", { completedAt: at(1) }),
+    record("v55", { completedAt: at(10), servedModel: "claude-sonnet-5-5" }),
+    record("after55", { completedAt: at(20) }),
+    // Another project's observation still dates the alias.
+    record("v56", { completedAt: at(30), servedModel: "claude-sonnet-5-6", hostProjectID: "project-b" }),
+    record("after56", { completedAt: at(40) }),
+    record("o", { modelID: "opus", completedAt: at(40) }),
+    record("fa", { modelID: "fable", completedAt: at(40) }),
+    record("x", { modelID: "claude-opus-5-5", completedAt: at(40) }),
+  ]
+  const stored = structuredClone(records)
+  const versions = (result: QuartermasterReport, modelID: string) =>
+    split(result, modelID).map((item) => `${item.servedModel}:${item.records}:${item.assumedVersionRecords}`).sort()
+
+  const page = await report(records)
+  // old and after55 are 5-5 (assumed) beside v55; after56 is 5-6 (assumed) beside v56.
+  assert.deepEqual(versions(page, "sonnet"), ["claude-sonnet-5-5:3:2", "claude-sonnet-5-6:2:1", "null:1:0"])
+  for (const modelID of ["opus", "fable", "claude-opus-5-5"]) assert.deepEqual(versions(page, modelID), ["null:1:0"], modelID)
+
+  // The observation that dates a record may fall outside the report range.
+  assert.deepEqual(versions(await report(records, { since: at(40) }), "sonnet"), ["claude-sonnet-5-6:1:1"])
+  assert.deepEqual(records, stored)
 })

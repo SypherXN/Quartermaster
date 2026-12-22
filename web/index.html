@@ -744,7 +744,7 @@ function paintOverview(){
   const modelLabel=item=>!item.value?'Unknown model':versionTracked(item)?`${item.value} · ${item.servedModel||'Unknown'}`:item.value
   // Version rows repeat the alias in value, so they need the version in their key too.
   const modelRowKey=item=>versionTracked(item)?JSON.stringify([item.value,item.servedModel??null]):String(item.value)
-  // Older Claude usage recorded no version; the report assumes one and counts those
+  // Some Claude usage recorded no version; the report assumes one and counts those
   // steps. Every place that names such a version says so. Older reports omit the count.
   const ASSUMED_TITLE='These steps did not record which version answered. They are shown under an assumed version.'
   function assumedSteps(item){
@@ -754,7 +754,7 @@ function paintOverview(){
   const allAssumed=item=>assumedSteps(item)>0&&assumedSteps(item)>=item.records
   const assumedText=item=>!assumedSteps(item)?'':allAssumed(item)?'version assumed':`version assumed for ${number(assumedSteps(item))} of ${number(item.records)} steps`
   const assumedNode=item=>assumedSteps(item)?h('span',{class:'cell-sub',title:ASSUMED_TITLE,text:assumedText(item)}):null
-  const versionBasis=assumed=>assumed?'Older steps that did not record a version are shown under an assumed version and marked as assumed. Unknown holds the other steps with no recorded version, such as Fable, and later gaps until they are older than 90 days.':'Unknown holds steps that did not record a version.'
+  const versionBasis=assumed=>assumed?'Steps that did not record a version are shown under an assumed version and marked as assumed: older steps under the previous version, later ones under the version last recorded for that alias at or before them. Unknown holds steps with no version to assume, such as Fable, and steps with no earlier recorded version to assume from.':'Unknown holds steps that did not record a version.'
   const timingOnly=item=>item.records===0&&(item.performance?.outputTokensPerSecondSamples>0||item.performance?.observedTtftSamples>0)
   function paintModels(){
     const report=currentReport

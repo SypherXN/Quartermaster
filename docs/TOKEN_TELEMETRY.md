@@ -153,20 +153,27 @@ token counts, `apiCostUSD`, first/last seen and `aliasFallbackRecords`) and
 `days` (UTC day buckets from retained raw records only). Archived rows count in
 `items` only for an unfiltered report, without first/last seen times.
 
-### Assumed versions for older usage (provisional)
+### Assumed versions for unrecorded usage (provisional)
 
-So that usage from before versions were recorded is not all unknown,
+So that usage with no recorded version is not all unknown,
 `report.modelVersions` (including per-version `turnCost`) and
-`report.servedModels` (`items` and `days`) report a claude-agent alias with no
-recorded version as an assumed version: `sonnet` as `claude-sonnet-5-5`,
-`opus` as `claude-opus-5-5`, `haiku` as `claude-haiku-5-5`. This is a guess.
-`fable`, explicit model ids and other providers are never assumed.
+`report.servedModels` (`items` and `days`) report a `sonnet`, `opus` or `haiku`
+claude-agent alias with no recorded version under an assumed version. This is a
+guess. `fable`, explicit model ids and other providers are never assumed.
 
-It applies only to records and turns completed before 1797954508753, the first
-recorded version; later ones without a version stay unknown. Archived lifetime
-rows and legacy daily rollup slices have no record time and are treated as old.
-A lifetime row merges its records' counts, so a later unknown-version record
-that ages out of the raw window (90 days) is assumed too.
+- Records and turns completed before 1797954508753, the first recorded version,
+  are assumed to be the previous version: `claude-sonnet-5-5`,
+  `claude-opus-5-5`, `claude-haiku-5-5`.
+- Later ones are assumed to be the version most recently recorded for that alias
+  at or before their completion time, taken from all retained raw records
+  whatever the report's range or project filter. With no recorded version at or
+  before them they stay unknown. Once the records that dated them leave the raw
+  window, they can become unknown again.
+
+Archived lifetime rows and legacy daily rollup slices have no record time and
+are treated as old. A lifetime row merges its records' counts, so a later
+unknown-version record that ages out of the raw window (90 days) is assumed to
+be the previous version, even if it was shown as a newer one while retained.
 
 Each affected row carries `assumedVersionRecords`: how many of its `records` are
 assumed (0 when all were recorded). Nothing stored is rewritten and pricing,
@@ -202,7 +209,7 @@ additive metric (counts, tokens, host cost, costs, apiCosts coverage). A row
 with no priced step keeps its `apiCosts` coverage with `pricedRecords: 0`
 instead of hiding its unpriced steps, so the unpriced counts add up too.
 Unknown version is its own row; records whose observation failed stay there,
-except older ones reported as an assumed version (see above). Models with no recorded version other than
+except those reported as an assumed version (see above). Models with no recorded version other than
 the claude-agent aliases have `servedModelTracked: false`, so they are not
 "unknown".
 

@@ -627,8 +627,9 @@ const modelVersionKey = (providerID: string | null, modelID: string | null, serv
 // provider; an explicit id already names its concrete model.
 const CLAUDE_ALIAS_IDS: ReadonlySet<string> = new Set(CLAUDE_FAMILIES.map((family) => family.toLowerCase()))
 
-// Provisional: claude-agent alias usage from before versions were recorded is
-// reported as the previous version of that alias. Report-time only, so removing
+// Provisional: claude-agent alias usage with no recorded version is reported as
+// an assumed one: the previous version before versions were recorded, and after
+// that the version last recorded for the alias. Report-time only, so removing
 // this restores "unknown"; stored rows are never rewritten.
 const ASSUMED_VERSION_CUTOFF = 1_797_954_508_753
 const ASSUMED_VERSIONS: ReadonlyMap<string, string> = new Map([
@@ -637,42 +638,77 @@ const ASSUMED_VERSIONS: ReadonlyMap<string, string> = new Map([
   ["haiku", "claude-haiku-5-5"],
 ])
 
+// Recorded versions per claude-agent alias, ascending by completion time.
+type VersionTimeline = ReadonlyMap<string, ReadonlyArray<{ at: number; version: string }>>
+
+function versionTimeline(records: readonly TokenTelemetryRecord[]): VersionTimeline {
+  const timeline = new Map<string, Array<{ at: number; version: string }>>()
+  for (const { providerID, modelID, servedModel, completedAt } of records) {
+    if (providerID !== "claude-agent" || !modelID || !ASSUMED_VERSIONS.has(modelID) || !servedModel) continue
+    const entries = timeline.get(modelID) ?? []
+    entries.push({ at: completedAt, version: servedModel })
+    timeline.set(modelID, entries)
+  }
+  for (const entries of timeline.values()) entries.sort((a, b) => a.at - b.at)
+  return timeline
+}
+
+// Entries sharing a timestamp keep raw-record order, so the last one wins.
+function latestVersion(entries: ReadonlyArray<{ at: number; version: string }>, at: number): string | undefined {
+  let low = 0
+  let high = entries.length - 1
+  let found: string | undefined
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    if (entries[mid]!.at <= at) {
+      found = entries[mid]!.version
+      low = mid + 1
+    } else high = mid - 1
+  }
+  return found
+}
+
 // `completedAt` is undefined for archived history, which has no time and counts as old.
 function reportedVersion(
   providerID: string | null,
   modelID: string | null,
   recorded: string | null | undefined,
   completedAt?: number,
+  timeline?: VersionTimeline,
 ): { servedModel: string | null; assumed: boolean } {
-  const guess = !recorded && providerID === "claude-agent" && modelID !== null &&
-    (completedAt === undefined || completedAt < ASSUMED_VERSION_CUTOFF) ? ASSUMED_VERSIONS.get(modelID) : undefined
+  const previous = !recorded && providerID === "claude-agent" && modelID !== null
+    ? ASSUMED_VERSIONS.get(modelID) : undefined
+  const guess = previous === undefined ? undefined
+    : completedAt === undefined || completedAt < ASSUMED_VERSION_CUTOFF ? previous
+    : latestVersion(timeline?.get(modelID!) ?? [], completedAt)
   return guess === undefined ? { servedModel: recorded ?? null, assumed: false } : { servedModel: guess, assumed: true }
 }
 
-const recordVersionKey = (record: TokenTelemetryRecord): string => modelVersionKey(record.providerID, record.modelID,
-  reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt).servedModel)
+const recordVersionKey = (record: TokenTelemetryRecord, timeline: VersionTimeline): string =>
+  modelVersionKey(record.providerID, record.modelID,
+    reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt, timeline).servedModel)
 
 // Archived lifetime rows and legacy rollup slices.
 const sliceVersionKey = (slice: { providerID: string | null; modelID: string | null; servedModel?: string }): string =>
   modelVersionKey(slice.providerID, slice.modelID, reportedVersion(slice.providerID, slice.modelID, slice.servedModel).servedModel)
 
-const modelVersionKeyOfModel = (model: string, recorded: string | null, completedAt: number): string | undefined => {
+const modelVersionKeyOfModel = (model: string, recorded: string | null, completedAt: number, timeline: VersionTimeline): string | undefined => {
   const cut = model.indexOf("/")
   if (cut <= 0 || cut === model.length - 1) return undefined
   const providerID = model.slice(0, cut)
   const modelID = model.slice(cut + 1)
-  return modelVersionKey(providerID, modelID, reportedVersion(providerID, modelID, recorded, completedAt).servedModel)
+  return modelVersionKey(providerID, modelID, reportedVersion(providerID, modelID, recorded, completedAt, timeline).servedModel)
 }
 
 function summarizeModelTurnCosts(turns: readonly TurnRecord[], query: ReportQuery): Map<string, ModelTurnCost> {
   return summarizeTurnCosts(turns, query, (completion) => completion.models)
 }
 
-function summarizeModelVersionTurnCosts(turns: readonly TurnRecord[], query: ReportQuery): Map<string, ModelTurnCost> {
+function summarizeModelVersionTurnCosts(turns: readonly TurnRecord[], query: ReportQuery, timeline: VersionTimeline): Map<string, ModelTurnCost> {
   return summarizeTurnCosts(turns, query, (completion) => {
     const keys = completion.versions !== undefined
-      ? completion.versions.map((item) => modelVersionKeyOfModel(item.model, item.servedModel, completion.completedAt))
-      : completion.models.map((model) => modelVersionKeyOfModel(model, null, completion.completedAt))
+      ? completion.versions.map((item) => modelVersionKeyOfModel(item.model, item.servedModel, completion.completedAt, timeline))
+      : completion.models.map((model) => modelVersionKeyOfModel(model, null, completion.completedAt, timeline))
     // An assumed version can equal a recorded one; that is one version, not a mix.
     return [...new Set(keys.filter((key): key is string => key !== undefined))]
   })
@@ -2020,6 +2056,7 @@ export interface ProjectView {
 function summarizeServedModels(
   tokens: readonly TokenTelemetryRecord[],
   rollups: readonly TokenRollup[],
+  timeline: VersionTimeline,
 ): ServedModelReport | undefined {
   const items = new Map<string, ServedModelUsage>()
   const days = new Map<string, ServedModelReport["days"][number]>()
@@ -2042,7 +2079,7 @@ function summarizeServedModels(
   for (const record of tokens) {
     const { providerID, modelID } = record
     if (providerID !== "claude-agent" || !modelID) continue
-    const { servedModel, assumed } = reportedVersion(providerID, modelID, record.servedModel, record.completedAt)
+    const { servedModel, assumed } = reportedVersion(providerID, modelID, record.servedModel, record.completedAt, timeline)
     const item = itemOf(providerID, modelID, servedModel)
     if (assumed) item.assumedVersionRecords += 1
     const value = tokenValue(record)
@@ -2175,6 +2212,8 @@ export async function buildQuartermasterReport(
   ])
   const turns = allTurns.filter((turn) => !excluded(turn.projectID))
   const allTokens = ledgerRows.records
+  // Unfiltered: a version recorded outside the range or project still dates the alias.
+  const timeline = versionTimeline(allTokens)
   // The ledger stores input+output (its budget definition). Re-base archived
   // rows onto the report definition from their stored category counts.
   const legacyRollups = ledgerRows.rollups.map(reportRollup)
@@ -2341,7 +2380,7 @@ export async function buildQuartermasterReport(
     else providerCost.legacy += 1
     providerApi.set(providerKey, providerCost)
     for (const [dimension, target] of targets) absorbDimension(place(dimension, target), (total) => absorbRecord(total, record))
-    const version = reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt)
+    const version = reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt, timeline)
     const versionRow = placeModelVersion(record.providerID, record.modelID, version.servedModel)
     if (version.assumed) versionRow.assumedVersionRecords += 1
     absorbDimension(versionRow, (total) => absorbRecord(total, record))
@@ -2393,7 +2432,7 @@ export async function buildQuartermasterReport(
   const legacyUnsplit = Math.max(0, archivedRecords - archivedSplit.records)
   const cacheQualityComplete = unknownCacheRecords === 0 && legacyUnsplit === 0
   const componentCosts = estimateComponentCosts(tokens, deps.tokenRates, prices)
-  const modelVersionCosts = estimateComponentCosts(tokens, deps.tokenRates, prices, recordVersionKey)
+  const modelVersionCosts = estimateComponentCosts(tokens, deps.tokenRates, prices, (record) => recordVersionKey(record, timeline))
   const recorded = estimateRecordedApiCosts(tokens)
   const apiComponentCosts = new Map(recorded.components)
   const legacyByModel = new Map<string, number>()
@@ -2411,7 +2450,7 @@ export async function buildQuartermasterReport(
   }
   for (const record of tokens) {
     if (!record.providerID || !record.modelID) continue
-    const key = recordVersionKey(record)
+    const key = recordVersionKey(record, timeline)
     const frozen = frozenApiCost(record)
     if (frozen) addKnownApiCost(splitApiOf(key), frozen)
     else splitApiOf(key).legacy += 1
@@ -2538,7 +2577,7 @@ export async function buildQuartermasterReport(
     legacyUnknownRecords,
   } : undefined
   const modelTurnCosts = summarizeModelTurnCosts(turns, query)
-  const modelVersionTurnCosts = summarizeModelVersionTurnCosts(turns, query)
+  const modelVersionTurnCosts = summarizeModelVersionTurnCosts(turns, query, timeline)
   for (const item of dimensions.values()) {
     item.cacheHitRate = hitRate(item)
     // Component costs for a model row, so the page can price each part of the split.
@@ -2602,7 +2641,7 @@ export async function buildQuartermasterReport(
       apiCosts: finalizeApiCost(apiCost),
     }))
     .sort((a, b) => b.observedTokens - a.observedTokens)
-  const servedModels = summarizeServedModels(tokens, rollups)
+  const servedModels = summarizeServedModels(tokens, rollups, timeline)
   return {
     apiVersion: 1,
     status: "ok",

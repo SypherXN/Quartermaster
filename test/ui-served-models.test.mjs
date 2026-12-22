@@ -116,7 +116,7 @@ test("assumed versions are marked everywhere the panel names them", async () => 
   assert.match(columns[0].attributes.title, /3 steps, version assumed$/)
   assert.match(columns[2].attributes.title, /2 steps$/)
   assert.deepEqual(columns.map(column => /served-assumed/.test(column.children[0].attributes.class)), [true, false, false])
-  assert.match(text(root), /shown under an assumed version and marked as assumed\. Unknown holds the other steps.*Fable, and later gaps until they are older than 90 days.*colored stripes are assumed/)
+  assert.match(text(root), /shown under an assumed version and marked as assumed: older steps.*later ones under the version last recorded.*Unknown holds steps with no version to assume, such as Fable.*colored stripes are assumed/)
   assert.ok(walk(root).every(node => !/amber|warn|error/.test(node.attributes.class ?? "")), "the marker is quiet")
 
   const only = h.render({ items: [item("claude-opus-5-5", { assumedVersionRecords: 1 })], days: [] })

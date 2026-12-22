@@ -119,13 +119,14 @@ test("served models are recorded, priced, reported by day and kept through foldi
     errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] }, budgets: undefined, tokenRates: undefined, now: () => now }, { limit: 50, offset: 0 }, false)
   const summary = (items: NonNullable<Awaited<ReturnType<typeof report>>["servedModels"]>["items"]) =>
     items.map((item) => [item.servedModel, item.records, item.input, item.apiCostUSD])
-  const expected = [[null, 1, 1_000_000, 2], ["claude-sonnet-5-5", 1, 1_000_000, 2], ["claude-sonnet-5-6", 1, 1_000_000, 7]]
+  // The third step recorded no version, so it is assumed to be the last one recorded before it.
+  const expected = [["claude-sonnet-5-5", 1, 1_000_000, 2], ["claude-sonnet-5-6", 2, 2_000_000, 9]]
   const live = (await report()).servedModels!
   assert.deepEqual(summary(live.items), expected)
+  assert.deepEqual(live.items.map((item) => item.assumedVersionRecords), [0, 1])
   assert.deepEqual(live.days.map((day) => [day.day, day.servedModel, day.records]), [
     [Math.floor(E / DAY) * DAY, "claude-sonnet-5-5", 1],
-    [Math.floor((E + DAY) / DAY) * DAY, null, 1],
-    [Math.floor((E + DAY) / DAY) * DAY, "claude-sonnet-5-6", 1],
+    [Math.floor((E + DAY) / DAY) * DAY, "claude-sonnet-5-6", 2],
   ])
 
   now = E + 200 * DAY
