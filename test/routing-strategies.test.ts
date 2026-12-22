@@ -31,6 +31,7 @@ function reading(at: number, sources: Partial<Record<UsageSourceID, UsageSource>
         codex: sources.codex ?? empty,
         cursor: sources.cursor ?? empty,
         ...(sources.antigravity ? { antigravity: sources.antigravity } : {}),
+        ...(sources["claude-agent"] ? { "claude-agent": sources["claude-agent"] } : {}),
       },
     },
   }
@@ -1962,6 +1963,71 @@ test("preferExpiringBankedResets scopes kind: general to own family on multi-fam
       ["go/glm-5", "cursor/alpha-1"],
       "unknown multi-family source fails closed on general reset",
     )
+  } finally {
+    await h.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets promotes weekly resets on codex and claude-agent through category ordering", async (t) => {
+  const at = 6_600 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "claude-agent", modelID: "claude-opus-5-5" },
+  ]
+  // go's weekly entry would expire soonest if honored; it must stay ignored.
+  const usage = reading(at, {
+    go: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 5 * MIN }],
+    },
+    codex: {
+      ...providerSource(at, [
+        { name: "primary_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+        { name: "secondary_7d", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MIN },
+      ]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 15 * MIN }],
+    },
+    "claude-agent": {
+      ...providerSource(at, [
+        { name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+        { name: "7d", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MIN },
+      ]),
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 30 * MIN }],
+    },
+  })
+
+  const config = parseConfig({
+    categories: {
+      codexWeekly: { models: ["go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" } },
+      claudeWeekly: { models: ["go/glm-5", "claude-agent/claude-opus-5-5"], pick: { by: "in-order" } },
+    },
+    plans: { cx: ["@codexWeekly"], cl: ["@claudeWeekly"] },
+    agents: { cx: "cx", cl: "cl" },
+    usageSources: { go: "go", codex: "codex", "claude-agent": "claude-agent" },
+    preferExpiringBankedResets: true,
+  })
+
+  const h = await harness(config, models, { usage })
+  try {
+    h.sessions.cx = { agent: "cx", model: { providerID: "host", id: "host" } }
+    const codexDiag = await h.routing.diagnoseSession("cx")
+    assert.deepEqual(
+      codexDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["codex/gpt-5.4", "go/glm-5"],
+      "codex weekly reset promotes gpt-5.4; go weekly stays ignored",
+    )
+    assert.equal(codexDiag?.recommendation.selected?.modelID, "gpt-5.4")
+
+    h.sessions.cl = { agent: "cl", model: { providerID: "host", id: "host" } }
+    const claudeDiag = await h.routing.diagnoseSession("cl")
+    assert.deepEqual(
+      claudeDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["claude-agent/claude-opus-5-5", "go/glm-5"],
+      "claude-agent weekly reset promotes claude-opus-5-5; go weekly stays ignored",
+    )
+    assert.equal(claudeDiag?.recommendation.selected?.modelID, "claude-opus-5-5")
   } finally {
     await h.routing.dispose()
   }

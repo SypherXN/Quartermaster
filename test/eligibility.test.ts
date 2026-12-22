@@ -349,6 +349,7 @@ function readingAt(at: number, sources: Partial<Record<UsageSourceID, UsageSourc
         codex: sources.codex ?? empty,
         cursor: sources.cursor ?? empty,
         ...(sources.antigravity ? { antigravity: sources.antigravity } : {}),
+        ...(sources["claude-agent"] ? { "claude-agent": sources["claude-agent"] } : {}),
       },
     },
   }
@@ -980,7 +981,7 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
     go: {
       ...freshSourceAt(at, [baseWindow]),
       bankedResets: [
-        // Unverified window-scoped kinds must be ignored even when expiring soon.
+        // session, and weekly on a non-codex/claude-agent source, must be ignored even when expiring soon.
         { kind: "session", count: 2, expiresAt: at + 5 * MINUTE },
         { kind: "weekly", count: 2, expiresAt: at + 5 * MINUTE },
         // Invalid/non-qualifying edge cases.
@@ -1025,6 +1026,78 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
   assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(goOne), undefined)
   assert.equal(quotaExpiringBankedReset(sources, [], read, 0, at)(goOne), undefined)
   assert.equal(quotaExpiringBankedReset(sources, [], read, Number.NaN, at)(goOne), undefined)
+})
+
+test("quotaExpiringBankedReset honors weekly resets only on codex and claude-agent; session stays ignored", () => {
+  const at = 1_000 * MINUTE
+  const horizon = 24 * 60 * MINUTE
+  const sources = { openai: "codex", "claude-agent": "claude-agent", "opencode-go": "go", "google-agy-acp": "antigravity" }
+  const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
+  const claudeModel: ModelRef = { providerID: "claude-agent", modelID: "claude-opus-5-5" }
+  const goModel: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }
+  const win: UsageWindow = { name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }
+  const weekly = (minutes: number) => [{ kind: "weekly" as const, count: 1, expiresAt: at + minutes * MINUTE }]
+  const read = readingAt(at, {
+    codex: { ...freshSourceAt(at, [win]), bankedResets: weekly(30) },
+    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [...weekly(40), { kind: "session" as const, count: 1, expiresAt: at + 5 * MINUTE }] },
+    go: { ...freshSourceAt(at, [win]), bankedResets: weekly(10) },
+    antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: weekly(10) },
+  })
+  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  assert.equal(lookup(codexModel), at + 30 * MINUTE)
+  assert.equal(lookup(claudeModel), at + 40 * MINUTE, "session is ignored; weekly qualifies")
+  assert.equal(lookup(goModel), undefined, "weekly fails closed on other sources")
+  assert.equal(lookup(gemini), undefined, "weekly fails closed on antigravity")
+  assert.equal(quotaExpiringBankedReset(sources, ["openai/gpt-5.4"], read, horizon, at)(codexModel), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(codexModel), undefined, "stale source")
+  const edge = readingAt(at, {
+    codex: { ...freshSourceAt(at, [win]), bankedResets: [
+      { kind: "weekly", count: 0, expiresAt: at + 10 * MINUTE },
+      { kind: "weekly", count: 1, expiresAt: null },
+      { kind: "weekly", count: 1, expiresAt: at },
+      { kind: "weekly", count: 1, expiresAt: at + horizon + 1 },
+    ] },
+  })
+  assert.equal(quotaExpiringBankedReset(sources, [], edge, horizon, at)(codexModel), undefined)
+
+  // A stray `model` field on a weekly entry does not narrow or redirect it: it stays source-scoped.
+  const strayModel = readingAt(at, {
+    codex: { ...freshSourceAt(at, [win]), bankedResets: [{ kind: "weekly", model: "some-other-model", count: 1, expiresAt: at + 30 * MINUTE }] },
+    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [{ kind: "weekly", model: "gpt-5.4", count: 1, expiresAt: at + 40 * MINUTE }] },
+    go: { ...freshSourceAt(at, [win]), bankedResets: [{ kind: "weekly", model: "paid-one", count: 1, expiresAt: at + 10 * MINUTE }] },
+  })
+  const strayLookup = quotaExpiringBankedReset(sources, [], strayModel, horizon, at)
+  assert.equal(strayLookup(codexModel), at + 30 * MINUTE)
+  assert.equal(strayLookup(claudeModel), at + 40 * MINUTE, "stray model does not steer claude-agent weekly reset")
+  assert.equal(strayLookup(goModel), undefined, "stray model does not make weekly apply on other sources")
+
+  // weekly and model entries on one source compete: the soonest qualifying expiry wins.
+  const mixed = readingAt(at, {
+    codex: { ...freshSourceAt(at, [win]), bankedResets: [
+      ...weekly(30),
+      { kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 20 * MINUTE },
+    ] },
+    "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [
+      ...weekly(20),
+      { kind: "model", model: "claude-agent/claude-opus-5-5", count: 1, expiresAt: at + 35 * MINUTE },
+    ] },
+  })
+  const mixedLookup = quotaExpiringBankedReset(sources, [], mixed, horizon, at)
+  assert.equal(mixedLookup(codexModel), at + 20 * MINUTE, "sooner model entry beats weekly entry")
+  assert.equal(mixedLookup(claudeModel), at + 20 * MINUTE, "sooner weekly entry beats model entry")
+
+  // Multi-family claude-agent (two or more window families, no known own family) fails closed for weekly.
+  const multiFamily = readingAt(at, {
+    "claude-agent": {
+      ...freshSourceAt(at, [
+        { name: "alpha_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "beta_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      ]),
+      bankedResets: weekly(10),
+    },
+  })
+  assert.equal(quotaExpiringBankedReset(sources, [], multiFamily, horizon, at)(claudeModel), undefined)
 })
 
 test("quotaExpiringBankedReset scopes general resets to the provider's own family on multi-family sources", () => {

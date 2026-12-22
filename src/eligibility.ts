@@ -459,6 +459,15 @@ const SOURCE_OWN_FAMILY: Partial<Record<UsageSourceID, string>> = {
   antigravity: "gemini",
 }
 
+/**
+ * Sources whose banked resets are declared weekly (per user, not verified in
+ * this repo), so `kind: "weekly"` is accepted for them. Both report a single
+ * window family today (`codex`: primary_5h/secondary_7d, `claude-agent`:
+ * 5h/7d), so `generalResetApplies` passes; a snapshot showing two or more
+ * families on them still fails closed like any other source.
+ */
+const WEEKLY_RESET_SOURCES: ReadonlySet<UsageSourceID> = new Set<UsageSourceID>(["codex", "claude-agent"])
+
 function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, modelID: string): boolean {
   const ownFamily = Object.hasOwn(SOURCE_OWN_FAMILY, sourceID) ? SOURCE_OWN_FAMILY[sourceID] : undefined
   if (ownFamily !== undefined) return modelMatchesFamily(modelID, ownFamily)
@@ -477,8 +486,14 @@ function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, model
  * Only `model` (with a non-empty `model` matching `modelID` or
  * `providerID/modelID`) and `general` (scoped to the provider's own family on
  * multi-family sources, source-wide on single-/no-family sources, fail-closed
- * on unknown multi-family sources) qualify. Window-scoped kinds (`session`,
- * `weekly`) are skipped because their kind-to-window mapping is unverified.
+ * on unknown multi-family sources) qualify. `weekly` qualifies with the same
+ * scope as `general`, but only on the `codex` and `claude-agent` sources, whose
+ * banked resets are declared weekly per user (not verified in this repo). That
+ * scope still fails closed when the source reports two or more window families
+ * and has no known own family. The weekly boost keys only on the entry's expiry
+ * and count, not on the weekly window's `usedPercent`, so it can promote a model
+ * whose weekly window is nearly exhausted. `session` and `weekly` on any other
+ * source are skipped because their kind-to-window mapping is unverified.
  */
 function applicableExpiringResetAt(
   entry: BankedReset,
@@ -498,6 +513,11 @@ function applicableExpiringResetAt(
     return target === model.modelID || target === `${model.providerID}/${model.modelID}` ? expiresAt : undefined
   }
   if (entry.kind === "general") {
+    return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
+  }
+  if (entry.kind === "weekly") {
+    // Accepted only on the sources declared weekly (per user); not verified in-repo.
+    if (!WEEKLY_RESET_SOURCES.has(sourceID)) return undefined
     return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
   }
   return undefined

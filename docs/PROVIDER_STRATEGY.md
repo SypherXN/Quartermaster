@@ -84,8 +84,14 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   sources (`codex`, `claude-agent`, `go`, `cursor`) apply `kind: "general"` to
   all models on that source, while an unknown multi-family source (two or more
   window families and no known own family) fails closed with no general boost.
-  Window-scoped kinds (`session`, `weekly`) are skipped because their
-  kind-to-window mapping is unverified. Entries with `count <= 0`,
+  `kind: "weekly"` also qualifies, scoped exactly like `general`, but only on
+  the `codex` and `claude-agent` sources, whose banked resets are declared
+  weekly (per user; not verified by this repo). That scope still fails closed
+  if either source reports two or more window families with no known own
+  family. The weekly boost keys on the entry's expiry and count, not on the
+  weekly window's `usedPercent`, so it can promote a model whose weekly window
+  is nearly exhausted. `weekly` on any other source and `session` are skipped
+  because their kind-to-window mapping is unverified. Entries with `count <= 0`,
   `expiresAt: null`, past/non-finite `expiresAt`, or expiry beyond
   `bankedResetExpiryHorizonMs`, as well as stale usage sources, quota-exempt
   models, absent `bankedResets`, and `[]`, add no preference.
