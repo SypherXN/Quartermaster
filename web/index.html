@@ -204,6 +204,13 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .banked-list{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:6px 0 0;padding:0}
 .banked-list .badge{margin:0;overflow-wrap:anywhere}.banked-list .badge.expired{color:var(--muted);border-style:dashed}
 .banked-spend{color:var(--green)}
+.banked-summary{display:grid;gap:14px}
+.banked-provider{padding-top:14px;border-top:1px solid var(--line);min-width:0}
+.banked-provider:first-child{padding-top:0;border-top:0}
+.banked-provider-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
+.banked-provider-head .mono{font-size:11px;color:var(--muted)}
+.banked-provider-head .badge{margin-left:auto}
+.banked-provider .banked-list{margin-top:8px}
 .usage-totals{display:flex;gap:28px;margin:22px 0}
 .usage-totals strong{font:26px Georgia,serif;display:block}
 .usage-totals span{font-size:11px;color:var(--muted)}
@@ -485,6 +492,7 @@ details.plan[open]>summary{margin-bottom:18px}
 <section data-page="overview" class="fade-in" aria-labelledby="overview-heading">
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">01</span>Workspace ledger</div><h1 id="overview-heading">Workspace ledger.</h1><p>Your model inventory, routing plans, and available headroom.<br>A clear record of what keeps the work moving.</p></div><button id="refresh-dashboard" class="primary head-action" type="button">↻ &nbsp; Refresh workspace</button></div>
   <div id="overview-stats" class="stats"></div>
+  <div id="overview-banked"></div>
   <p id="dashboard-status" class="status-line" role="status" aria-live="polite">Waiting for your first refresh.</p>
   <p id="status" class="status-line" role="status" aria-live="polite">No report loaded.</p>
 </section>
@@ -685,6 +693,7 @@ function paintOverview(){
   const providerLabel=item=>{const name=item.value||'Unattributed';if(item.unknownCacheRecords>0||item.cacheHitRate===null||!known(item.cacheHitRate))return name;return `${name} · ${Math.round(item.cacheHitRate*100)}% cache hit`}
   mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
   paintProjectLabel()
+  paintOverviewBanked()
    paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsCompaction();paintPlugins()
  }
     // Model rows carry value "provider/model"; agents and plugins are already folded in.
@@ -1843,25 +1852,59 @@ function paintQuotaEfficiency(){
  const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID&&item.sourceID&&item.windows?.length)
  mount('#quota-efficiency',...(sources.length?sources.map(quotaEfficiencyCard):[h('p',{class:'hint',text:'No provider windows to analyse yet.'})]))
 }
-// One chip per banked reset. Display-only by default; used for routing only when
-// preferExpiringBankedResets is enabled. Quartermaster never spends a reset.
+// Banked reset chips: shared by the Quota usage cards and the Overview summary.
+// Display-only by default; used for routing only when preferExpiringBankedResets is
+// enabled. Quartermaster never spends a reset.
+function bankedResetHorizonMs(data=dashboardData){
+ const raw=data?.bankedResetExpiryHorizonMs??data?.availability?.bankedResetExpiryHorizonMs??data?.options?.bankedResetExpiryHorizonMs??data?.config?.bankedResetExpiryHorizonMs
+ return typeof raw==='number'&&Number.isSafeInteger(raw)&&raw>0?raw:DEFAULT_BANKED_RESET_HORIZON_MS
+}
+function bankedResetExpiring(item,now,horizon){
+ return typeof item.expiresAt==='number'&&Number.isFinite(item.expiresAt)&&item.expiresAt>now&&item.expiresAt-now<=horizon
+}
+// Live resets by soonest expiry, then those with no stated expiry, then expired ones last.
+function sortedBankedResets(resets,now=Date.now()){
+ const group=item=>item.expiresAt===null?1:item.expiresAt<=now?2:0
+ return [...resets].sort((a,b)=>(group(a)-group(b))||((a.expiresAt??0)-(b.expiresAt??0)))
+}
+function bankedResetChip(item,now,horizon){
+ const expired=item.expiresAt!==null&&item.expiresAt<=now
+ const expiring=bankedResetExpiring(item,now,horizon)
+ const expiry=item.expiresAt===null?'':expired?` · expired ${ageText(item.expiresAt,now)}`:` · expires ${ageText(item.expiresAt,now)}`
+ const title=[item.expiresAt===null?'No expiry reported':`${expired?'Expired':'Expires'} ${new Date(item.expiresAt).toLocaleString()}`,
+  ...(expiring?['Expiring soon.']:[]),
+  ...(item.spendable?['The provider reports this reset as spendable. Quartermaster does not spend it.']:[])].join('. ')
+ return h('li',{class:`badge ${expiring?'amber':'neutral'}${expired?' expired':''}`,title},
+  h('span',{text:`${item.count}× ${item.kind}${item.model?` (${item.model})`:''}${expiry}`}),
+  item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null)
+}
 // Undefined means the provider was not checked, so nothing shows; [] is a quiet "none banked".
-function bankedResetsNode(resets,now=Date.now()){
+function bankedResetsNode(resets,now=Date.now(),horizon=bankedResetHorizonMs()){
  if(!Array.isArray(resets))return null
  const head=h('p',{class:'time',text:resets.length?'Banked resets · display-only by default; used for routing only when enabled, never spent':'Banked resets · none banked'})
  if(!resets.length)return h('div',{class:'banked'},head)
- // Live resets by soonest expiry, then those with no stated expiry, then expired ones last.
- const group=item=>item.expiresAt===null?1:item.expiresAt<=now?2:0
- const items=[...resets].sort((a,b)=>(group(a)-group(b))||((a.expiresAt??0)-(b.expiresAt??0))).map(item=>{
-  const expired=item.expiresAt!==null&&item.expiresAt<=now
-  const expiry=item.expiresAt===null?'':expired?` · expired ${ageText(item.expiresAt,now)}`:` · expires ${ageText(item.expiresAt,now)}`
-  const title=[item.expiresAt===null?'No expiry reported':`${expired?'Expired':'Expires'} ${new Date(item.expiresAt).toLocaleString()}`,
-   ...(item.spendable?['The provider reports this reset as spendable. Quartermaster does not spend it.']:[])].join('. ')
-  return h('li',{class:`badge neutral${expired?' expired':''}`,title},
-   h('span',{text:`${item.count}× ${item.kind}${item.model?` (${item.model})`:''}${expiry}`}),
-   item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null)
- })
+ const items=sortedBankedResets(resets,now).map(item=>bankedResetChip(item,now,horizon))
  return h('div',{class:'banked'},head,h('ul',{class:'banked-list','aria-label':'Banked resets'},...items))
+}
+function paintOverviewBanked(){
+ const now=Date.now(), horizon=bankedResetHorizonMs()
+ const entries=(usageData||[]).filter(source=>typeof source?.providerID==='string'&&source.providerID&&Array.isArray(source.bankedResets)).map(source=>({id:source.providerID,resets:source.bankedResets,ordered:sortedBankedResets(source.bankedResets,now)}))
+ if(!entries.length){mount('#overview-banked');return}
+ const expiringTotal=entries.flatMap(entry=>entry.ordered).filter(item=>bankedResetExpiring(item,now,horizon)).reduce((sum,item)=>sum+item.count,0)
+ const soonest=entry=>{const live=entry.ordered.find(item=>item.expiresAt!==null&&item.expiresAt>now);return live?live.expiresAt:Infinity}
+ const ordered=[...entries].sort((a,b)=>{const delta=soonest(a)-soonest(b);return (Number.isFinite(delta)?delta:0)||a.id.localeCompare(b.id)})
+ const providers=ordered.map(entry=>{
+  const provider=catalogData?.providers.find(item=>item.id===entry.id)
+  const total=entry.resets.reduce((sum,item)=>sum+item.count,0)
+  return h('div',{class:'banked-provider'},
+   h('div',{class:'banked-provider-head'},h('strong',{text:provider?.name||entry.id}),h('span',{class:'mono',text:entry.id}),h('span',{class:'badge neutral',text:entry.resets.length?`${total} banked`:'None banked'})),
+   entry.resets.length?h('ul',{class:'banked-list','aria-label':`${entry.id} banked resets`},...entry.ordered.map(item=>bankedResetChip(item,now,horizon))):null)
+ })
+ mount('#overview-banked',h('section',{class:'panel section-gap','aria-labelledby':'overview-banked-heading'},
+  h('div',{class:'panel-head'},
+   h('div',{},h('h2',{id:'overview-banked-heading',text:'Banked resets'}),h('p',{text:`Informational · display-only by default; used for routing only when enabled, never spent. Expiring soon: expires ${ageText(now+horizon,now)} or less.`})),
+   expiringTotal?h('span',{class:'badge amber',text:`${expiringTotal} expiring soon`}):null),
+  h('div',{class:'banked-summary'},...providers)))
 }
 // The visible quota view; paintUsage repaints the Efficiency pane only while it shows.
 let quotaView='usage'
