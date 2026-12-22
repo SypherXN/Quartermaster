@@ -1028,7 +1028,7 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
   assert.equal(quotaExpiringBankedReset(sources, [], read, Number.NaN, at)(goOne), undefined)
 })
 
-test("quotaExpiringBankedReset honors weekly and session resets only on codex and claude-agent", () => {
+test("quotaExpiringBankedReset honors weekly resets only on codex and claude-agent and ignores session", () => {
   const at = 1_000 * MINUTE
   const horizon = 24 * 60 * MINUTE
   const sources = { openai: "codex", "claude-agent": "claude-agent", "opencode-go": "go", "google-agy-acp": "antigravity" }
@@ -1047,10 +1047,10 @@ test("quotaExpiringBankedReset honors weekly and session resets only on codex an
   })
   const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
   assert.equal(lookup(codexModel), at + 30 * MINUTE)
-  assert.equal(lookup(claudeModel), at + 5 * MINUTE, "session is treated like weekly on claude-agent")
+  assert.equal(lookup(claudeModel), at + 40 * MINUTE, "a sooner session reset is ignored on claude-agent")
   assert.equal(lookup(goModel), undefined, "weekly and session fail closed on other sources")
   assert.equal(lookup(gemini), undefined, "weekly and session fail closed on antigravity")
-  // session alone promotes on codex and claude-agent.
+  // session alone never promotes: it only refreshes the 5h window.
   const sessionOnly = readingAt(at, {
     codex: { ...freshSourceAt(at, [win]), bankedResets: session(25) },
     "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: session(15) },
@@ -1058,8 +1058,8 @@ test("quotaExpiringBankedReset honors weekly and session resets only on codex an
     antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: session(5) },
   })
   const sessionLookup = quotaExpiringBankedReset(sources, [], sessionOnly, horizon, at)
-  assert.equal(sessionLookup(codexModel), at + 25 * MINUTE, "session promotes on codex")
-  assert.equal(sessionLookup(claudeModel), at + 15 * MINUTE, "session promotes on claude-agent")
+  assert.equal(sessionLookup(codexModel), undefined, "session ignored on codex")
+  assert.equal(sessionLookup(claudeModel), undefined, "session ignored on claude-agent")
   assert.equal(sessionLookup(goModel), undefined, "session ignored on go")
   assert.equal(sessionLookup(gemini), undefined, "session ignored on antigravity")
   assert.equal(quotaExpiringBankedReset(sources, ["openai/gpt-5.4"], read, horizon, at)(codexModel), undefined)

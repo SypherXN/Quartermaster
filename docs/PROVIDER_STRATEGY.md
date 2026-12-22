@@ -84,15 +84,15 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   sources (`codex`, `claude-agent`, `go`, `cursor`) apply `kind: "general"` to
   all models on that source, while an unknown multi-family source (two or more
   window families and no known own family) fails closed with no general boost.
-  `kind: "weekly"` and `kind: "session"` also qualify, scoped exactly like
-  `general`, but only on the `codex` and `claude-agent` sources, where all
-  banked resets are treated as weekly (declared by the user; a weekly reset also
-  refreshes the 5h window; not verified by this repo), so `session` is treated
-  the same. That scope still fails closed if either source reports two or more
-  window families with no known own family. The boost keys on the entry's expiry
-  and count, not on the weekly window's `usedPercent`, so it can promote a model
-  whose weekly window is nearly exhausted. `weekly` and `session` on any other
-  source are skipped because their kind-to-window mapping is unverified. Entries with `count <= 0`,
+  `kind: "weekly"` also qualifies, scoped exactly like `general`, but only on the
+  `codex` and `claude-agent` sources (declared weekly by the user; not verified
+  by this repo). That scope still fails closed if either source reports two or
+  more window families with no known own family. The boost keys on the entry's
+  expiry and count, not on the weekly window's `usedPercent`, so it can promote a
+  model whose weekly window is nearly exhausted. `weekly` on any other source is
+  skipped because its kind-to-window mapping is unverified. `kind: "session"`
+  refers to the 5-hour window only and is ignored on every source; it still shows
+  on the dashboard and in history. Entries with `count <= 0`,
   `expiresAt: null`, past/non-finite `expiresAt`, or expiry beyond
   `bankedResetExpiryHorizonMs`, as well as stale usage sources, quota-exempt
   models, absent `bankedResets`, and `[]`, add no preference.

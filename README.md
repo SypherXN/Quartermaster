@@ -212,14 +212,14 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   categories they rank ahead of `providerPriority`, which still outranks the
   rest. An active one-hour category-sticky model stays first (it yields only
   once the sticky window lapses), and with no model promoted the order matches
-  flag-off. `kind: "weekly"` and `kind: "session"` also qualify, scoped like
-  `general`, but only on the `codex` and `claude-agent` sources, where all
-  banked resets are treated as weekly (declared by the user; a weekly reset also
-  refreshes the 5h window; not verified by this repo), so `session` is treated
-  the same. That scope fails closed when either source reports two or more
-  window families, and the promotion keys on the entry's expiry and count rather
-  than the weekly window's usage. `weekly` and `session` on any other source
-  are ignored because their kind-to-window mapping is unverified. Eligibility, cooldowns, blocking, group
+  flag-off. `kind: "weekly"` also qualifies, scoped like `general`, but only on
+  the `codex` and `claude-agent` sources (declared weekly by the user; not
+  verified by this repo). That scope fails closed when either source reports two
+  or more window families, and the promotion keys on the entry's expiry and
+  count rather than the weekly window's usage. `weekly` on any other source is
+  ignored because its kind-to-window mapping is unverified. `kind: "session"`
+  refers to the 5-hour window only and is ignored by routing on every source; it
+  still shows on the dashboard and in history. Eligibility, cooldowns, blocking, group
   scores, pins, and plan slot order are unchanged, and Quartermaster never
   spends a reset.
 - **Preferred providers:** `providerPriority` lists provider IDs, most preferred

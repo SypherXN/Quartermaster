@@ -486,15 +486,15 @@ function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, model
  * Only `model` (with a non-empty `model` matching `modelID` or
  * `providerID/modelID`) and `general` (scoped to the provider's own family on
  * multi-family sources, source-wide on single-/no-family sources, fail-closed
- * on unknown multi-family sources) qualify. `weekly` and `session` qualify
- * with the same scope as `general`, but only on the `codex` and `claude-agent`
- * sources, where all banked resets are treated as weekly per user (a weekly
- * reset also refreshes the 5h window; not verified in this repo). That scope
- * still fails closed when the source reports two or more window families and
- * has no known own family. The boost keys only on the entry's expiry and count,
- * not on the weekly window's `usedPercent`, so it can promote a model whose
- * weekly window is nearly exhausted. `weekly` and `session` on any other source
- * are skipped because their kind-to-window mapping is unverified.
+ * on unknown multi-family sources) qualify. `weekly` qualifies with the same
+ * scope as `general`, but only on the `codex` and `claude-agent` sources, where
+ * it is declared weekly per user (not verified in this repo). That scope still
+ * fails closed when the source reports two or more window families and has no
+ * known own family. The boost keys only on the entry's expiry and count, not on
+ * the weekly window's `usedPercent`, so it can promote a model whose weekly
+ * window is nearly exhausted. `weekly` on any other source is skipped because
+ * its kind-to-window mapping is unverified. `session` refers to the 5-hour
+ * window only and never affects routing.
  */
 function applicableExpiringResetAt(
   entry: BankedReset,
@@ -516,9 +516,7 @@ function applicableExpiringResetAt(
   if (entry.kind === "general") {
     return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
   }
-  if (entry.kind === "weekly" || entry.kind === "session") {
-    // On codex and claude-agent, all banked resets are treated as weekly (per user;
-    // a weekly reset also refreshes the 5h window); not verified in-repo.
+  if (entry.kind === "weekly") {
     if (!WEEKLY_RESET_SOURCES.has(sourceID)) return undefined
     return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
   }
