@@ -231,6 +231,16 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .ledger .num{text-align:right;font-family:var(--mono)}
 .ledger th.num{text-align:right}
 .ledger .cell-sub{display:block;margin-top:2px;font-size:11px;color:var(--muted);white-space:nowrap}
+.ledger tr.reset-imminent td{background:#f8f2e0;background:color-mix(in srgb,var(--accent-soft) 45%,var(--surface))}
+.ledger tr.reset-imminent td:first-child{border-left:4px solid var(--accent);padding-left:6px}
+.boost-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:5px}
+.boost-row .badge{margin:0}
+.boost-models{font-size:11px;color:var(--ink)}
+.order-chain{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px}
+.chain-sep{color:var(--muted)}
+.reset-imminent-item{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:2px 6px;border:1px solid var(--accent);border-left-width:3px;border-radius:var(--radius);background:var(--surface);max-width:100%}
+.reset-imminent-item>.mono{font-weight:700;color:var(--ink)}
+.reset-imminent-item .badge{margin:0}
 .served-alias+.served-alias{margin-top:28px;padding-top:24px;border-top:1px solid var(--line)}
 .served-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
 .served-head h3{margin:0;font:700 16px/1.4 var(--mono);overflow-wrap:anywhere}
@@ -2985,19 +2995,67 @@ function providerClock(source){
  }
  return {soonest,pace,freshPace,freshHeadroom,monthlyDeficit,factor:freshPace?worstFactor??1:undefined,stale:source?source.stale===true:false,known:!!source}
 }
+// Where Settings' preferred providers place a model. The earliest matching provider:family entry
+// wins over a bare provider ID, as in the router; undefined means not listed.
+function preferredPlace(row,list){
+ const tokens=new Set(row.modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
+ const family=list.findIndex(entry=>{
+  const colon=entry.indexOf(':')
+  return colon>0&&entry.slice(0,colon).toLowerCase()===row.providerID.toLowerCase()&&entry.slice(colon+1).toLowerCase().split('_').some(token=>token&&tokens.has(token))
+ })
+ const at=family<0?list.indexOf(row.providerID):family
+ return at<0?undefined:at
+}
+// Models the router moves to the front because a banked reset expires soon. This is current state,
+// so it comes from the newest dashboard read, never from a cached time range, and it lapses with
+// the expiry or when no read has succeeded for five minutes.
+function currentBoosts(){
+ const now=Date.now()
+ return now-boosts.at>5*60000?[]:boosts.list.filter(item=>item.expiresAt>now)
+}
+// The bucket a model is drawn in, as in the router's quotaGroupKey: its provider, or one window
+// family when the source reports two or more (gemini_weekly, claude_gpt_weekly) and the model matches.
+function quotaGroup(row,source){
+ const familyOf=window=>{
+  const family=/^(?:(.+)_)?(?:daily|weekly|monthly|\d+[hd])$/i.exec(window.name??window.label??'')?.[1]?.toLowerCase()
+  return family==='primary'||family==='secondary'?undefined:family
+ }
+ const windows=source?.windows||[], families=new Set(windows.map(familyOf).filter(Boolean))
+ const tokens=new Set(row.modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
+ const own=families.size<2?undefined:[...families].find(family=>family.split('_').some(token=>token&&tokens.has(token)))
+ return own?{key:`${row.providerID}:${own}`,windows:windows.filter(window=>familyOf(window)===own)}:{key:row.providerID,windows}
+}
 function routingOrder(category){
  const pick=categoryPickOf(category), path=Array.isArray(pick.path)?pick.path:[], sources=routingSources()
- const rows=categoryModelsOf(category).map((entry,index)=>{const parts=modelParts(entry);return {...parts,entry,index,clock:providerClock(sources.get(parts.providerID))}})
+ const preferred=Array.isArray(saved?.providerPriority)?saved.providerPriority.filter(entry=>typeof entry==='string'):[]
+ const boosted=new Map(currentBoosts().map(item=>[`${item.providerID}/${item.modelID}`,item.expiresAt]))
+ const rows=categoryModelsOf(category).map((entry,index)=>{const parts=modelParts(entry);return {...parts,entry,index,clock:providerClock(sources.get(parts.providerID)),place:preferredPlace(parts,preferred),boost:boosted.get(parts.id)}})
  const rank=id=>{const at=path.indexOf(id);return at<0?path.length:at}
+ const byPlace=(left,right)=>(left.place??preferred.length)-(right.place??preferred.length)
  const tail=(left,right)=>rank(left.providerID)-rank(right.providerID)||left.index-right.index
  const asc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return left-right}
  const desc=(left,right)=>{if(left===undefined&&right===undefined)return 0;if(left===undefined)return 1;if(right===undefined)return -1;return right-left}
  if(pick.by==='pace')rows.sort((left,right)=>desc(left.clock.pace?.value,right.clock.pace?.value)||tail(left,right))
  else if(pick.by==='reset-soonest')rows.sort((left,right)=>asc(left.clock.soonest?.resetsAt,right.clock.soonest?.resetsAt)||desc(left.clock.soonest?.percent,right.clock.soonest?.percent)||tail(left,right))
- else if(pick.by==='window-protection')rows.sort((left,right)=>desc(protectionScore(left.clock),protectionScore(right.clock))||tail(left,right))
- // weighted-pace keeps the declared order; the preview annotates each provider's share instead.
- return rows
+ else if(pick.by==='window-protection')rows.sort((left,right)=>desc(protectionScore(left.clock),protectionScore(right.clock))||byPlace(left,right)||tail(left,right))
+ else if(routingWeighted(pick)){
+  // The draw between quota groups stays the gateway's, so each group keeps its declared slots; only
+  // the models sharing a group are put in the router's order.
+  const groups=rows.map(row=>quotaGroup(row,sources.get(row.providerID)))
+  for(const key of new Set(groups.map(group=>group.key))){
+   const slots=groups.flatMap((group,index)=>group.key===key?[index]:[])
+   const source=sources.get(rows[slots[0]].providerID), room=source&&providerClock({...source,windows:groups[slots[0]].windows}).freshHeadroom?.value
+   const members=slots.map(index=>rows[index]).sort((left,right)=>(room>0?routingWeight(pick,right)-routingWeight(pick,left):0)||byPlace(left,right)||left.index-right.index)
+   slots.forEach((slot,index)=>{rows[slot]=members[index]})
+  }
+ }
+ // Preferred providers lead these three strategies; on the others they only break ties, above.
+ if(!routingWeighted(pick)&&pick.by!=='window-protection')rows.sort(byPlace)
+ return rows.sort((left,right)=>asc(left.boost,right.boost))
 }
+function routingWeighted(pick){return pick.by==='weighted-pace'||pick.by==='weighted-priority'}
+// Position weights count from the declared order, not from where a boost moves the model.
+function routingWeight(pick,row){return pick.by!=='weighted-priority'?1:pick.weights?pick.weights[row.id]??1:0.5**row.index}
 function routingTime(timestamp){
  const text=timeText(timestamp)
  const at=text.lastIndexOf(' · ')
@@ -3013,7 +3071,23 @@ function routingStrategyRows(){
  const protection=[...rows].sort((left,right)=>desc(protectionScore(left.clock),protectionScore(right.clock))||left.providerID.localeCompare(right.providerID))
  return {pace,reset,fresh,protection}
 }
-function routingStrategyCard(title,description,badge,rows,basis){
+function boostsByProvider(list=currentBoosts()){
+ const map=new Map()
+ for(const item of [...list].sort((left,right)=>left.expiresAt-right.expiresAt)){
+  const items=map.get(item.providerID)
+  if(items)items.push(item);else map.set(item.providerID,[item])
+ }
+ return map
+}
+function routingBoostBadge(items){
+ const soonest=items[0].expiresAt, multi=items.some(item=>item.expiresAt!==soonest)
+ const models=items.slice(0,3).map(item=>multi?`${item.modelID} (${routingTime(item.expiresAt)})`:item.modelID)
+ if(items.length>3)models.push(`+${items.length-3} more`)
+ return h('div',{class:'boost-row',title:items.map(item=>`${item.providerID}/${item.modelID} · expires ${timeText(item.expiresAt)}`).join('\n')},
+  h('span',{class:'badge amber',text:`reset imminent · expires ${routingTime(soonest)}`}),
+  h('span',{class:'mono boost-models',text:models.join(', ')}))
+}
+function routingStrategyCard(title,description,badge,rows,basis,providerBoosts=boostsByProvider()){
  // basis 'pace' = balanced pace capacity shares; 'fresh' = weighted pace allocation shares
  // over providers with fresh headroom; null = reset soonest, no share column math.
  const paceOf=row=>basis==='fresh'?row.clock.freshHeadroom:row.clock.pace
@@ -3036,14 +3110,15 @@ function routingStrategyCard(title,description,badge,rows,basis){
   const window=basis?paceOf(row):row.clock.soonest
   const rate=basis==='fresh'?row.clock.freshHeadroom:row.clock.pace
   const share=shareOf(row)
+  const boost=providerBoosts.get(row.providerID)
   const notes=[]
   if(row.clock.stale)notes.push('stale quota')
   if(known(row.clock.soonest?.percent)&&row.clock.soonest.percent>=100)notes.push('quota fully used')
   if(basis==='fresh'&&!paceOf(row)&&row.clock.known)notes.push('no fresh headroom')
   const line=[window?.label||'',known(window?.percent)?`${number(window.percent)}% used`:'',...notes].filter(Boolean).join(' · ')
-  return h('tr',{},
+  return h('tr',boost?{class:'reset-imminent'}:{},
    h('td',{class:'num',text:String(position+1)}),
-   h('td',{},h('div',{},h('span',{class:'mono',text:row.providerID})),h('div',{class:'hint',text:line||'no window'})),
+   h('td',{},h('div',{},h('span',{class:'mono',text:row.providerID})),boost?routingBoostBadge(boost):null,h('div',{class:'hint',text:line||'no window'})),
    h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),
    h('td',{class:'num mono',text:known(rate?.value)?(basis==='fresh'?number(rate.value):rate.value.toFixed(3)):'—'}),...(basis==='fresh'?[h('td',{class:'num mono',text:known(row.clock.monthlyDeficit)?number(row.clock.monthlyDeficit):'—'})]:[]),
    h('td',{class:'num',text:share===undefined?'—':`${share}%`}))
@@ -3051,21 +3126,22 @@ function routingStrategyCard(title,description,badge,rows,basis){
  card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',class:'num',text:'#'}),h('th',{scope:'col',text:'Provider'}),h('th',{scope:'col',class:'num',text:'Earliest reset'}),h('th',{scope:'col',class:'num',text:basis==='fresh'?'Headroom %':'Pace %/min'}),...(basis==='fresh'?[h('th',{scope:'col',class:'num',text:'Behind monthly %'})]:[]),h('th',{scope:'col',class:'num',text:'Share'}))),h('tbody',{},...body))))
  return card
 }
-function routingProtectionCard(rows){
+function routingProtectionCard(rows,providerBoosts=boostsByProvider()){
  const card=h('section',{class:'panel'},h('div',{class:'panel-head'},h('div',{},h('h2',{text:'Window protection'}),h('p',{text:'Ranks providers by sustainable pace times a risk factor. Each usable fresh forecast lowers the factor when recent consumption outruns the room left before the window resets; missing, flat or stale forecasts leave the neutral ×1 and the ordinary pace.'})),h('span',{class:'badge neutral',text:'window protection'})))
  if(!rows.length){card.append(empty('No provider quota yet.','Open this page through the local gateway, or refresh.'));return card}
  const body=rows.map((row,position)=>{
   const pace=row.clock.freshPace||row.clock.pace
   const factor=row.clock.freshPace?row.clock.factor:undefined
   const score=protectionScore(row.clock)
+  const boost=providerBoosts.get(row.providerID)
   const notes=[]
   if(row.clock.stale)notes.push('stale quota')
   if(known(row.clock.soonest?.percent)&&row.clock.soonest.percent>=100)notes.push('quota fully used')
   if(row.clock.known&&!row.clock.freshPace)notes.push('no fresh pace')
   const line=[pace?.label||'',known(pace?.percent)?`${number(pace.percent)}% used`:'',...notes].filter(Boolean).join(' · ')
-  return h('tr',{},
+  return h('tr',boost?{class:'reset-imminent'}:{},
    h('td',{class:'num',text:String(position+1)}),
-   h('td',{},h('div',{},h('span',{class:'mono',text:row.providerID})),h('div',{class:'hint',text:line||'no window'})),
+   h('td',{},h('div',{},h('span',{class:'mono',text:row.providerID})),boost?routingBoostBadge(boost):null,h('div',{class:'hint',text:line||'no window'})),
    h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),
    h('td',{class:'num mono',text:known(pace?.value)?pace.value.toFixed(3):'—'}),
    h('td',{class:'num mono',text:factor===undefined?'—':`×${Number(factor.toPrecision(3))}`}),
@@ -3077,10 +3153,24 @@ function routingProtectionCard(rows){
 function routingInOrderCard(){
  const categories=saved?.categories&&typeof saved.categories==='object'?saved.categories:{}
  const rows=Object.entries(categories).filter(([,category])=>{const by=categoryPickOf(category).by;return by!=='pace'&&by!=='reset-soonest'&&by!=='weighted-pace'&&by!=='weighted-priority'&&by!=='window-protection'})
- const card=h('section',{class:'panel'},h('div',{class:'panel-head'},h('div',{},h('h2',{text:'In order'}),h('p',{text:'Every model is tried top to bottom in the order the category lists it. Nothing is reordered by quota, so two models on one provider stay in the sequence you wrote.'})),h('span',{class:'badge neutral',text:'in order'})))
+ const card=h('section',{class:'panel'},h('div',{class:'panel-head'},h('div',{},h('h2',{text:'In order'}),h('p',{text:'Every model is tried top to bottom in the order the category lists it. Nothing is reordered by quota, so two models on one provider stay in the sequence you wrote. Preferred providers from Settings, and models with an expiring banked reset, move to the front.'})),h('span',{class:'badge neutral',text:'in order'})))
  if(!rows.length){card.append(empty('No category uses in order.','Pick In order on a category below.'));return card}
- const body=rows.map(([name,category])=>h('tr',{},h('td',{class:'mono',text:`@${name}`}),h('td',{class:'mono',text:chainLabel(categoryModelsOf(category))})))
- card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',text:'Category'}),h('th',{scope:'col',text:'Declared order'}))),h('tbody',{},...body))))
+ let anyBoost=false
+ const body=rows.map(([name,category])=>{
+  const ordered=routingOrder(category), hasBoost=ordered.some(row=>row.boost)
+  if(hasBoost)anyBoost=true
+  const chain=ordered.length?h('div',{class:'order-chain'},...ordered.flatMap((row,index)=>{
+   const label=row.variant?`${row.id} · ${row.variant}`:row.id
+   const item=row.boost
+    ?h('span',{class:'chain-item reset-imminent-item',title:`Expires ${timeText(row.boost)}`},
+      h('span',{class:'mono',text:label}),
+      h('span',{class:'badge amber',text:`reset imminent · expires ${routingTime(row.boost)}`}))
+    :h('span',{class:'chain-item mono',text:label})
+   return index?[h('span',{class:'chain-sep','aria-hidden':'true',text:'→'}),item]:[item]
+  })):h('span',{class:'mono',text:'This chain is empty.'})
+  return h('tr',hasBoost?{class:'reset-imminent'}:{},h('td',{class:'mono',text:`@${name}`}),h('td',{},chain))
+ })
+ card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},anyBoost?h('caption',{class:'hint',text:'Models marked reset imminent move to the front for new sessions, soonest expiry first, behind any sticky session or manual pin.'}):null,h('thead',{},h('tr',{},h('th',{scope:'col',text:'Category'}),h('th',{scope:'col',text:'Order'}))),h('tbody',{},...body))))
  return card
 }
 function routingCategoryCard(name,category){
@@ -3091,12 +3181,13 @@ function routingCategoryCard(name,category){
  if(!rows.length){card.append(empty('No models in this category.','Add one on the Plans page.'));return card}
  // Weighted pace previews each provider's slice of the fresh headroom; one provider's weight
  // is counted once no matter how many of its models or variants the category lists.
- const weighted=pick.by==='weighted-pace'||pick.by==='weighted-priority'
+ const weighted=routingWeighted(pick), boosted=rows.some(row=>row.boost)
+ if(boosted)card.append(h('p',{class:'hint',text:`Models marked reset imminent go first for new sessions, soonest expiry first, behind any sticky session or manual pin.${weighted?' This overrides the weighted draw, so the shares show the split without it.':''}`}))
  const weightProducts=[]
- if(weighted)for(const [index,row] of rows.entries()){
+ if(weighted)for(const row of rows){
   const value=row.clock.freshHeadroom?.value
   if(!known(value)||value<=0)continue
-  const priority=pick.by==='weighted-priority'?(pick.weights?pick.weights[row.id]??1:0.5**index):1
+  const priority=routingWeight(pick,row)
   // The router weighs sqrt(headroom), boosted by 1 + monthlyDeficit / 25 while the
   // provider is behind its monthly reserve line, so one provider's lead does not dominate.
   const product=Math.sqrt(value)*priority*(1+(row.clock.monthlyDeficit??0)/25)
@@ -3112,7 +3203,7 @@ function routingCategoryCard(name,category){
  const weightTotal=weighted?[...weights.values()].reduce((sum,value)=>sum+value,0):0
  const shareOfProvider=id=>{const weight=weights.get(id);return weight!==undefined&&weightTotal>0?Math.round(weight/weightTotal*100):undefined}
  const cols=[['#','num'],['Model',''],['Earliest reset','num'],[weighted?'Headroom %':'Pace %/min','num']]
- if(weighted)cols.push(['Share','num'])
+ if(weighted)cols.push([boosted?'Share (overridden)':'Share','num'])
  if(pick.by==='window-protection')cols.push(['Risk','num'],['Adjusted %/min','num'])
  const body=rows.map((row,position)=>{
    const window=weighted?row.clock.freshHeadroom||row.clock.soonest:row.clock.pace||row.clock.soonest
@@ -3126,40 +3217,47 @@ function routingCategoryCard(name,category){
   const line=[window?.label||'',known(window?.percent)?`${number(window.percent)}% used`:'',...notes].filter(Boolean).join(' · ')
   const label=row.variant?`${row.id} · ${row.variant}`:row.id
     const shownPace=weighted?row.clock.freshHeadroom:pick.by==='window-protection'?row.clock.freshPace||row.clock.pace:row.clock.pace
-   const cells=[h('td',{class:'num',text:String(position+1)}),h('td',{},h('div',{},h('span',{class:'mono',text:label})),h('div',{class:'hint',text:line||'no window'})),h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),h('td',{class:'num mono',text:known(shownPace?.value)?(weighted?number(shownPace.value):shownPace.value.toFixed(3)):'—'})]
-   if(weighted){const share=shareOfProvider(row.providerID);cells.push(h('td',{class:'num',text:share===undefined?'—':`${share}%`}))}
+   const cells=[h('td',{class:'num',text:String(position+1)}),h('td',{},h('div',{},h('span',{class:'mono',text:label})),row.boost?h('div',{class:'boost-row'},h('span',{class:'badge amber',title:`Expires ${timeText(row.boost)}`,text:`reset imminent · expires ${routingTime(row.boost)}`})):null,h('div',{class:'hint',text:line||'no window'})),h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),h('td',{class:'num mono',text:known(shownPace?.value)?(weighted?number(shownPace.value):shownPace.value.toFixed(3)):'—'})]
+   if(weighted){const share=shareOfProvider(row.providerID);cells.push(h('td',{class:boosted?'num muted':'num',text:share===undefined?'—':`${share}%`}))}
   if(pick.by==='window-protection'){
    const risk=row.clock.freshPace?row.clock.factor:undefined, score=protectionScore(row.clock)
    cells.push(h('td',{class:'num mono',text:risk===undefined?'—':`×${Number(risk.toPrecision(3))}`}),h('td',{class:'num mono',text:score===undefined?'—':score.toFixed(3)}))
   }
-  return h('tr',{},...cells)
+  return h('tr',row.boost?{class:'reset-imminent'}:{},...cells)
  })
-  card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:pick.by==='pace'?'Ordered by remaining room per minute of the tightest window, most first. Pace is percent of a window per minute.':pick.by==='reset-soonest'?'Ordered by the window that resets first. Ties fall to used quota, then the provider path, then file order.':pick.by==='weighted-priority'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage) multiplied by its strongest model’s priority weight, which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. Without explicit weights, each position halves the weight; with any explicit weights, unlisted models use 1. The gateway draws the winner.':pick.by==='weighted-pace'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. The reproducible draw is per session, agent, plan and hour, and a session idle under an hour keeps its provider; the drawn winner is the gateway’s, not shown here. Within a provider the declared order stands.':pick.by==='window-protection'?'Ranks by sustainable pace times a risk factor from usable fresh forecasts; missing or unusable forecasts keep the neutral ×1, and rows without fresh pace sort last. Full evidence is on the Window protection card above.':'Ordered as listed. Nothing is reordered by quota, so models on one provider stay in the order you wrote.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))))
+  card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:(rows.some(row=>row.place!==undefined)?weighted||pick.by==='window-protection'?'Preferred providers from Settings only break ties here. ':'Preferred providers from Settings come first; the rest of the order follows. ':'')+(pick.by==='pace'?'Ordered by remaining room per minute of the tightest window, most first. Pace is percent of a window per minute.':pick.by==='reset-soonest'?'Ordered by the window that resets first. Ties fall to used quota, then the provider path, then file order.':pick.by==='weighted-priority'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage) multiplied by its strongest model’s priority weight, which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. Without explicit weights, each position halves the weight; with any explicit weights, unlisted models use 1. The gateway draws the winner.':pick.by==='weighted-pace'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. The reproducible draw is per session, agent, plan and hour, and a session idle under an hour keeps its provider; the drawn winner is the gateway’s, not shown here. Models sharing one provider quota keep the declared order unless preferred providers in Settings rank them.':pick.by==='window-protection'?'Ranks by sustainable pace times a risk factor from usable fresh forecasts; missing or unusable forecasts keep the neutral ×1, and rows without fresh pace sort last. Full evidence is on the Window protection card above.':'Ordered as listed. Nothing is reordered by quota, so models on one provider stay in the order you wrote.')}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))))
  return card
 }
 function paintRouting(){
  const options=saved||{}
  const categories=options.categories&&typeof options.categories==='object'?options.categories:{}
- const rows=routingStrategyRows()
+ const rows=routingStrategyRows(), providerBoosts=boostsByProvider()
  mount('#routing-strategies',
-  routingStrategyCard('Reset soonest','Whichever provider window resets first goes first, then the one with more quota used.','reset soonest',rows.reset,false),
-  routingStrategyCard('Balanced pace','Whichever provider has the most room left per minute of its tightest window goes first. Share is the theoretical capacity share, not how traffic actually splits.','balanced pace',rows.pace,'pace'),
-  routingStrategyCard('Weighted pace','New assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal; one provider counts once and short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets 1 + deficit/25 times the weight. The draw repeats per session, agent, plan and hour. A session idle for under an hour stays on its provider, and within a provider the declared order stands. Actual eligibility is decided when the request runs.','weighted pace',rows.fresh,'fresh'),
-  routingProtectionCard(rows.protection),
+  routingStrategyCard('Reset soonest','Whichever provider window resets first goes first, then the one with more quota used.','reset soonest',rows.reset,false,providerBoosts),
+  routingStrategyCard('Balanced pace','Whichever provider has the most room left per minute of its tightest window goes first. Share is the theoretical capacity share, not how traffic actually splits.','balanced pace',rows.pace,'pace',providerBoosts),
+  routingStrategyCard('Weighted pace','New assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal; one provider counts once and short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets 1 + deficit/25 times the weight. The draw repeats per session, agent, plan and hour. A session idle for under an hour stays on its provider, and models sharing one provider quota keep the declared order unless preferred providers in Settings rank them. Actual eligibility is decided when the request runs.','weighted pace',rows.fresh,'fresh',providerBoosts),
+  routingProtectionCard(rows.protection,providerBoosts),
   routingInOrderCard())
  const cards=Object.entries(categories).map(([name,category])=>routingCategoryCard(name,category))
  mount('#routing-groups',...(cards.length?cards:[empty('No categories yet.','Add one above to see how it orders its models.')]))
 }
-function loadRouting(){
+function showRouting(){
+ paintRouting()
+ const categories=Object.keys(saved?.categories||{}).length
+ setMessage('#routing-status',`${workspaceUnreachable?dashboardData?'Could not refresh quota. Showing the previous snapshot. ':'Could not read quota. Start the local gateway, then refresh. ':''}Five strategies · ${categories} categor${categories===1?'y':'ies'} in the saved plans. Previews show ranking or target shares; session stickiness and eligibility still apply.`)
+}
+// Opening the page uses the snapshot in hand, or waits for a read already under way. The Refresh
+// button reads again, without forcing a report rebuild: routing needs only quota and boosts.
+function loadRouting(reread=false){
  const button=document.querySelector('#refresh-routing')
  try{const protocol=location.protocol;if(protocol!=='http:'&&protocol!=='https:'){paintRouting();return}}catch{paintRouting();return}
  if(button)button.disabled=true
  setMessage('#routing-status','Reading the quota snapshot…')
- return Promise.allSettled([maybeLoadPlans(),maybeLoadWorkspace()]).then(()=>{
-  paintRouting()
+ const workspace=reread?refreshWorkspace(activeRange,true):dashboardData?undefined:rangeRequests.get(activeRange)?.promise??maybeLoadWorkspace()
+ return Promise.allSettled([maybeLoadPlans(),workspace]).then(()=>{
+  routingReady=true
+  showRouting()
   if(button)button.disabled=false
-  const categories=Object.keys(saved?.categories||{}).length
-  setMessage('#routing-status',`Five strategies · ${categories} categor${categories===1?'y':'ies'} in the saved plans. Previews show ranking or target shares; session stickiness and eligibility still apply.`)
  })
 }
 function finite(value){return typeof value==='number'&&Number.isFinite(value)?value:undefined}
@@ -3328,6 +3426,10 @@ function renderDashboard(data){
 // the background; figures on screen always belong to activeRange, never to the range before it.
 const rangeSnapshots=new Map(), rangeRequests=new Map()
 let latestWorkspace=null, readSeq=0, readGeneration=0, forcedReads=0, shownRange=null, failedRange=null, rangeFailure=''
+let boosts={seq:0,at:0,list:[]}, workspaceUnreachable=false, routingReady=false
+function readBoosts(data){
+ return (Array.isArray(data.boostedModels)?data.boostedModels:[]).filter(item=>typeof item?.providerID==='string'&&typeof item.modelID==='string'&&finite(item.expiresAt)!==undefined)
+}
 // Quota, plans and cooldowns do not depend on the range, so an older range snapshot takes them
 // from the newest response instead of moving them back in time.
 // Returns false when the response cannot be painted; that snapshot is dropped so it never blocks the range.
@@ -3368,7 +3470,8 @@ function refreshWorkspace(range=activeRange,silent=false,force=false){
  if(running&&(running.force||!force))return running.promise
  const request={force}
  rangeRequests.set(range,request)
- return request.promise=readRange(range,request)
+ // Routing follows every read, whichever range it was for, once the page has been opened.
+ return request.promise=readRange(range,request).then(()=>{if(routingReady&&resolveRoute().route==='routing')showRouting()})
 }
 async function readRange(range,request){
  const seq=++readSeq, generation=readGeneration
@@ -3384,11 +3487,13 @@ async function readRange(range,request){
   kept=rangeSnapshots.get(range)
   if(generation!==readGeneration||kept?.seq>seq)return
   if(!(latestWorkspace?.seq>seq))latestWorkspace={seq,data}
+  if(boosts.seq<seq){boosts={seq,at:Date.now(),list:readBoosts(data)};workspaceUnreachable=false}
   if(!reportOf(data)&&reportOf(kept?.data))failure=typeof data.reportError==='string'&&data.reportError?`${data.reportError}.`:'Telemetry unavailable.'
   else rangeSnapshots.set(range,{seq,data})
  }catch{
   if(generation!==readGeneration||rangeSnapshots.get(range)?.seq>seq)return
   failure='Start the opted-in local gateway, then try again.';unreachable=true
+  if(boosts.seq<seq)workspaceUnreachable=true
  }finally{
   if(rangeRequests.get(range)===request)rangeRequests.delete(range)
   if(request.force){forcedReads--;paintRefreshButtons()}
@@ -4830,7 +4935,7 @@ async function applyChanges(){
     optionsStatus.textContent='Applied. The current session is unchanged. The next assignment uses these options.'
     // New options can change every range, so drop the other snapshots and any read already under way.
     if(dashboardData||rangeRequests.size){
-      readGeneration++;rangeRequests.clear()
+      readGeneration++;rangeRequests.clear();boosts={...boosts,list:[]}
       for(const range of [...rangeSnapshots.keys()])if(range!==activeRange)rangeSnapshots.delete(range)
       void refreshWorkspace(activeRange,true)
     }
@@ -4871,7 +4976,7 @@ planTabs.forEach((tab,index)=>{if(!tab||typeof tab.addEventListener!=='function'
     event.preventDefault()
     selectPlanTab(next)})})
 if(typeof document.querySelectorAll==='function'){{const saved=/[?&]range=([a-z0-9]+)/.exec(window.location.hash)?.[1];if(saved&&Object.hasOwn(RANGES,saved))activeRange=saved}
- document.querySelector('#refresh-routing')?.addEventListener('click',()=>{void loadRouting()})
+ document.querySelector('#refresh-routing')?.addEventListener('click',()=>{void loadRouting(true)})
  const routingViews=['strategies','categories']
  function selectRoutingView(name){
    for(const view of routingViews){

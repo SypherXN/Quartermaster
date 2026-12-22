@@ -1096,6 +1096,119 @@ test("preferExpiringBankedResets defaults off, boosts eligible expiring models w
   }
 })
 
+test("status reports boostedModels only for models routing would promote", async (t) => {
+  let at = 6_000 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "cursor", modelID: "composer-2" },
+  ]
+  const config = {
+    categories: { primary: { models: ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"] } },
+    plans: { review: ["@primary"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+    preferExpiringBankedResets: true,
+  }
+  const window = { name: "5h", usedPercent: 10, state: "ok" as const, resetsAt: at + 60 * MIN }
+  const banked = (expiresAt: number) => [{ kind: "general" as const, count: 1, expiresAt }]
+  const usage = reading(at, {
+    codex: { ...providerSource(at, [{ ...window, usedPercent: 100, state: "rate-limited" }]), availability: "limited", bankedResets: banked(at + MIN) },
+    go: { ...providerSource(at, [window]), bankedResets: banked(at + 30 * MIN) },
+    cursor: { ...providerSource(at, [window]), bankedResets: banked(at + 20 * MIN) },
+  })
+  const boosted = async (options: object) => {
+    const h = await harness(parseConfig(options), models, { usage })
+    try {
+      return await h.routing.status() as { boostedModels?: unknown }
+    } finally {
+      await h.routing.dispose()
+    }
+  }
+
+  assert.deepEqual((await boosted(config)).boostedModels, [
+    { providerID: "cursor", modelID: "composer-2", expiresAt: at + 20 * MIN },
+    { providerID: "go", modelID: "glm-5", expiresAt: at + 30 * MIN },
+  ])
+  assert.equal("boostedModels" in await boosted({ ...config, preferExpiringBankedResets: false }), false)
+  at += 6 * MIN
+  assert.equal("boostedModels" in await boosted(config), false, "stale quota fails closed")
+})
+
+test("status boostedModels omits cooldown'd, other-session exclusive-held, and quota-exempt models and leaves leases alone", async (t) => {
+  const at = 6_050 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "cursor", modelID: "composer-2" },
+  ]
+  const window = { name: "5h", usedPercent: 10, state: "ok" as const, resetsAt: at + 60 * MIN }
+  const banked = (expiresAt: number) => [{ kind: "general" as const, count: 1, expiresAt }]
+  const usage = reading(at, {
+    codex: { ...providerSource(at, [window]), bankedResets: banked(at + 10 * MIN) },
+    go: { ...providerSource(at, [window]), bankedResets: banked(at + 30 * MIN) },
+    cursor: { ...providerSource(at, [window]), bankedResets: banked(at + 20 * MIN) },
+  })
+  const base = {
+    categories: {
+      primary: { models: ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"] },
+      solo: { models: ["cursor/composer-2"] },
+    },
+    plans: { review: ["@primary"], solo: ["@solo"] },
+    agents: { reviewer: "review", holder: "solo" },
+    usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+    preferExpiringBankedResets: true,
+  }
+  const ids = (boostedModels: unknown) =>
+    (boostedModels as Array<{ providerID: string; modelID: string }> | undefined)?.map((m) => `${m.providerID}/${m.modelID}`)
+  const boosted = async (options: object, stored = new Map<string, unknown>()) => {
+    const h = await harness(parseConfig(options), models, { usage, stored })
+    try {
+      return ids((await h.routing.status() as { boostedModels?: unknown }).boostedModels)
+    } finally {
+      await h.routing.dispose()
+    }
+  }
+
+  // Control: all three expiring models are promoted, soonest expiry first.
+  const all = ["codex/gpt-5.4", "cursor/composer-2", "go/glm-5"]
+  assert.deepEqual(await boosted(base), all)
+
+  // Failure cooldown: cursor/composer-2 is excluded.
+  assert.deepEqual(
+    await boosted(base, new Map<string, unknown>([
+      ["availability/cooldowns-v1", [{ providerID: "cursor", modelID: "composer-2", until: at + 60 * MIN }]],
+    ])),
+    ["codex/gpt-5.4", "go/glm-5"],
+  )
+
+  // Quota-exempt: cursor/composer-2 is excluded even though its reset is banked.
+  assert.deepEqual(await boosted({ ...base, quotaExemptModels: ["cursor/composer-2"] }), ["codex/gpt-5.4", "go/glm-5"])
+
+  // Exclusive hold by another session: cursor/composer-2 is held by s-holder.
+  const hx = await harness(parseConfig({ ...base, exclusiveModels: ["cursor/composer-2"] }), models, { usage })
+  try {
+    hx.sessions["s-holder"] = { agent: "holder", model: { providerID: "host", id: "host" } }
+    hx.sessions["s-other"] = { agent: "holder", model: { providerID: "host", id: "host" } }
+    await hx.prompt("s-holder")
+    assert.deepEqual(hx.sessions["s-holder"].model, { providerID: "cursor", id: "composer-2" })
+    assert.equal(selectedProvider(await hx.routing.select("holder", undefined, "s-other")), undefined, "hold blocks other sessions before status")
+
+    const first = await hx.routing.status() as { boostedModels?: unknown }
+    assert.deepEqual(ids(first.boostedModels), ["codex/gpt-5.4", "go/glm-5"])
+
+    // status() must not release or take leases: the hold still blocks the other session,
+    // and repeated status calls do not change that.
+    await hx.routing.status()
+    assert.equal(selectedProvider(await hx.routing.select("holder", undefined, "s-other")), undefined, "hold survives status()")
+    assert.equal(hx.sessions["s-holder"].model.providerID, "cursor")
+  } finally {
+    await hx.routing.dispose()
+  }
+})
+
 test("preferExpiringBankedResets never boosts ineligible models or feeds weighted group scores", async (t) => {
   const at = 6_100 * MIN
   t.mock.method(Date, "now", () => at)

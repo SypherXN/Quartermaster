@@ -105,6 +105,34 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   model, which stays first when a promotion happens: `sticky > promoted
   (soonest expiry first) > rest in strategy/priority order`.
 
+### `boostedModels` in status and `/api/dashboard`
+
+The status RPC and `/api/dashboard` report which category models the promotion
+currently applies to, as a top-level list sorted soonest expiry first:
+
+```json
+{ "boostedModels": [
+  { "providerID": "cursor", "modelID": "composer-2", "expiresAt": 1798000000000 },
+  { "providerID": "go", "modelID": "glm-5", "expiresAt": 1798003600000 }
+] }
+```
+
+- `expiresAt` is epoch milliseconds. An entry matches every variant of that
+  `providerID/modelID` in every category.
+- The field is absent when the option is off or nothing qualifies, including
+  stale or unknown quota data. The gateway also omits it when it serves cached
+  availability.
+- To reproduce routing for one category, take the order after the pick strategy
+  (and `providerPriority`), move the listed members to the front sorted by
+  `expiresAt`, keep their existing order on ties, and keep the rest as they were.
+  Plan slots are unaffected, and models written directly in a plan are never
+  promoted. Position-based `weighted-priority` weights still come from the
+  declared order, not the promoted one.
+- It describes a session with no history. Category stickiness is per session
+  and is not reported: an active sticky model stays ahead of boosted ones. A
+  manual pin also stays ahead, and a model held by an exclusive reservation is
+  left out even though its holder may still use it.
+
 **Where it is weak**, and worth knowing before you rely on it:
 
 - With nested windows the soonest clock is nearly always the short one, so in

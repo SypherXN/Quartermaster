@@ -313,6 +313,155 @@ test("weighted priority shares use positional or strongest explicit model weight
   assert.match(h.text("#routing-strategies"), /No category uses in order/)
 })
 
+const ids = (h, name) => JSON.parse(h.run(`JSON.stringify(routingOrder(saved.categories.${name}).map(row=>row.id+(row.variant?':'+row.variant:'')))`))
+const boost = (h, entries) => h.run(`boosts={seq:1,at:Date.now(),list:${JSON.stringify(entries)}.map(([providerID,modelID,hours])=>({providerID,modelID,expiresAt:Date.now()+hours*3600000}))}`)
+
+test("preferred providers reorder hard strategies and only break ties on the others", async () => {
+  const h = await routingHarness()
+  h.run(`
+    saved={providerPriority:['go','ag:claude_gpt'],categories:{
+      listed:['alpha/m','ag/gemini-3','ag/claude-x','go/m'],
+      pace:{models:['alpha/m','go/m'],pick:{by:'pace'}},
+      reset:{models:['alpha/m','go/m'],pick:{by:'reset-soonest'}},
+      careful:{models:['alpha/m','go/m'],pick:{by:'window-protection'}},
+      tied:{models:['ag/gemini-3','x/m','ag/claude-x'],pick:{by:'window-protection',path:['x']}},
+      drawn:{models:['ag/gemini-3','alpha/m','ag/claude-x','go/m'],pick:{by:'weighted-pace'}},
+    }}
+    usageData=[
+      fixtureSource('alpha',[{label:'5h',percent:10,resetsAt:Date.now()+3600000}]),
+      fixtureSource('go',[{label:'5h',percent:90,resetsAt:Date.now()+4*3600000}]),
+    ]
+    paintRouting()
+  `)
+  assert.deepEqual(ids(h, "listed"), ["go/m", "ag/claude-x", "alpha/m", "ag/gemini-3"])
+  assert.deepEqual(ids(h, "pace"), ["go/m", "alpha/m"])
+  assert.deepEqual(ids(h, "reset"), ["go/m", "alpha/m"])
+  assert.deepEqual(ids(h, "careful"), ["alpha/m", "go/m"], "a better score still wins")
+  assert.deepEqual(ids(h, "tied"), ["ag/claude-x", "x/m", "ag/gemini-3"], "preferred providers break ties before the path")
+  assert.deepEqual(ids(h, "drawn"), ["ag/claude-x", "alpha/m", "ag/gemini-3", "go/m"], "only models sharing a provider swap")
+  assert.match(h.text("#routing-groups"), /Preferred providers from Settings come first/)
+  assert.match(h.text("#routing-groups"), /only break ties here/)
+  assert.match(h.text("#routing-strategies"), /go\/m.*ag\/claude-x.*alpha\/m.*ag\/gemini-3/, "the In order card shows the real order")
+})
+
+test("weighted previews never swap models between two quota families of one provider", async () => {
+  const h = await routingHarness()
+  h.run(`
+    var windowOf=(name,usedPercent)=>({name,usedPercent,state:'ok',resetsAt:Date.now()+86400000})
+    var antigravity=windows=>usageFromSources({ag:{sourceID:'antigravity',authenticated:true,stale:false,checkedAt:Date.now()-60000,availability:'available',windows}},{status:'ok',cached:false})
+    saved={providerPriority:['ag:opus','ag:claude_gpt'],categories:{
+      two:{models:['ag/gemini-3','ag/claude-sonnet'],pick:{by:'weighted-pace'}},
+      same:{models:['ag/gemini-3','ag/claude-sonnet','ag/gemini-2','ag/claude-opus'],pick:{by:'weighted-pace'}},
+      weighed:{models:['ag/gemini-3','ag/claude-sonnet','ag/claude-opus'],pick:{by:'weighted-priority',weights:{'ag/claude-sonnet':3}}},
+    }}
+    usageData=antigravity([windowOf('gemini_5h',100),windowOf('gemini_weekly',50),windowOf('claude_gpt_5h',20),windowOf('claude_gpt_weekly',30)])
+    paintRouting()
+  `)
+  assert.deepEqual(ids(h, "two"), ["ag/gemini-3", "ag/claude-sonnet"], "Claude does not take Gemini's slot")
+  assert.deepEqual(ids(h, "same"), ["ag/gemini-3", "ag/claude-opus", "ag/gemini-2", "ag/claude-sonnet"], "models in one family still follow preferred providers")
+  assert.deepEqual(ids(h, "weighed"), ["ag/gemini-3", "ag/claude-sonnet", "ag/claude-opus"], "a full Gemini window does not hide Claude's own weights")
+  assert.doesNotMatch(h.text("#routing-groups") + h.text("#routing-strategies"), /ithin a provider the declared order stands/)
+  assert.match(h.text("#routing-strategies"), /keep the declared order unless preferred providers in Settings rank them/)
+
+  h.run("usageData=antigravity([windowOf('claude_gpt_weekly',30)])")
+  assert.deepEqual(ids(h, "two"), ["ag/claude-sonnet", "ag/gemini-3"], "a single family is one group, as in the router")
+})
+
+test("reset imminent highlights affected rows across all strategy cards and categories, without reordering providers", async () => {
+  const page = await readPage()
+  assert.doesNotMatch(page, /id="routing-boost"/, "top boost bar is removed")
+  assert.match(page, /\.ledger tr\.reset-imminent td:first-child\{border-left:4px solid var\(--accent\)/, "highlight includes a non-color left accent border")
+
+  const h = await routingHarness()
+  h.run(`
+    saved={providerPriority:['go'],categories:{
+      listed:['alpha/m','go/m',{id:'beta/m',variant:'high'},'beta/m','gamma/m'],
+      careful:{models:['alpha/m','beta/m'],pick:{by:'window-protection'}},
+      other:['alpha/m'],
+    }}
+    usageData=[
+      fixtureSource('alpha',[{label:'5h',percent:10,resetsAt:Date.now()+2*3600000}]),
+      fixtureSource('ag',[{label:'5h',percent:80,resetsAt:Date.now()+6*3600000}]),
+    ]
+  `)
+  boost(h, [["gamma", "m", 1], ["beta", "m", 2], ["ag", "claude-sonnet", 1], ["ag", "claude-opus", 3]])
+  h.run("paintRouting()")
+  assert.deepEqual(ids(h, "listed"), ["gamma/m", "beta/m:high", "beta/m", "go/m", "alpha/m"])
+  assert.deepEqual(ids(h, "careful"), ["beta/m", "alpha/m"])
+  assert.deepEqual(ids(h, "other"), ["alpha/m"])
+
+  // Provider-ranking cards keep their quota ranking order: alpha stays ahead of ag everywhere.
+  const orderOf = JSON.parse(h.run(`JSON.stringify({
+    reset:routingStrategyRows().reset.map(r=>r.providerID),
+    pace:routingStrategyRows().pace.map(r=>r.providerID),
+    fresh:routingStrategyRows().fresh.map(r=>r.providerID),
+    protection:routingStrategyRows().protection.map(r=>r.providerID),
+  })`))
+  for (const key of ["reset", "pace", "fresh", "protection"]) assert.deepEqual(orderOf[key], ["alpha", "ag"], key)
+
+  // Every strategy card highlights its affected rows: ag in all 4 provider cards + @listed in In order = 5 rows.
+  const strategyCards = h.nodes.get("#routing-strategies").children
+  assert.equal(strategyCards.length, 5)
+  for (const card of strategyCards.slice(0, 4)) {
+    const highlighted = collect(card).filter(n => n.attributes?.class === "reset-imminent")
+    assert.equal(highlighted.length, 1, "only the boosted provider row is highlighted")
+    const rowText = textOf(highlighted[0])
+    assert.match(rowText, /^2 ag reset imminent · expires in \d+h claude-sonnet \(in \d+h\), claude-opus \(in \d+h\)/)
+    const boostWrap = collect(highlighted[0]).find(n => n.attributes?.class === "boost-row")
+    assert.match(boostWrap.attributes?.title ?? "", /ag\/claude-sonnet · expires .+ag\/claude-opus · expires/s)
+    assert.doesNotMatch(textOf(card), /Ranking position does not include/)
+  }
+
+  // In order highlights the affected category row and only the boosted models inside its chain.
+  const inOrder = strategyCards[4]
+  const inOrderRows = collect(inOrder).filter(n => n.attributes?.class === "reset-imminent")
+  assert.equal(inOrderRows.length, 1, "only @listed is highlighted; @other is not")
+  assert.match(textOf(inOrderRows[0]), /^@listed /)
+  const boostedItems = collect(inOrderRows[0]).filter(n => n.attributes?.class === "chain-item reset-imminent-item")
+  assert.equal(boostedItems.length, 3, "gamma/m, beta/m · high and beta/m are highlighted inside the chain")
+  assert.match(textOf(boostedItems[0]), /^gamma\/m reset imminent · expires in \d+h$/)
+  assert.match(textOf(boostedItems[1]), /^beta\/m · high reset imminent · expires in \d+h$/)
+  assert.match(boostedItems[0].attributes?.title ?? "", /^Expires /)
+
+  // Categories tab uses the same row highlight and "reset imminent" badge wording.
+  const catRows = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent")
+  assert.equal(catRows.length, 4)
+  const badges = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "badge amber")
+  assert.equal(badges.length, 4)
+  assert.match(badges[0].textContent, /^reset imminent · expires in \d+h$/)
+  assert.match(badges[0].attributes?.title ?? "", /^Expires /)
+  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset priority/)
+
+  // A single boosted model on a provider omits the redundant per-model expiry suffix.
+  boost(h, [["ag", "claude-sonnet", 2]])
+  h.run("paintRouting()")
+  const singleRow = collect(h.nodes.get("#routing-strategies").children[0]).find(n => n.attributes?.class === "reset-imminent")
+  assert.match(textOf(singleRow), /^2 ag reset imminent · expires in \d+h claude-sonnet 5h · 80% used /)
+
+  boost(h, [["gamma", "m", -1], ["ag", "claude-sonnet", -1]])
+  h.run("paintRouting()")
+  assert.equal(collect(h.nodes.get("#routing-strategies")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
+  assert.equal(collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
+  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset imminent|Ranking position does not include/, "a passed expiry clears all highlights and captions")
+})
+
+test("a boost marks weighted shares as overridden and leaves position weights on the declared order", async () => {
+  const h = await routingHarness()
+  h.run(`
+    saved={categories:{mix:{models:['alpha/m1','beta/m1','alpha/m2'],pick:{by:'weighted-priority'}}}}
+    usageData=['alpha','beta'].map(id=>fixtureSource(id,[{label:'5h',percent:40,resetsAt:Date.now()+4*3600000}]))
+    paintRouting()
+  `)
+  assert.doesNotMatch(h.text("#routing-groups"), /overridden|overrides/)
+  boost(h, [["beta", "m1", 2]])
+  h.run("paintRouting()")
+  assert.deepEqual(ids(h, "mix"), ["beta/m1", "alpha/m1", "alpha/m2"])
+  assert.match(h.text("#routing-groups"), /Share \(overridden\)/)
+  assert.match(h.text("#routing-groups"), /overrides the weighted draw/)
+  const shares = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "num muted").map(n => n.textContent)
+  assert.deepEqual(shares, ["33%", "67%", "67%"])
+})
+
 test("zero-weight providers drop out of the weighted shares without changing the balanced card", async () => {
   const h = await routingHarness()
   h.run(`

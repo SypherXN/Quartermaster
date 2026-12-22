@@ -454,6 +454,15 @@ function sanitizeBankedResets(value) {
   return result
 }
 
+function sanitizeBoostedModels(value) {
+  if (!Array.isArray(value)) return []
+  const id = (text) => typeof text === "string" && text.length > 0 && text.length <= 256
+  return value.filter((item) => item && id(item.providerID) && id(item.modelID) &&
+    Number.isSafeInteger(item.expiresAt) && item.expiresAt > Date.now())
+    .map(({ providerID, modelID, expiresAt }) => ({ providerID, modelID, expiresAt }))
+    .sort((left, right) => left.expiresAt - right.expiresAt)
+}
+
 // Banked-reset history is derived telemetry: absent stays absent (never
 // observed), malformed events are dropped, and totals are recomputed from the
 // sanitized events so an upstream figure cannot reach the page unchecked.
@@ -1199,7 +1208,10 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
           if (lastAvailability.updatedAt !== undefined) availability.updatedAt = lastAvailability.updatedAt
           if (lastAvailability.status !== "unknown") availability.status = lastAvailability.status
         } else if (status.length) lastAvailability = availability
+        // Never paired with cached quota: an unknown boost is reported as none.
+        const boostedModels = availability.cached ? [] : sanitizeBoostedModels(plans.boostedModels)
         send(res, 200, { apiVersion: 1, projectID, generatedAt: new Date().toISOString(),
+          ...(boostedModels.length ? { boostedModels } : {}),
           plans: plans.plans, agents: plans.agents, workTypes: plans.workTypes,
           availability,
           ...(Number.isSafeInteger(plans.bankedResetExpiryHorizonMs) && plans.bankedResetExpiryHorizonMs > 0

@@ -1330,10 +1330,33 @@ export async function registerAgentRouting(
   }
 
   const plans = () => ({ plans: expandPlans(config), agents: config.agents, workTypes: config.workTypes })
+  // Category models `preferExpiringBankedResets` would promote for a new session,
+  // soonest expiry first. Cached snapshots only, and no lease is touched.
+  const boostedModels = () => {
+    if (!config.preferExpiringBankedResets) return []
+    const now = Date.now()
+    const registered = new Set(registry.map(modelKey))
+    const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
+    const expiringResetAt = quotaExpiringBankedReset(
+      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now)
+    // No session ID is empty, so every live exclusive hold counts as busy.
+    const busy = (model: ModelRef) => leases.peekBlocks("", model)
+    const members = new Map(Object.values(config.categories)
+      .flatMap((category) => category.models).map((model) => [modelKey(model), model]))
+    return [...members.values()]
+      .flatMap((model) => {
+        const expiresAt = isCandidateEligible(model, registered, currentEligibility, now, busy)
+          ? expiringResetAt(model) : undefined
+        return expiresAt === undefined ? [] : [{ providerID: model.providerID, modelID: model.modelID, expiresAt }]
+      })
+      .sort((left, right) => left.expiresAt - right.expiresAt)
+  }
   const status = async () => {
     await ensureProjectOptions()
     // The dashboard marks banked resets as expiring against the same horizon routing uses.
-    const currentPlans = { ...plans(), bankedResetExpiryHorizonMs: config.bankedResetExpiryHorizonMs }
+    const boosted = boostedModels()
+    const currentPlans = { ...plans(), bankedResetExpiryHorizonMs: config.bankedResetExpiryHorizonMs,
+      ...(boosted.length > 0 ? { boostedModels: boosted } : {}) }
     const currentUsage = usage
     if (!currentUsage) return { apiVersion: 1, ...currentPlans, status: Object.keys(config.usageSources).length > 0 ? "unavailable" : "unconfigured", ...(Object.keys(config.usageSources).length > 0 ? { reason: "not-read" } : {}), sources: {} }
     if (currentUsage.status === "unavailable") return { apiVersion: 1, ...currentPlans, status: "unavailable", reason: currentUsage.reason, sources: {} }

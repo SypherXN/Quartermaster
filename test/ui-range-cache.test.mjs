@@ -223,6 +223,47 @@ test("an unpaintable first response shows a failure, and a later read recovers",
   assert.match(racing.see("#models-table"), /p\/forced/)
 })
 
+test("Routing follows the newest read for reset imminent, whatever range is cached", async () => {
+  const h = await harness("#routing")
+  // This harness never answers /api/options, so set them and open the page again: it must join the running read.
+  h.run("saved={plans:{},categories:{mix:['codex/a','go/b']}};void loadRouting()")
+  const boost = (...ids) => ({ boostedModels: ids.map((id, index) => ({ providerID: id.split("/")[0], modelID: id.split("/")[1], expiresAt: Date.now() + (index + 1) * 3600000 })) })
+  const order = () => h.run("routingOrder(saved.categories.mix).map(row=>row.id).join()")
+  assert.equal(h.reads.length, 1, "opening Routing directly reads the dashboard once")
+  await h.answer(0, body("all", 1, boost("go/b", "codex/a")))
+  assert.match(h.see("#routing-groups"), /go\/b reset imminent · expires/)
+  assert.match(h.see("#routing-strategies"), /codex reset imminent · expires .* a\b/)
+  assert.match(h.see("#routing-strategies"), /go\/b reset imminent · expires/)
+  assert.equal(order(), "go/b,codex/a")
+
+  h.click("#refresh-routing")
+  assert.equal(h.reads[1].url, "/api/dashboard", "Refresh reads again without forcing a rebuild")
+  await h.answer(1, body("all", 2))
+  assert.doesNotMatch(h.see("#routing-groups") + h.see("#routing-strategies"), /reset imminent/, "an absent field clears all highlights")
+  assert.equal(h.node("#refresh-routing").disabled, false)
+
+  h.run("autoRefresh()")
+  await h.answer(2, body("all", 3, boost("go/b")))
+  assert.match(h.see("#routing-groups"), /reset imminent/, "a poll repaints Routing")
+  assert.match(h.see("#routing-strategies"), /go\/b reset imminent/)
+
+  // A newer read for another range clears it; showing the older cached range must not restore it.
+  h.pick("7d")
+  await h.answer(3, body("week", 4))
+  h.pick("all")
+  h.run("paintRouting()")
+  assert.doesNotMatch(h.see("#routing-groups") + h.see("#routing-strategies"), /reset imminent/)
+  await h.answer(4, body("all", 5, boost("go/b")))
+  assert.match(h.see("#routing-groups"), /reset imminent/)
+
+  h.click("#refresh-routing")
+  await h.fail(5)
+  assert.match(h.see("#routing-status"), /Could not refresh quota\. Showing the previous snapshot/)
+  assert.match(h.see("#routing-groups"), /reset imminent/, "a failed read keeps the last known state")
+  h.run("boosts.at-=6*60000;paintRouting()")
+  assert.doesNotMatch(h.see("#routing-groups") + h.see("#routing-strategies"), /reset imminent/, "but not for longer than five minutes")
+})
+
 test("failures keep the figures on screen and say so", async () => {
   const h = await harness()
   await h.answer(0, body("all", 1))

@@ -268,7 +268,11 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
           capabilities: { tools: "yes", input: ["text", 1], output: null, temperature: 1 }, cost: [{ input: 1 }] }],
     }))
     if (url.pathname.endsWith("/status")) return response.end(JSON.stringify({ output: {
-      ...plans, updatedAt: 111, reason: "cached status", bankedResetExpiryHorizonMs: 259_200_000, failureCooldowns: [
+      ...plans, updatedAt: 111, reason: "cached status", bankedResetExpiryHorizonMs: 259_200_000,
+      boostedModels: [
+        { providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000, token: secret },
+        { providerID: "demo", modelID: "expired", expiresAt: 99 }, { providerID: "demo", expiresAt: 9_000_000_000_000 },
+      ], failureCooldowns: [
         { providerID: "demo", until: 999, classification: "hidden" },
       ], sources: { demo: { sourceID: "codex", authenticated: true, checkedAt: 123, stale: false,
         availability: "limited", nextAvailableAt: 456, bankedResets: [
@@ -310,6 +314,7 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
   assert.equal(dashboard.availability.updatedAt, 111)
   assert.equal(dashboard.availability.reason, "cached status")
   assert.equal(dashboard.bankedResetExpiryHorizonMs, 259_200_000)
+  assert.deepEqual(dashboard.boostedModels, [{ providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000 }])
   assert.deepEqual(dashboard.cooldowns, [{ providerID: "demo", until: 999 }])
   assert.equal(dashboard.report, null)
   assert.equal(dashboard.availability.sources.demo.windows[0].name, "weekly")
@@ -318,6 +323,42 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
     { kind: "general", count: 1, expiresAt: null },
   ])
   assert.equal(JSON.stringify(dashboard).includes(secret), false)
+})
+
+test("dashboard omits boostedModels when availability is served from the cached snapshot", async (t) => {
+  let statusCalls = 0
+  const boost = [{ providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000 }]
+  const source = { sourceID: "codex", authenticated: true, checkedAt: 123, stale: false, availability: "available",
+    nextAvailableAt: null, windows: [{ name: "weekly", usedPercent: 10, state: "ok", resetsAt: 789 }] }
+  const upstream = createServer(async (request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1")
+    response.writeHead(200, { "content-type": "application/json" })
+    if (url.pathname === "/api/location") return response.end(JSON.stringify(locationBody()))
+    if (url.pathname.endsWith("/status")) {
+      statusCalls += 1
+      // The host empties its source list while it refreshes quota on the second poll.
+      return response.end(JSON.stringify({ output: { ...plans, updatedAt: 111, boostedModels: boost,
+        sources: statusCalls === 1 ? { demo: source } : {} } }))
+    }
+    return response.end(JSON.stringify({ output: report }))
+  })
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => upstream.close((error) => error ? reject(error) : resolve())))
+  const local = createLocalUiServer({ openCodeURL: `http://127.0.0.1:${upstream.address().port}`, token: "server-only-test-token",
+    projectDirectory: process.cwd(), port: 0 })
+  await new Promise((resolve) => local.listen(0, "127.0.0.1", resolve))
+  t.after(() => new Promise((resolve, reject) => local.close((error) => error ? reject(error) : resolve())))
+  const origin = `http://127.0.0.1:${local.address().port}`
+  const headers = { origin, "sec-fetch-site": "same-origin" }
+
+  const live = await (await fetch(`${origin}/api/dashboard`, { headers })).json()
+  assert.equal(live.availability.cached, false)
+  assert.deepEqual(live.boostedModels, [{ providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000 }])
+
+  const cached = await (await fetch(`${origin}/api/dashboard`, { headers })).json()
+  assert.equal(statusCalls, 2)
+  assert.equal(cached.availability.cached, true)
+  assert.equal("boostedModels" in cached, false, "boost is not paired with cached quota")
 })
 
 test("dashboard strips the report sections the page never reads and keeps the rest", async (t) => {
