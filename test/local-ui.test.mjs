@@ -268,7 +268,7 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
           capabilities: { tools: "yes", input: ["text", 1], output: null, temperature: 1 }, cost: [{ input: 1 }] }],
     }))
     if (url.pathname.endsWith("/status")) return response.end(JSON.stringify({ output: {
-      ...plans, updatedAt: 111, reason: "cached status", failureCooldowns: [
+      ...plans, updatedAt: 111, reason: "cached status", bankedResetExpiryHorizonMs: 259_200_000, failureCooldowns: [
         { providerID: "demo", until: 999, classification: "hidden" },
       ], sources: { demo: { sourceID: "codex", authenticated: true, checkedAt: 123, stale: false,
         availability: "limited", nextAvailableAt: 456, bankedResets: [
@@ -309,6 +309,7 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
   assert.deepEqual(dashboard.agents, plans.agents)
   assert.equal(dashboard.availability.updatedAt, 111)
   assert.equal(dashboard.availability.reason, "cached status")
+  assert.equal(dashboard.bankedResetExpiryHorizonMs, 259_200_000)
   assert.deepEqual(dashboard.cooldowns, [{ providerID: "demo", until: 999 }])
   assert.equal(dashboard.report, null)
   assert.equal(dashboard.availability.sources.demo.windows[0].name, "weekly")

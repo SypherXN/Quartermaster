@@ -1332,7 +1332,8 @@ export async function registerAgentRouting(
   const plans = () => ({ plans: expandPlans(config), agents: config.agents, workTypes: config.workTypes })
   const status = async () => {
     await ensureProjectOptions()
-    const currentPlans = plans()
+    // The dashboard marks banked resets as expiring against the same horizon routing uses.
+    const currentPlans = { ...plans(), bankedResetExpiryHorizonMs: config.bankedResetExpiryHorizonMs }
     const currentUsage = usage
     if (!currentUsage) return { apiVersion: 1, ...currentPlans, status: Object.keys(config.usageSources).length > 0 ? "unavailable" : "unconfigured", ...(Object.keys(config.usageSources).length > 0 ? { reason: "not-read" } : {}), sources: {} }
     if (currentUsage.status === "unavailable") return { apiVersion: 1, ...currentPlans, status: "unavailable", reason: currentUsage.reason, sources: {} }

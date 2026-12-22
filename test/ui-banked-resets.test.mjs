@@ -32,6 +32,7 @@ async function harness() {
 const walk = (node, out = []) => { if (node && typeof node === "object") { out.push(node); for (const kid of node.children || []) walk(kid, out) } return out }
 const text = (node) => walk(node).map(item => item.textContent).join("")
 const chips = (card) => walk(card).filter(item => item.tag === "li")
+const chipLabel = (chip) => chip.children.filter(child => child.attributes.class !== "banked-advice").map(text).join("")
 const cardFor = (nodes, id) => nodes.get("#quota-providers").children.find(card => walk(card).some(item => item.textContent === id))
 
 test("banked resets parse from availability sources and render as informational chips", async () => {
@@ -57,7 +58,7 @@ test("banked resets parse from availability sources and render as informational 
 
   const claudeCard = cardFor(nodes, "claude")
   const list = chips(claudeCard)
-  assert.deepEqual(list.map(text), [
+  assert.deepEqual(list.map(chipLabel), [
     "2× weekly · expires in 3d · spendable",
     "1× model (<img src=x onerror=alert(1)>)",
     "1× session · expired 1d ago",
@@ -74,6 +75,120 @@ test("banked resets parse from availability sources and render as informational 
 const classesOf = (node) => node.attributes?.class ?? ""
 const byClass = (root, name) => walk(root).filter(item => classesOf(item).split(/\s+/).includes(name))
 const byText = (root, value) => walk(root).find(item => item.textContent === value)
+
+test("spend suggestions weigh the matching quota, refill and expiry without guessing", async () => {
+  const { context } = await harness()
+  const suggest = runInContext("bankedSpendSuggestion", context)
+  const now = 1_800_000_000_000, hour = 3_600_000, horizon = 72 * hour
+  const reset = { kind: "weekly", expiresAt: now + horizon }
+  const deadline = `Use before ${new Date(reset.expiresAt).toLocaleString()}`
+  const weekly = { name: "7d", percent: 55, resetsAt: now + 80 * hour }
+  const session = { name: "5h", percent: 90, resetsAt: now + hour }
+  const advice = (item = {}, window = {}, source = {}) => suggest(
+    { ...reset, ...item }, { observedAt: now, windows: [session, { ...weekly, ...window }], ...source }, now, horizon)
+
+  assert.equal(advice(), `${deadline}, ideally after using more of the weekly quota.`)
+  assert.match(advice({ kind: "general" }, { resetsAt: now + 48 * hour }), /^No rush — the weekly quota refills first/)
+  assert.equal(advice({}, { resetsAt: now + 48 * hour + 1 }), `${deadline}.`, "a refill just before expiry is not a reason to wait")
+  assert.equal(advice({ kind: "session" }), "Use now — 90% of the 5h quota is used.")
+  for (const percent of [55, 100]) {
+    assert.equal(advice({}, { state: "rate-limited", percent }), "Use now — the weekly limit is active.")
+  }
+  assert.match(advice({}, { percent: 20 }), /Little weekly quota to regain.*lapses/)
+  assert.match(advice({ expiresAt: reset.expiresAt + 1 }, { percent: 20 }), /ideally after/)
+  assert.equal(advice({ expiresAt: now }), "")
+  for (const kind of ["model", "unknown"]) {
+    assert.equal(advice({ kind }), `${deadline}.`)
+    assert.equal(advice({ kind, expiresAt: null }), "")
+  }
+  for (const source of [{ stale: true }, { cached: true }, { authenticated: false }, { observedAt: undefined },
+    { stale: false, observedAt: now - hour }, { windows: [weekly, weekly] }]) {
+    assert.equal(advice({}, { percent: 95 }, source), `${deadline}.`)
+  }
+  for (const window of [{ name: "custom_7d" }, { percent: undefined, state: "rate-limited" }, { resetsAt: now, percent: 95 }]) {
+    assert.equal(advice({}, window), `${deadline}.`)
+  }
+  assert.match(advice({}, { percent: 95, resetsAt: undefined }), /^Use now/)
+  for (const blocker of [{ percent: 100 }, { state: "rate-limited" }]) {
+    const windows = [{ ...session, percent: 95 }, { ...weekly, ...blocker }]
+    assert.match(advice({ kind: "session" }, {}, { windows }), /^Hold this reset/)
+  }
+  for (const family of [{ name: "opus_weekly", percent: 90 }, { name: "sonnet_7d", state: "rate-limited" }]) {
+    assert.equal(advice({}, {}, { windows: [weekly, family] }), `${deadline}.`)
+  }
+  for (const percent of [15, 55]) {
+    const windows = [{ ...session, state: "rate-limited" }, { ...weekly, percent }]
+    assert.equal(advice({ kind: "general" }, {}, { windows }), `${deadline}.`)
+  }
+})
+
+test("spend suggestions avoid the normal refill unless the banked reset is about to expire", async () => {
+  const { context } = await harness()
+  const suggest = runInContext("bankedSpendSuggestion", context)
+  const now = 1_800_000_000_000, hour = 3_600_000, lastCall = 24 * hour
+  const lapsing = "Use now either way — this reset expires in 1d and lapses if unused."
+
+  for (const [kind, name, label, imminent, age] of [
+    ["weekly", "7d", "weekly", 6 * hour, "6h"], ["general", "secondary_7d", "weekly", 6 * hour, "6h"],
+    ["session", "primary_5h", "5h", hour / 2, "30m"],
+  ]) {
+    const advice = (expiresAt, window = {}, source = {}) => suggest({ kind, expiresAt },
+      { observedAt: now, windows: [{ name, percent: 95, resetsAt: now + imminent, ...window }], ...source }, now, 72 * hour)
+    const wait = `Not a good time to reset — the ${label} quota refills on its own in ${age}. Save this reset for later.`
+
+    // Near the refill: wait at any usage, even when limited, for resets with or without an expiry.
+    for (const expiresAt of [now + lastCall + 1, now + 72 * hour, null]) {
+      for (const window of [{}, { percent: 5 }, { percent: 55 }, { percent: undefined }, { state: "rate-limited", percent: 100 }]) {
+        assert.equal(advice(expiresAt, window), wait)
+      }
+      assert.match(advice(expiresAt, { resetsAt: now + imminent + 1 }), /^Use now — 95%/)
+    }
+    // An old reading cannot say when the refill is.
+    assert.match(advice(now + 72 * hour, {}, { stale: true }), /^Use before (?!.*ideally)/)
+
+    // Last call wins over a near refill, low usage, and old or missing data.
+    for (const window of [{}, { percent: 5 }, { percent: undefined }, { resetsAt: undefined }, { name: "custom" }]) {
+      assert.equal(advice(now + lastCall, window), lapsing)
+    }
+    for (const source of [{ stale: true }, { cached: true }, { observedAt: undefined }, { windows: [] },
+      { windows: [{ name: "7d", percent: 100 }, { name: "opus_weekly", state: "rate-limited" }, { name: "5h", state: "rate-limited" }] }]) {
+      assert.equal(advice(now + lastCall, {}, source), lapsing)
+    }
+    assert.equal(advice(now), "", "an expired reset gets no suggestion")
+  }
+
+  for (const kind of ["model", "unknown"]) {
+    assert.equal(suggest({ kind, expiresAt: now + lastCall }, { windows: [] }, now, hour), lapsing, "independent of the highlight horizon")
+    assert.match(suggest({ kind, expiresAt: now + lastCall + 1 }, { windows: [] }, now, 72 * hour), /^Use before/)
+  }
+})
+
+test("Overview and Quota share spend advice and respect a 72h dashboard horizon", async () => {
+  const { context, nodes } = await harness()
+  const now = Date.now(), hour = 3_600_000
+  const codex = {
+    checkedAt: now,
+    windows: [
+      { name: "primary_5h", usedPercent: 95, resetsAt: now + hour },
+      { name: "secondary_7d", usedPercent: 15, resetsAt: now + 60 * hour },
+    ],
+    bankedResets: [
+      { kind: "session", count: 1, expiresAt: null },
+      { kind: "weekly", count: 1, expiresAt: now + 48 * hour },
+      { kind: "model", model: "m", count: 1, expiresAt: now + hour },
+      { kind: "session", count: 1, expiresAt: now - hour },
+    ],
+  }
+  const dashboard = { bankedResetExpiryHorizonMs: 72 * hour, availability: { status: "ok", sources: { codex } } }
+  runInContext(`renderDashboard(${JSON.stringify(dashboard)})`, context)
+  for (const root of [nodes.get("#overview-banked"), cardFor(nodes, "codex")]) {
+    assert.deepEqual(byClass(root, "banked-advice").map(text), [
+      "Use now either way — this reset expires in 1h and lapses if unused.",
+      "Little weekly quota to regain. This reset lapses if unused.",
+      "Use now — 95% of the 5h quota is used.",
+    ])
+  }
+})
 
 test("Overview summarizes banked resets per provider and flags ones expiring soon", async () => {
   const { context, nodes } = await harness()
@@ -105,7 +220,7 @@ test("Overview summarizes banked resets per provider and flags ones expiring soo
   const claudeBlock = providers[0]
   assert.equal(text(byText(claudeBlock, "4 banked")), "4 banked", "total count sums all listed resets for the provider")
   const claudeChips = chips(claudeBlock)
-  assert.deepEqual(claudeChips.map(text), [
+  assert.deepEqual(claudeChips.map(chipLabel), [
     "1× model (opus) · expires in 5h",
     "2× weekly · expires in 3d",
     "1× session · expired 2h ago",
@@ -149,7 +264,7 @@ test("Overview uses bankedResetExpiryHorizonMs when exposed and falls back to 24
   const providers = byClass(panel, "banked-provider")
   assert.deepEqual(providers.map(block => block.children[0].children[0].textContent), ["fast", "slow"], "soonest provider first across the panel")
   const fastChips = chips(providers[0])
-  assert.deepEqual(fastChips.map(text), ["1× model (m) · expires in 1h", "2× general · expires in 5h"], "expiring chips sort soonest first")
+  assert.deepEqual(fastChips.map(chipLabel), ["1× model (m) · expires in 1h", "2× general · expires in 5h"], "expiring chips sort soonest first")
   for (const chip of fastChips) assert.match(classesOf(chip), /amber/)
   assert.match(classesOf(chips(providers[1])[0]), /neutral/, "a reset outside the exposed horizon stays neutral")
 

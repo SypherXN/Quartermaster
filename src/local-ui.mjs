@@ -1202,6 +1202,8 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         send(res, 200, { apiVersion: 1, projectID, generatedAt: new Date().toISOString(),
           plans: plans.plans, agents: plans.agents, workTypes: plans.workTypes,
           availability,
+          ...(Number.isSafeInteger(plans.bankedResetExpiryHorizonMs) && plans.bankedResetExpiryHorizonMs > 0
+            ? { bankedResetExpiryHorizonMs: plans.bankedResetExpiryHorizonMs } : {}),
           ...(cooldowns ? { cooldowns } : {}),
           // The page reads none of the three stripped sections; the status RPC
           // keeps them for other consumers.

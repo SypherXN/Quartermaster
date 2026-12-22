@@ -462,7 +462,7 @@ function planStatus(config: QuartermasterConfig) {
 }
 
 function statusFallback(config: QuartermasterConfig, usage?: UsageReadResult) {
-  const plans = planStatus(config)
+  const plans = { ...planStatus(config), bankedResetExpiryHorizonMs: config.bankedResetExpiryHorizonMs }
   if (!usage) return { apiVersion: 1, ...plans, status: Object.keys(config.usageSources).length ? "unavailable" : "unconfigured", sources: {} }
   if (usage.status === "unavailable") return { apiVersion: 1, ...plans, status: "unavailable", reason: usage.reason, sources: {} }
   return {

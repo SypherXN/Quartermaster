@@ -204,6 +204,8 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .banked-list{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:6px 0 0;padding:0}
 .banked-list .badge{margin:0;overflow-wrap:anywhere}.banked-list .badge.expired{color:var(--muted);border-style:dashed}
 .banked-spend{color:var(--green)}
+.banked-list .badge{flex-wrap:wrap;gap:2px 5px;max-width:100%}
+.banked-advice{flex-basis:100%;font:12px/1.45 'Segoe UI',sans-serif;color:var(--ink)}
 .banked-summary{display:grid;gap:14px}
 .banked-provider{padding-top:14px;border-top:1px solid var(--line);min-width:0}
 .banked-provider:first-child{padding-top:0;border-top:0}
@@ -1878,7 +1880,42 @@ function bankedCheckedNode(observedAt,now=Date.now(),prefix=''){
  if(!known(observedAt)||observedAt<=0)return null
  return h('span',{class:'time banked-checked',title:`Checked ${new Date(observedAt).toLocaleString()}`,text:`${prefix}checked ${ageText(observedAt,now)}`})
 }
-function bankedResetChip(item,now,horizon){
+const BANKED_HIGH_PERCENT=90, BANKED_LOW_PERCENT=20
+const BANKED_IMMINENT_MS={weekly:6*3600000,'5h':30*60000}
+const BANKED_MIN_GAP_MS={weekly:24*3600000,'5h':2*3600000}
+// This close to expiry a reset is worth using whatever the quota looks like. Separate from
+// the configurable horizon, which only controls the "expiring soon" highlight.
+const BANKED_LAST_CALL_MS=24*3600000
+function bankedSpendSuggestion(item,source,now,horizon){
+ const expiry=item.expiresAt
+ if(known(expiry)&&expiry<=now)return ''
+ if(bankedResetExpiring(item,now,BANKED_LAST_CALL_MS))return `Use now either way — this reset expires ${ageText(expiry,now)} and lapses if unused.`
+ const deadline=known(expiry)?`Use before ${new Date(expiry).toLocaleString()}`:''
+ const fallback=deadline?`${deadline}.`:''
+ const target=item.kind==='session'?'5h':['weekly','general'].includes(item.kind)?'weekly':null
+ if(!target||source.cached||!estimateFresh(source,now))return fallback
+ const limited=window=>window.state==='rate-limited'
+ const high=window=>limited(window)||window.percent>=BANKED_HIGH_PERCENT
+ if(source.windows.some(window=>windowFamily(window.name)&&windowRank(window.name)===windowRank(target)&&high(window)))return fallback
+ if(target==='5h'&&source.windows.some(window=>windowLabel(window.name)==='weekly'&&(limited(window)||window.percent>=100)))
+  return 'Hold this reset — it only refills the 5h quota. The weekly limit still applies.'
+ const matches=source.windows.filter(window=>windowLabel(window.name)===target)
+ if(matches.length!==1)return fallback
+ const {percent,resetsAt}=matches[0]
+ if(known(resetsAt)&&resetsAt<=now)return fallback
+ // Any reset reaching this line outlives an imminent refill, so waiting never loses it.
+ if(known(resetsAt)&&resetsAt-now<=BANKED_IMMINENT_MS[target])return `Not a good time to reset — the ${target} quota refills on its own ${ageText(resetsAt,now)}. Save this reset for later.`
+ if(!known(percent)||percent<0)return fallback
+ if(high(matches[0]))return `Use now — ${limited(matches[0])?`the ${target} limit is active`:`${number(percent)}% of the ${target} quota is used`}.`
+ const blocked5h=target==='weekly'&&source.windows.some(window=>windowLabel(window.name)==='5h'&&limited(window))
+ if(percent<=BANKED_LOW_PERCENT&&bankedResetExpiring(item,now,horizon))return blocked5h?fallback:`Little ${target} quota to regain. This reset lapses if unused.`
+ if(!deadline||!known(resetsAt))return fallback
+ if(expiry-resetsAt>=BANKED_MIN_GAP_MS[target])return `No rush — the ${target} quota refills first. Wait until usage is high again.`
+ if(blocked5h||resetsAt<expiry)return fallback
+ return `${deadline}, ideally after using more of the ${target} quota.`
+}
+function bankedResetChip(item,now,horizon,source){
+ const advice=bankedSpendSuggestion(item,source,now,horizon)
  const expired=item.expiresAt!==null&&item.expiresAt<=now
  const expiring=bankedResetExpiring(item,now,horizon)
  const expiry=item.expiresAt===null?'':expired?` · expired ${ageText(item.expiresAt,now)}`:` · expires ${ageText(item.expiresAt,now)}`
@@ -1887,14 +1924,16 @@ function bankedResetChip(item,now,horizon){
   ...(item.spendable?['The provider reports this reset as spendable. Quartermaster does not spend it.']:[])].join('. ')
  return h('li',{class:`badge ${expiring?'amber':'neutral'}${expired?' expired':''}`,title},
   h('span',{text:`${item.count}× ${item.kind}${item.model?` (${item.model})`:''}${expiry}`}),
-  item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null)
+  item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null,
+  advice?h('span',{class:'banked-advice',text:advice}):null)
 }
 // Undefined means the provider was not checked, so nothing shows; [] is a quiet "none banked".
-function bankedResetsNode(resets,now=Date.now(),horizon=bankedResetHorizonMs(),observedAt){
+function bankedResetsNode(source,now=Date.now(),horizon=bankedResetHorizonMs()){
+ const {bankedResets:resets,observedAt}=source
  if(!Array.isArray(resets))return null
  const head=h('p',{class:'time',text:resets.length?'Banked resets · display-only by default; used for routing only when enabled, never spent':'Banked resets · none banked'},bankedCheckedNode(observedAt,now,' · '))
  if(!resets.length)return h('div',{class:'banked'},head)
- const items=sortedBankedResets(resets,now).map(item=>bankedResetChip(item,now,horizon))
+ const items=sortedBankedResets(resets,now).map(item=>bankedResetChip(item,now,horizon,source))
  return h('div',{class:'banked'},head,h('ul',{class:'banked-list','aria-label':'Banked resets'},...items))
 }
 function bankedHistoryNode(history){
@@ -1920,7 +1959,7 @@ function bankedHistoryNode(history){
 }
 function paintOverviewBanked(){
  const now=Date.now(), horizon=bankedResetHorizonMs()
- const entries=(usageData||[]).filter(source=>typeof source?.providerID==='string'&&source.providerID&&Array.isArray(source.bankedResets)).map(source=>({id:source.providerID,resets:source.bankedResets,observedAt:source.observedAt,ordered:sortedBankedResets(source.bankedResets,now)}))
+ const entries=(usageData||[]).filter(source=>typeof source?.providerID==='string'&&source.providerID&&Array.isArray(source.bankedResets)).map(source=>({id:source.providerID,resets:source.bankedResets,observedAt:source.observedAt,source,ordered:sortedBankedResets(source.bankedResets,now)}))
  if(!entries.length){mount('#overview-banked');return}
  const expiringTotal=entries.flatMap(entry=>entry.ordered).filter(item=>bankedResetExpiring(item,now,horizon)).reduce((sum,item)=>sum+item.count,0)
  const soonest=entry=>{const live=entry.ordered.find(item=>item.expiresAt!==null&&item.expiresAt>now);return live?live.expiresAt:Infinity}
@@ -1930,7 +1969,7 @@ function paintOverviewBanked(){
   const total=entry.resets.reduce((sum,item)=>sum+item.count,0)
   return h('div',{class:'banked-provider'},
    h('div',{class:'banked-provider-head'},h('strong',{text:provider?.name||entry.id}),h('span',{class:'mono',text:entry.id}),bankedCheckedNode(entry.observedAt,now),h('span',{class:'badge neutral',text:entry.resets.length?`${total} banked`:'None banked'})),
-   entry.resets.length?h('ul',{class:'banked-list','aria-label':`${entry.id} banked resets`},...entry.ordered.map(item=>bankedResetChip(item,now,horizon))):null)
+   entry.resets.length?h('ul',{class:'banked-list','aria-label':`${entry.id} banked resets`},...entry.ordered.map(item=>bankedResetChip(item,now,horizon,entry.source))):null)
  })
  mount('#overview-banked',h('section',{class:'panel section-gap','aria-labelledby':'overview-banked-heading'},
   h('div',{class:'panel-head'},
@@ -1965,7 +2004,7 @@ function paintUsage(){
    windowNode.append(h('p',{class:'time',text:known(window.resetsAt)?`Provider reset${window.resetEstimated?' (estimated)':''} · ${timeText(window.resetsAt)}`:'Provider reset · unknown'}))
    quota.append(windowNode)
   }
-   const banked=bankedResetsNode(source.bankedResets,undefined,undefined,source.observedAt)
+   const banked=bankedResetsNode(source)
    if(banked)quota.append(banked)
    const history=bankedHistoryNode(source.bankedResetHistory)
    if(history)quota.append(history)
