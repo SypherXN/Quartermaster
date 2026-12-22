@@ -1,15 +1,19 @@
 import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
-import { copyFile, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises"
+import { createServer } from "node:net"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { runRoutingProof } from "./managed-routing-case.mjs"
 
-// Uses the existing authenticated stock server, never starts an OpenCode host.
-const host = process.env.OPENCODE_PERMISSION_REVIEWER_HOST_URL
-assert.match(host ?? "", /^http:\/\/127\.0\.0\.1:\d+$/)
+// Every case but turnDelivery uses the existing authenticated stock server and never starts a host.
+// turnDelivery starts (and restarts) its OWN isolated `opencode serve` whose data lives in the fixture directory.
+const selfHost = process.argv.includes("--case=turnDelivery")
+const hostPassword = "isolated-fixture-only"
+let host = selfHost ? undefined : process.env.OPENCODE_PERMISSION_REVIEWER_HOST_URL
+if (!selfHost) assert.match(host ?? "", /^http:\/\/127\.0\.0\.1:\d+$/)
 const exe = process.argv.find((arg) => arg.startsWith("--executable="))?.slice(13) ?? join(homedir(), ".opencode", "bin", process.platform === "win32" ? "opencode.exe" : "opencode")
 const pluginArg = process.argv.find((arg) => arg.startsWith("--plugin-root="))
 const faultOnly = process.argv.includes("--failed-switch-only")
@@ -23,7 +27,7 @@ const child = spawn(process.execPath, ["scripts/prepare-managed-host-fixture.mjs
 let fixture
 const proof = { host, cases: {}, sessions: [], startedAt: new Date().toISOString(), faultInjection: faultOnly ? "Fixture adapter throws once at switchModel; not a native host rejection" : null }
 function api(method, path, body, allowFailure = false, directory = fixture.directory) {
-  const args = ["api", "--server", host, method, path + (path.includes("?") ? "&" : "?") + new URLSearchParams({ "location[directory]": directory })]
+  const args = ["api", "--server", host, ...(selfHost ? ["--header", `authorization:Basic ${Buffer.from(`opencode:${hostPassword}`).toString("base64")}`] : []), method, path + (path.includes("?") ? "&" : "?") + new URLSearchParams({ "location[directory]": directory })]
   if (body !== undefined) args.push("--data", JSON.stringify(body))
   const r = spawnSync(exe, args, { encoding: "utf8", timeout: 60_000, windowsHide: true })
   if (allowFailure) return { status: r.status, stdout: r.stdout, stderr: r.stderr }
@@ -55,6 +59,46 @@ const idle = (id) => until(async () => {
     return api("get", `/api/session/${id}`).data
   }
 }, (s) => s.time.idle !== undefined && s.outcome === "succeeded", "session completion")
+// Isolated host for turnDelivery: all state (plugin storage, host db) is under <fixture>/host-home, so a restart retains it.
+let hostChild
+async function startHost() {
+  const home = join(fixture.directory, "host-home")
+  const env = Object.fromEntries(Object.entries({
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, ComSpec: process.env.ComSpec,
+    TEMP: home, TMP: home, HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
+    XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"), XDG_CACHE_HOME: join(home, ".cache"),
+    QUARTERMASTER_LOCAL_UI: "0", OPENCODE_DISABLE_MODELS_FETCH: "1", OPENCODE_DISABLE_AUTOUPDATE: "1", OPENCODE_DISABLE_PROJECT_CONFIG: "1", OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_CONFIG_DIR: join(home, ".config", "opencode"), OPENCODE_CONFIG: join(fixture.directory, "opencode.json"), OPENCODE_SERVER_PASSWORD: hostPassword,
+  }).filter(([, value]) => value !== undefined))
+  await mkdir(home, { recursive: true })
+  if (!fixture.hostPort) {
+    const probe = createServer()
+    await new Promise((done) => probe.listen(0, "127.0.0.1", done))
+    fixture.hostPort = probe.address().port
+    await new Promise((done) => probe.close(done))
+  }
+  host = `http://127.0.0.1:${fixture.hostPort}`
+  const started = spawn(exe, ["serve", "--hostname", "127.0.0.1", "--port", String(fixture.hostPort)], { cwd: fixture.directory, env, windowsHide: true, stdio: "ignore" })
+  hostChild = started
+  let spawnError
+  started.on("error", (error) => { spawnError = error })
+  for (let i = 0; i < 150; i++) {
+    if (spawnError) throw Error(`Isolated host failed to start: ${spawnError}`)
+    if (started.exitCode !== null || started.signalCode !== null) throw Error(`Isolated host exited early (code ${started.exitCode}, signal ${started.signalCode})`)
+    if (api("get", "/api/agent", undefined, true).status === 0) return
+    await delay(200)
+  }
+  throw Error("Isolated host did not become ready")
+}
+async function stopHost() {
+  const target = hostChild
+  if (!target?.pid || target.exitCode !== null || target.signalCode !== null) return
+  const closed = new Promise((done) => target.once("close", done))
+  if (process.platform === "win32") spawnSync("taskkill.exe", ["/PID", String(target.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+  else target.kill("SIGTERM")
+  await Promise.race([closed, delay(10_000)])
+  assert.ok(target.exitCode !== null || target.signalCode !== null, "isolated host did not stop within 10s")
+}
 async function record(name, run) {
   if (onlyCase && onlyCase !== name) return
   try { proof.cases[name] = { passed: true, evidence: await run() } }
@@ -74,6 +118,7 @@ try {
     child.stdout.on("data", (chunk) => { output += chunk; const end = output.indexOf("\n}"); if (end !== -1) { clearTimeout(timer); resolve(JSON.parse(output.slice(0, end + 2))) } })
   })
   proof.fixture = fixture
+  if (selfHost) { await startHost(); proof.host = host }
   if (pluginArg) assert.equal(fixture.pluginRoot, resolve(pluginArg.slice(14)))
   proof.info = api("get", "/api/info")
   // The reviewer plugin is not loaded in the turnDelivery fixture, so its RPC does not exist there.
@@ -351,14 +396,15 @@ try {
   })
   // Spike: one root prompt; the built-in subagent tool is invoked twice for one reused child (two child prompts = two turns).
   if (onlyCase === "turnDelivery") await record("turnDelivery", async () => {
-    // Baseline first: this host may carry earlier runs' data, so assert deltas.
+    // The isolated host starts with empty storage; baseline anyway and assert deltas so the check stays valid if that changes.
     const created = api("post", "/api/session", { title: "Quartermaster turn delivery spike", location: { directory: fixture.directory } })
     const id = (created.data ?? created).id
     proof.sessions.push(id)
-    api("post", `/api/session/${id}/agent`, { agent: "qm-managed-delegator" })
+    // No agent selection: the root session runs on the host's implicit default agent; the mock provider
+    // drives delegation from the prompt marker, not from an agent's system prompt.
     api("post", `/api/session/${id}/model`, { model: { providerID: fixture.providers.initial, id: "composer" } })
     // Baseline after the location is registered (creating its first session does
-    // that) but before any prompt, so equal-name agents from earlier runs cancel.
+    // that) but before any prompt.
     // A cold location answers 400 until its plugin instance finishes starting, so
     // this read-only call retries briefly instead of treating that as a failure.
     const baselineReport = async () => {
@@ -412,16 +458,52 @@ try {
     // The real Quartermaster report RPC must agree with the host events: turns, not executions.
     const report = await baselineReport()
     const agents = agentRows(report)
+    const rootAgent = api("get", `/api/session/${id}`).data.agent
+    assert.ok(typeof rootAgent === "string" && rootAgent && rootAgent !== "qm-managed-child", "root session must resolve an implicit default agent")
+    assert.ok(!rootAgent.startsWith("qm-managed-"), "root agent must be the host's implicit default, not a fixture-defined agent")
     const delta = (agentID, field) => (agents.get(agentID)?.[field] ?? 0) - (baseline.get(agentID)?.[field] ?? 0)
     proof.turnDeliveryObservation.report = {
       status: report.status,
       baseline: [...baseline.values()].map(({ agentID, prompts, trackedTokens }) => ({ agentID, prompts, trackedTokens })),
       agents: [...agents.values()].map(({ agentID, prompts, trackedTokens, observedTokens, sessions }) => ({ agentID, prompts, trackedTokens, observedTokens, sessions })),
-      delta: { delegatorPrompts: delta("qm-managed-delegator", "prompts"), childPrompts: delta("qm-managed-child", "prompts"), childTrackedTokens: delta("qm-managed-child", "trackedTokens") },
+      delta: { rootPrompts: delta(rootAgent, "prompts"), childPrompts: delta("qm-managed-child", "prompts"), childTrackedTokens: delta("qm-managed-child", "trackedTokens") },
+      rootAgent,
     }
-    assert.equal(proof.turnDeliveryObservation.report.delta.delegatorPrompts, 1, "root agent: one delivered user turn")
+    assert.equal(proof.turnDeliveryObservation.report.delta.rootPrompts, 1, "implicit default root agent: one delivered user turn")
     assert.equal(proof.turnDeliveryObservation.report.delta.childPrompts, 2, "reused child: two delivered turns in one execution")
     assert.ok(proof.turnDeliveryObservation.report.delta.childTrackedTokens > 0, "child steps after its turns must be tracked")
+    // Restart phase: stop the isolated host and start it against the same fixture data (host-home), then compare.
+    const field = (rows, agentID, name) => rows.get(agentID)?.[name] ?? 0
+    const retained = { root: { prompts: field(agents, rootAgent, "prompts"), trackedTokens: field(agents, rootAgent, "trackedTokens") },
+      child: { prompts: field(agents, "qm-managed-child", "prompts"), trackedTokens: field(agents, "qm-managed-child", "trackedTokens") } }
+    // Non-vacuous: the retained check below must compare real, non-zero values.
+    assert.ok(retained.root.prompts >= 1, "root turn must be captured before restart")
+    assert.equal(retained.child.prompts, 2, "both child turns must be captured before restart")
+    assert.ok(retained.child.trackedTokens > 0, "child tokens must be captured before restart")
+    await stopHost()
+    await startHost()
+    // `refresh: true` only bypasses the in-process report memo (rpc.ts) and labels the report "reread";
+    // buildQuartermasterReport always reads Quartermaster's persisted ledgers, never host history.
+    const restartedRows = agentRows(await baselineReport())
+    const afterRestart = { root: { prompts: field(restartedRows, rootAgent, "prompts"), trackedTokens: field(restartedRows, rootAgent, "trackedTokens") },
+      child: { prompts: field(restartedRows, "qm-managed-child", "prompts"), trackedTokens: field(restartedRows, "qm-managed-child", "trackedTokens") } }
+    assert.deepEqual(afterRestart, retained, "forward-captured turns and tokens must be retained across host restart")
+    // A NEW turn after restart on the implicit default agent increments only that agent.
+    const freshCreated = api("post", "/api/session", { title: "Quartermaster turn delivery after restart", location: { directory: fixture.directory } })
+    const freshID = (freshCreated.data ?? freshCreated).id
+    proof.sessions.push(freshID)
+    api("post", `/api/session/${freshID}/model`, { model: { providerID: fixture.providers.initial, id: "composer" } })
+    prompt(freshID, "qm-managed-after-restart")
+    await idle(freshID)
+    assert.equal(api("get", `/api/session/${freshID}`).data.agent, rootAgent, "post-restart session must use the same implicit default agent")
+    await until(async () => agentRows(await baselineReport()), (rows) => field(rows, rootAgent, "prompts") > retained.root.prompts, "new turn counted after restart", 50, 200)
+    await delay(1_000) // Let any late (wrong) extra count land before the final read.
+    const grown = agentRows(await baselineReport())
+    proof.turnDeliveryObservation.restart = { retained, afterRestart, afterNewTurn: { root: { prompts: field(grown, rootAgent, "prompts"), trackedTokens: field(grown, rootAgent, "trackedTokens") },
+      child: { prompts: field(grown, "qm-managed-child", "prompts"), trackedTokens: field(grown, "qm-managed-child", "trackedTokens") } } }
+    assert.equal(field(grown, rootAgent, "prompts"), retained.root.prompts + 1, "exactly one new root turn after restart")
+    assert.equal(field(grown, "qm-managed-child", "prompts"), retained.child.prompts, "child turns must not change from a plain post-restart turn")
+    assert.equal(field(grown, "qm-managed-child", "trackedTokens"), retained.child.trackedTokens, "child tokens must not change from a plain post-restart turn")
     return proof.turnDeliveryObservation
   })
   if (routingProof) await record("routingProof", () => runRoutingProof({ fixture, proof, api, trace, control, diagnose, session, prompt, idle, until }))
@@ -436,10 +518,11 @@ try {
       console.log(JSON.stringify({ directory: fixture.directory, runtime: { version: proof.info?.version, pid: proof.info?.pid }, source: proof.cases.source?.evidence?.plugin, cases: Object.fromEntries(Object.entries(proof.cases).map(([name, result]) => [name, { passed: result.passed, error: result.error, cause: result.cause }])) }, null, 2))
     }
   } finally {
+    try { await stopHost() } catch (error) { proof.hostStopError = String(error) }
     if (child.pid && child.exitCode === null) { const exited = new Promise((resolve) => child.once("exit", resolve)); child.kill(); await exited }
     if (fixture) {
       proof.cleanup = true
-      proof.passed = Object.values(proof.cases).every((result) => result.passed) && proof.finalTrace.waiting === 0 && proof.finalTrace.failure.mode === "none"
+      proof.passed = !proof.hostStopError && Object.values(proof.cases).every((result) => result.passed) && proof.finalTrace.waiting === 0 && proof.finalTrace.failure.mode === "none"
       await writeFile(join(fixture.directory, "boundary-proof.json"), JSON.stringify(proof, null, 2))
     }
   }

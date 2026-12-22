@@ -17,7 +17,8 @@ if (process.argv.includes("--fail-switch")) {
   const adapter = await readFile("scripts/managed-switch-fault/index.ts", "utf8")
   await writeFile(join(pluginPackage, "index.ts"), adapter.replace('"../../index.js"', JSON.stringify(pathToFileURL(join(pluginRoot, "index.js")).href)))
 }
-// Turn-delivery proof: Quartermaster plus an opt-in probe plugin; root delegates twice to one built-in child.
+// Turn-delivery proof: Quartermaster plus an opt-in probe plugin; the implicit default root agent delegates twice to one built-in child.
+// Delegation is driven by the mock provider from the "qm-managed-delegate" prompt marker, not by an agent's system prompt.
 const turnDelivery = process.argv.includes("--turn-delivery")
 const toolProof = process.argv.includes("--tool-proof") || turnDelivery
 const toolFile = join(directory, "tool-proof.txt")
@@ -179,12 +180,12 @@ const primary = { mode: "primary", model: initial, system: "Answer OK. Do not ca
 await writeFile(join(directory, "opencode.json"), JSON.stringify({
   "$schema": "https://opencode.ai/config.json",
   model: initial,
-  default_agent: "qm-managed-test",
+  // turnDelivery leaves default_agent unset so its root session runs on the host's implicit default agent.
+  ...(turnDelivery ? {} : { default_agent: "qm-managed-test" }),
   agents: {
     build: primary,
     "qm-managed-test": primary,
     "qm-managed-unbound": primary,
-    ...(turnDelivery ? { "qm-managed-delegator": { ...primary, system: "Use the subagent tool for each delegation, then answer OK." } } : {}),
     "qm-managed-spawner": { ...primary, system: "Use the subagent tool to run qm-managed-child, then answer OK." },
     "qm-managed-child": { ...primary, mode: "subagent", description: "Loopback routing proof only" },
     "qm-managed-broken": primary,

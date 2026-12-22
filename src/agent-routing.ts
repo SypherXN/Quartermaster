@@ -1320,7 +1320,8 @@ export async function registerAgentRouting(
             ...(checkpoint ? { instanceAnchorAt: checkpoint.instanceAnchorAt } : {}),
             ...(frozenValue ? { apiValue: frozenValue } : {}) }
         })
-        return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt, windows }]
+        return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt,
+          ...(source.bankedResets === undefined ? {} : { bankedResets: source.bankedResets }), windows }]
       }))),
     }
   }

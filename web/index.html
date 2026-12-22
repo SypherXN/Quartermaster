@@ -200,6 +200,10 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .quota{padding-top:16px;margin-top:16px;border-top:1px solid var(--line)}
 .quota .bar-track{margin:10px 0}
 .time{font-size:11px;color:var(--muted);margin-top:8px}
+.banked{margin-top:14px}.banked .time{margin-top:0}
+.banked-list{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:6px 0 0;padding:0}
+.banked-list .badge{margin:0;overflow-wrap:anywhere}.banked-list .badge.expired{color:var(--muted);border-style:dashed}
+.banked-spend{color:var(--green)}
 .usage-totals{display:flex;gap:28px;margin:22px 0}
 .usage-totals strong{font:26px Georgia,serif;display:block}
 .usage-totals span{font-size:11px;color:var(--muted)}
@@ -1816,6 +1820,25 @@ function paintQuotaEfficiency(){
  const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID&&item.sourceID&&item.windows?.length)
  mount('#quota-efficiency',...(sources.length?sources.map(quotaEfficiencyCard):[h('p',{class:'hint',text:'No provider windows to analyse yet.'})]))
 }
+// One chip per banked reset. Informational only: nothing here is spent or used for routing.
+// Undefined means the provider was not checked, so nothing shows; [] is a quiet "none banked".
+function bankedResetsNode(resets,now=Date.now()){
+ if(!Array.isArray(resets))return null
+ const head=h('p',{class:'time',text:resets.length?'Banked resets · informational, not used for routing':'Banked resets · none banked'})
+ if(!resets.length)return h('div',{class:'banked'},head)
+ // Live resets by soonest expiry, then those with no stated expiry, then expired ones last.
+ const group=item=>item.expiresAt===null?1:item.expiresAt<=now?2:0
+ const items=[...resets].sort((a,b)=>(group(a)-group(b))||((a.expiresAt??0)-(b.expiresAt??0))).map(item=>{
+  const expired=item.expiresAt!==null&&item.expiresAt<=now
+  const expiry=item.expiresAt===null?'':expired?` · expired ${ageText(item.expiresAt,now)}`:` · expires ${ageText(item.expiresAt,now)}`
+  const title=[item.expiresAt===null?'No expiry reported':`${expired?'Expired':'Expires'} ${new Date(item.expiresAt).toLocaleString()}`,
+   ...(item.spendable?['The provider reports this reset as spendable. Quartermaster does not spend it.']:[])].join('. ')
+  return h('li',{class:`badge neutral${expired?' expired':''}`,title},
+   h('span',{text:`${item.count}× ${item.kind}${item.model?` (${item.model})`:''}${expiry}`}),
+   item.spendable&&!expired?h('span',{class:'banked-spend',text:' · spendable'}):null)
+ })
+ return h('div',{class:'banked'},head,h('ul',{class:'banked-list','aria-label':'Banked resets'},...items))
+}
 // The visible quota view; paintUsage repaints the Efficiency pane only while it shows.
 let quotaView='usage'
 function paintUsage(){
@@ -1843,6 +1866,8 @@ function paintUsage(){
    windowNode.append(h('p',{class:'time',text:known(window.resetsAt)?`Provider reset${window.resetEstimated?' (estimated)':''} · ${timeText(window.resetsAt)}`:'Provider reset · unknown'}))
    quota.append(windowNode)
   }
+   const banked=bankedResetsNode(source.bankedResets)
+   if(banked)quota.append(banked)
    if(source.sourceID)quota.append(h('p',{class:'time',text:`Usage source · ${source.sourceID}`}))
    if(source.observedAt)quota.append(h('p',{class:'time',text:`Quota observed · ${timeText(source.observedAt)}${source.stale?' · STALE — cached reading; workspace refresh may return the same observation':''}`}))
    card.append(quota)
@@ -2947,10 +2972,24 @@ function usageWindows(windows){
     return {label:typeof item?.label==='string'?item.label:typeof item?.name==='string'?item.name:'Quota window',...(typeof item?.name==='string'?{name:item.name}:{}),...(percent===undefined?{}:{percent}),...(resetsAt===undefined?{}:{resetsAt}),...(item?.resetEstimated===true?{resetEstimated:true}:{}),...(windowRowClock(item?.instanceAnchorAt)?{instanceAnchorAt:item.instanceAnchorAt}:{}),...(finite(item?.used)!==undefined?{used:item.used}:{}),...(finite(item?.remaining)!==undefined?{remaining:item.remaining}:{}),...(finite(item?.limit)!==undefined?{limit:item.limit}:{}),...(typeof item?.unit==='string'?{unit:item.unit}:{}),...(typeof item?.state==='string'?{state:item.state}:{}),...(estimate?{estimate}:{}),...(apiValue?{apiValue}:{})}
   })
 }
+// Banked limit resets: a read-only inventory from the provider. Absent stays absent (not checked);
+// an array, even empty, means checked. Quartermaster never spends or routes on these.
+const BANKED_KINDS=['session','weekly','model','general']
+function usageBankedResets(raw){
+  if(!Array.isArray(raw))return undefined
+  return raw.flatMap(item=>{
+    const kind=item?.kind, count=item?.count
+    if(!BANKED_KINDS.includes(kind)||!Number.isInteger(count)||count<1)return []
+    const expiresAt=item.expiresAt===null?null:epoch(item.expiresAt)
+    if(expiresAt===undefined)return []
+    return [{kind,count,expiresAt,...(kind==='model'&&typeof item.model==='string'&&item.model.trim()?{model:item.model.trim()}:{}),...(item.spendable===true?{spendable:true}:{})}]
+  })
+}
 function usageEntry(providerID, source){
+  const bankedResets=usageBankedResets(source?.bankedResets)
   const cooldowns=Array.isArray(source?.cooldowns)?source.cooldowns.flatMap(item=>{const until=epoch(item?.until);return until===undefined?[]:[{modelID:typeof item?.modelID==='string'?item.modelID:typeof item?.id==='string'?item.id:providerID||'Provider',until}]}):undefined
   const observedAt=epoch(source?.observedAt)??epoch(source?.checkedAt)
-  return {providerID,status:typeof source?.status==='string'?source.status:typeof source?.availability==='string'?source.availability:'unknown',stale:source?.stale===true,...(source?.cached===true?{cached:true}:{}),...(observedAt===undefined?{}:{observedAt}),...(typeof source?.reason==='string'?{reason:source.reason}:typeof source?.error==='string'?{reason:source.error}:{}),...(source?.error===null||typeof source?.error==='string'?{error:source.error}:{}),...(typeof source?.sourceID==='string'?{sourceID:source.sourceID}:{}),...(typeof source?.authenticated==='boolean'?{authenticated:source.authenticated}:{}),windows:usageWindows(source?.windows),...(cooldowns?{cooldownsKnown:true,cooldowns}:{})}
+  return {providerID,status:typeof source?.status==='string'?source.status:typeof source?.availability==='string'?source.availability:'unknown',stale:source?.stale===true,...(source?.cached===true?{cached:true}:{}),...(observedAt===undefined?{}:{observedAt}),...(typeof source?.reason==='string'?{reason:source.reason}:typeof source?.error==='string'?{reason:source.error}:{}),...(source?.error===null||typeof source?.error==='string'?{error:source.error}:{}),...(typeof source?.sourceID==='string'?{sourceID:source.sourceID}:{}),...(typeof source?.authenticated==='boolean'?{authenticated:source.authenticated}:{}),windows:usageWindows(source?.windows),...(cooldowns?{cooldownsKnown:true,cooldowns}:{}),...(bankedResets?{bankedResets}:{})}
 }
 function usageFromSources(sources, fallback){
   if(!sources||typeof sources!=='object'||Array.isArray(sources))return null

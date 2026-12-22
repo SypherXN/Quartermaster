@@ -535,6 +535,30 @@ test("status omits upstream error text and RPC registration is disposable", asyn
   assert.equal(testContext.disposed(), true)
 })
 
+test("status passes bankedResets through only when present", async () => {
+  const base = { authenticated: true, checkedAt: Date.now(), stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const banked = [{ kind: "weekly", count: 1, expiresAt: 123 }]
+  const usage = { status: "ok", snapshot: { updatedAt: Date.now(), sources: { codex: { ...base, bankedResets: banked } } } }
+  const testContext = context()
+  const registration = await registerQuartermasterRpc(testContext.ctx as never, config, undefined, usage as never)
+  try {
+    const status = await testContext.client().status({}) as { sources: Record<string, Record<string, unknown>> }
+    const [entry] = Object.values(status.sources)
+    assert.deepEqual(entry.bankedResets, banked)
+  } finally {
+    await registration.dispose()
+  }
+  const plain = context()
+  const plainRegistration = await registerQuartermasterRpc(plain.ctx as never, config, undefined,
+    { status: "ok", snapshot: { updatedAt: Date.now(), sources: { codex: base } } } as never)
+  try {
+    const status = await plain.client().status({}) as { sources: Record<string, Record<string, unknown>> }
+    assert.equal("bankedResets" in Object.values(status.sources)[0], false)
+  } finally {
+    await plainRegistration.dispose()
+  }
+})
+
 test("status reports an absent additive Claude source as unknown", async () => {
   const testContext = context()
   const claudeConfig = parseConfig({ usageSources: { "claude-agent": "claude-agent" } })

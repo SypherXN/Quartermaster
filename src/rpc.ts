@@ -475,6 +475,7 @@ function statusFallback(config: QuartermasterConfig, usage?: UsageReadResult) {
       if (!source) return [provider, { sourceID, authenticated: false, checkedAt: null, stale: true, availability: "unknown", nextAvailableAt: null, windows: [] }]
       return [provider, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt,
         stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt,
+        ...(source.bankedResets === undefined ? {} : { bankedResets: source.bankedResets }),
         windows: source.windows.map(({ name, usedPercent, state, resetsAt, resetEstimated }) => ({
           name, usedPercent, state, resetsAt, ...(resetEstimated === undefined ? {} : { resetEstimated }),
         })) }]

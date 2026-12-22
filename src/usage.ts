@@ -33,6 +33,21 @@ export interface UsageWindow {
   resetEstimated?: boolean
 }
 
+export type BankedResetKind = "session" | "weekly" | "model" | "general"
+
+/** Read-only inventory of banked quota resets. Never an input to routing. */
+export interface BankedReset {
+  kind: BankedResetKind
+  model?: string
+  count: number
+  expiresAt: number | null
+  spendable?: true
+}
+
+export const BANKED_RESETS_MAX = 20
+export const BANKED_RESET_MODEL_MAX = 80
+const BANKED_RESET_KINDS: readonly string[] = ["session", "weekly", "model", "general"]
+
 export interface UsageSource {
   authenticated: boolean
   checkedAt: number | null
@@ -41,6 +56,8 @@ export interface UsageSource {
   windows: UsageWindow[]
   nextAvailableAt: number | null
   availability: UsageAvailability
+  /** Omitted = unsupported or not yet checked; [] = checked, none banked. */
+  bankedResets?: BankedReset[]
 }
 
 export interface UsageSnapshot {
@@ -105,6 +122,34 @@ function parseWindow(value: unknown, path: string): UsageWindow {
   return result
 }
 
+// Lenient on purpose: a malformed banked-reset entry is dropped, never a reason
+// to lose the source's quota windows. A non-empty list whose entries are all
+// invalid is unknown (undefined), not "checked, none banked" ([]).
+function parseBankedResets(value: unknown): BankedReset[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const result: BankedReset[] = []
+  for (const entry of value) {
+    if (result.length >= BANKED_RESETS_MAX) break
+    if (!isRecord(entry) || typeof entry.kind !== "string" || !BANKED_RESET_KINDS.includes(entry.kind)) continue
+    if (typeof entry.count !== "number" || !Number.isSafeInteger(entry.count) || entry.count < 1) continue
+    let expiresAt: number | null = null
+    if (entry.expiresAt !== null && entry.expiresAt !== undefined) {
+      if (typeof entry.expiresAt !== "string" || !ISO_TIMESTAMP.test(entry.expiresAt)) continue
+      expiresAt = Date.parse(entry.expiresAt)
+      if (!Number.isFinite(expiresAt)) continue
+    }
+    const item: BankedReset = { kind: entry.kind as BankedResetKind, count: entry.count, expiresAt }
+    if (entry.kind === "model" && typeof entry.model === "string") {
+      const model = entry.model.trim().slice(0, BANKED_RESET_MODEL_MAX)
+      if (model) item.model = model
+    }
+    if (entry.spendable === true) item.spendable = true
+    result.push(item)
+  }
+  if (result.length === 0 && value.length > 0) return undefined
+  return result
+}
+
 function parseSource(value: unknown, path: string, now: number): UsageSource {
   if (
     !isRecord(value) ||
@@ -129,6 +174,7 @@ function parseSource(value: unknown, path: string, now: number): UsageSource {
         ? "available"
         : "unknown"
 
+  const bankedResets = parseBankedResets(value.bankedResets)
   return {
     authenticated: value.authenticated,
     checkedAt,
@@ -137,6 +183,7 @@ function parseSource(value: unknown, path: string, now: number): UsageSource {
     windows,
     nextAvailableAt,
     availability,
+    ...(bankedResets === undefined ? {} : { bankedResets }),
   }
 }
 

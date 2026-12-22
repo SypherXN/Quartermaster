@@ -50,6 +50,64 @@ test("normalizes available, limited and unknown sources with reset data", () => 
   assert.equal(result.snapshot.sources.cursor.availability, "unknown")
 })
 
+test("bankedResets: absent stays undefined, [] is kept, valid entries convert expiresAt", () => {
+  const read = (bankedResets?: unknown) => {
+    const data = snapshot()
+    const result = normalizeUsageSnapshot({ ...data, sources: { ...data.sources, go: { ...source(), ...(bankedResets === undefined ? {} : { bankedResets }) } } }, Date.parse(time))
+    assert.equal(result.status, "ok")
+    if (result.status !== "ok") throw new Error("unreachable")
+    return result.snapshot.sources.go
+  }
+  assert.equal("bankedResets" in read(), false)
+  assert.deepEqual(read([]).bankedResets, [])
+  assert.equal(read("nope").bankedResets, undefined)
+  assert.deepEqual(read([
+    { kind: "weekly", count: 2, expiresAt: resetAt, spendable: true },
+    { kind: "model", model: "  gpt-x  ", count: 1, expiresAt: null },
+    { kind: "session", model: "ignored", count: 3, expiresAt: null, spendable: false },
+  ]).bankedResets, [
+    { kind: "weekly", count: 2, expiresAt: Date.parse(resetAt), spendable: true },
+    { kind: "model", model: "gpt-x", count: 1, expiresAt: null },
+    { kind: "session", count: 3, expiresAt: null },
+  ])
+})
+
+test("bankedResets: an empty list is checked-none, but a non-empty list of only invalid entries is unknown", () => {
+  const read = (bankedResets: unknown) => {
+    const data = snapshot()
+    const result = normalizeUsageSnapshot({ ...data, sources: { ...data.sources, go: { ...source(), bankedResets } } }, Date.parse(time))
+    assert.equal(result.status, "ok")
+    if (result.status !== "ok") throw new Error("unreachable")
+    return result.snapshot.sources.go
+  }
+  assert.deepEqual(read([]).bankedResets, [])
+  assert.equal(read([]).bankedResets?.length, 0)
+  assert.equal(read([{ kind: "bogus", count: 1, expiresAt: null }]).bankedResets, undefined)
+  assert.equal(read([{ kind: "weekly", count: 0, expiresAt: null }, { kind: "weekly", count: 1.5, expiresAt: null }]).bankedResets, undefined)
+  assert.equal(read(["nope", null]).bankedResets, undefined)
+  assert.equal(read([{ kind: "weekly", count: 1, expiresAt: null }, { kind: "bogus", count: 1, expiresAt: null }]).bankedResets?.length, 1)
+})
+
+test("bankedResets: invalid entries are dropped without failing the source; length and model are bounded", () => {
+  const entries: unknown[] = [
+    null, "x", { kind: "bogus", count: 1, expiresAt: null }, { kind: "weekly", count: 0, expiresAt: null },
+    { kind: "weekly", count: 1.5, expiresAt: null }, { kind: "weekly", count: "1", expiresAt: null },
+    { kind: "weekly", count: 1, expiresAt: "tomorrow" }, { kind: "weekly", count: 1, expiresAt: 5 },
+    { kind: "general", count: 4, expiresAt: null },
+    { kind: "model", model: "m".repeat(500), count: 1, expiresAt: null },
+    ...Array.from({ length: 40 }, () => ({ kind: "session", count: 1, expiresAt: null })),
+  ]
+  const data = snapshot()
+  const result = normalizeUsageSnapshot({ ...data, sources: { ...data.sources, go: { ...source(), bankedResets: entries } } }, Date.parse(time))
+  assert.equal(result.status, "ok")
+  if (result.status !== "ok") return
+  const banked = result.snapshot.sources.go.bankedResets!
+  assert.equal(banked.length, 20)
+  assert.deepEqual(banked[0], { kind: "general", count: 4, expiresAt: null })
+  assert.equal(banked[1].model?.length, 80)
+  assert.equal(result.snapshot.sources.go.windows.length, 1)
+})
+
 test("Claude quota is additive, validated, and blocks only on fresh limits", () => {
   const config = parseConfig({ usageSources: { "claude-agent": "claude-agent" } })
   const data = snapshot()

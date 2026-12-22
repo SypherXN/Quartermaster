@@ -435,6 +435,24 @@ function quotaHistoryInput(searchParams) {
 }
 
 const wholeNumber = (value) => Number.isSafeInteger(value) && value >= 0
+
+// Banked resets are a display-only inventory: undefined stays undefined
+// (unsupported/unchecked), invalid entries are dropped, nothing else is copied.
+function sanitizeBankedResets(value) {
+  if (!Array.isArray(value)) return undefined
+  const kinds = ["session", "weekly", "model", "general"]
+  const result = []
+  for (const entry of value) {
+    if (result.length >= 20) break
+    if (!entry || typeof entry !== "object" || !kinds.includes(entry.kind)) continue
+    if (!Number.isSafeInteger(entry.count) || entry.count < 1) continue
+    if (!(entry.expiresAt === null || entry.expiresAt === undefined || Number.isFinite(entry.expiresAt))) continue
+    const model = entry.kind === "model" && typeof entry.model === "string" ? entry.model.trim().slice(0, 80) : ""
+    result.push({ kind: entry.kind, ...(model ? { model } : {}), count: entry.count,
+      expiresAt: entry.expiresAt ?? null, ...(entry.spendable === true ? { spendable: true } : {}) })
+  }
+  return result
+}
 const nullableWhole = (value) => value === null || wholeNumber(value)
 const nullableNumber = (value) => value === null || (Number.isFinite(value) && value >= 0)
 // Outcome: the on-demand quota-efficiency analysis, one series at a time. The
@@ -1109,11 +1127,13 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
               ...(estimate ? { estimate } : {}), ...(apiValue ? { apiValue } : {}),
               ...(instanceAnchorAt === undefined ? {} : { instanceAnchorAt }) }
           })
+          const bankedResets = sanitizeBankedResets(source.bankedResets)
           return { providerID, ...(source.sourceID ? { sourceID: source.sourceID } : {}),
             ...(typeof source.authenticated === "boolean" ? { authenticated: source.authenticated } : {}),
             checkedAt: source.checkedAt ?? null, stale: source.stale,
             availability: source.availability ?? source.status ?? "unknown",
-            ...(source.nextAvailableAt === undefined ? {} : { nextAvailableAt: source.nextAvailableAt }), windows }
+            ...(source.nextAvailableAt === undefined ? {} : { nextAvailableAt: source.nextAvailableAt }),
+            ...(bankedResets === undefined ? {} : { bankedResets }), windows }
         })
         const report = reportResult?.apiVersion === 1 && reportResult.status === "ok" &&
           reportResult.totals && reportResult.costs ? reportResult : null

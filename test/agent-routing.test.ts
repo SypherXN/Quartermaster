@@ -1051,6 +1051,42 @@ test("a settings save shows in the very next status; an unchanged file shares on
   }
 })
 
+test("routing.status passes bankedResets through only when the usage source carries it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qm-routing-banked-"))
+  const now = new Date().toISOString()
+  const base = { authenticated: true, checkedAt: now, stale: false, error: null, windows: [], nextAvailableAt: null, availability: "unknown" }
+  const usageWith = (codex: Record<string, unknown>) => normalizeUsageSnapshot(
+    { schemaVersion: 1, updatedAt: now, models: { go: {} }, sources: { go: base, codex, cursor: base } }, Date.parse(now))
+  const routed = parseConfig({ plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" }, usageSources: { "provider-a": "codex" } })
+  const reader: ConfigurationReader = async (root) => fixtureConfiguration(root)
+  let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined
+  try {
+    await writeFile(join(directory, "opencode.json"), JSON.stringify({ plugins: [{ package: "quartermaster" }] }))
+    await writeFile(join(directory, "quartermaster.jsonc"), JSON.stringify({
+      plans: { review: ["provider-a/primary"] }, agents: { reviewer: "review" }, usageSources: { "provider-a": "codex" },
+    }))
+    const statusSourceWith = async (codex: Record<string, unknown>) => {
+      const usage = usageWith(codex)
+      assert.equal(usage.status, "ok")
+      routing = await registerAgentRouting(provenanceContext(directory, capturingRpc().rpc), routed, usage, undefined, reader)
+      assert.ok(routing)
+      const status = await routing.status() as { sources: Record<string, Record<string, unknown>> }
+      await routing.dispose()
+      routing = undefined
+      assert.ok(status.sources["provider-a"], JSON.stringify(status))
+      return status.sources["provider-a"]
+    }
+    const banked = await statusSourceWith({ ...base, bankedResets: [] })
+    assert.ok("bankedResets" in banked, "an explicit empty list reaches the status source")
+    assert.deepEqual(banked.bankedResets, [])
+    const plain = await statusSourceWith({ ...base })
+    assert.equal("bankedResets" in plain, false, "an absent list stays absent in the status source")
+  } finally {
+    await routing?.dispose()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test("the options RPC write invalidates routing's shared adoption at once", async () => {
   const directory = await mkdtemp(join(tmpdir(), "qm-routing-provenance-rpc-"))
   let routing: Awaited<ReturnType<typeof registerAgentRouting>> | undefined

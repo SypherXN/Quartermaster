@@ -271,7 +271,11 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
       ...plans, updatedAt: 111, reason: "cached status", failureCooldowns: [
         { providerID: "demo", until: 999, classification: "hidden" },
       ], sources: { demo: { sourceID: "codex", authenticated: true, checkedAt: 123, stale: false,
-        availability: "limited", nextAvailableAt: 456, windows: [{ name: "weekly", usedPercent: 82,
+        availability: "limited", nextAvailableAt: 456, bankedResets: [
+          { kind: "model", model: "m", count: 2, expiresAt: 99, spendable: true, token: secret },
+          { kind: "bogus", count: 1, expiresAt: null }, { kind: "weekly", count: 0, expiresAt: null },
+          { kind: "session", count: 1, expiresAt: "soon" }, { kind: "general", count: 1, expiresAt: null },
+        ], windows: [{ name: "weekly", usedPercent: 82,
           state: "rate-limited", resetsAt: 789, resetEstimated: true, token: secret }] } },
     } }))
     return response.end(JSON.stringify({ output: { status: "unavailable", reason: secret } }))
@@ -308,6 +312,10 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
   assert.deepEqual(dashboard.cooldowns, [{ providerID: "demo", until: 999 }])
   assert.equal(dashboard.report, null)
   assert.equal(dashboard.availability.sources.demo.windows[0].name, "weekly")
+  assert.deepEqual(dashboard.availability.sources.demo.bankedResets, [
+    { kind: "model", model: "m", count: 2, expiresAt: 99, spendable: true },
+    { kind: "general", count: 1, expiresAt: null },
+  ])
   assert.equal(JSON.stringify(dashboard).includes(secret), false)
 })
 

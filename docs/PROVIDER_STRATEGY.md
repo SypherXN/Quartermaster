@@ -53,6 +53,14 @@ and among equals prefers the one that has already consumed more.
 otherwise leave unused. It also costs nothing: the clocks are read from the
 cached `opencode-usage` snapshot, so ordering never polls a provider.
 
+**Banked resets (display only).** `opencode-usage` may publish an optional
+`bankedResets` list per source (`kind`, optional `model`, `count`, `expiresAt`,
+optional `spendable`). Quartermaster parses it leniently (invalid entries are
+dropped, at most 20 kept), passes it to the dashboard, and never uses it for
+routing or eligibility. Absent means unsupported or not yet checked; `[]` means
+checked, none banked. A non-empty list whose entries are all invalid is treated as
+unknown (absent), not `[]`.
+
 **Where it is weak**, and worth knowing before you rely on it:
 
 - With nested windows the soonest clock is nearly always the short one, so in
