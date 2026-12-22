@@ -399,6 +399,41 @@ test("Expanded model details distinguish a zero known subtotal from no price", a
   assert.match(renderModel(0), /Known subtotal — — —/)
 })
 
+test("Models table shows observed avg API cost per completed turn with range, coverage and mixed-model note", async () => {
+  const h = await dimsHarness()
+  const turnCost = (over = {}) => ({ basis: "observed-completed-turns-frozen-api-price", turns: 4, avgUsd: 0.125, minUsd: 0.03, maxUsd: 0.4,
+    pricedTurns: 3, unpricedTurns: 1, mixedModelTurns: 2, ...over })
+  const model = (value, extra = {}) => ({ dimension: "model", value, records: 3, observedTokens: 100 - value.length, ...extra })
+  h.eval(`currentReport = ${JSON.stringify({ dimensions: { items: [
+    model("p/full", { turnCost: turnCost() }),
+    model("p/one", { turnCost: turnCost({ turns: 1, pricedTurns: 1, unpricedTurns: 0, mixedModelTurns: 0, avgUsd: 0.004, minUsd: 0.004, maxUsd: 0.004 }) }),
+    model("p/nopx", { turnCost: turnCost({ turns: 2, pricedTurns: 0, unpricedTurns: 2, avgUsd: null, minUsd: null, maxUsd: null }) }),
+    model("p/zero", { turnCost: turnCost({ turns: 1, pricedTurns: 1, unpricedTurns: 0, mixedModelTurns: 0, avgUsd: 0, minUsd: 0, maxUsd: 0 }) }),
+    model("p/absent"),
+    model("p/bad", { turnCost: turnCost({ avgUsd: 5, maxUsd: 1 }) }),
+    model("p/basis", { turnCost: turnCost({ basis: "steps" }) }),
+  ] } })}; expandedModels.add("p/full"); paintModels()`)
+  const tree = collect(h.nodes.get("#models-table"))
+  const headers = tree.filter(n => n.attributes?.scope === "col").map(textOf)
+  assert.deepEqual(headers.slice(6, 9), ["API equiv.", "Avg API / turn", "Median effective output tok/s"])
+  const header = tree.find(n => n.attributes?.scope === "col" && textOf(n) === "Avg API / turn")
+  assert.match(header.attributes.title, /completed turn.*observed.*frozen.*Not billed.*not based on step counts/i)
+  const rows = Object.fromEntries(tree.filter(n => n.attributes?.class?.startsWith("project-row"))
+    .map(r => [textOf(r.children[0]).trim(), r.children[7]]))
+  assert.equal(textOf(rows["▾ p/full"]), "0.13 USD 0.03–0.40 · 3 of 4 priced · +2 mixed")
+  assert.match(rows["▾ p/full"].attributes.title, /1 turn had no recorded API price.*2 more completed turns also used other models/)
+  assert.equal(textOf(rows["▸ p/one"]), "<0.01 USD 1 turn", "single priced turn: no range, tiny value not shown as 0.00")
+  assert.equal(textOf(rows["▸ p/nopx"]), "— 0 of 2 priced · +2 mixed", "no priced turns → —, never 0 USD")
+  assert.equal(textOf(rows["▸ p/zero"]), "0.00 USD 1 turn", "measured zero stays 0.00")
+  for (const key of ["▸ p/absent", "▸ p/bad", "▸ p/basis"]) {
+    assert.equal(textOf(rows[key]), "—", `${key} renders unavailable`)
+    assert.match(rows[key].attributes.title, /Not reported for this model/)
+  }
+  const text = h.text("#models-table")
+  assert.match(text, /Avg API \/ turn · Average API-equivalent cost per completed turn/, "expanded row repeats the basis")
+  assert.match(text, /observed average over completed turns that used only this model.*not billed and not based on step counts/)
+})
+
 test("USD budget display distinguishes a known lower bound from unknown spend", async () => {
   const h = await dimsHarness()
   const renderBudget = (budget) => {

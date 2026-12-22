@@ -4,7 +4,7 @@ import { TokenLedger } from "./ledger.ts"
 import { StepModelClaims } from "./step-model.ts"
 import { projectTokenEvents } from "./types.ts"
 import type { TokenTelemetryRecord } from "./types.ts"
-import { TurnEventMatcher, TurnLedger } from "./turns.ts"
+import { TurnEventMatcher, TurnExecutionTracker, TurnLedger } from "./turns.ts"
 import { projectWindow, windowHasText, WindowLedger } from "./window.ts"
 
 type CollectorContext = Pick<Context, "event" | "storage"> & {
@@ -51,6 +51,7 @@ export async function consumeTokenEvents(
   turnLedger?: TurnLedger,
 ): Promise<void> {
   const turns = new TurnEventMatcher()
+  const turnTracker = turnLedger ? new TurnExecutionTracker() : undefined
   try {
     for await (const event of events) {
       if (signal.aborted) return
@@ -77,6 +78,14 @@ export async function consumeTokenEvents(
           console.warn("[quartermaster] turn ledger write failed")
         }
       }
+      const completedTurn = turnTracker?.observe(event, turn)
+      if (completedTurn && turnLedger) {
+        try {
+          await turnLedger.complete(completedTurn.sessionID, completedTurn.inboxID, completedTurn.completion)
+        } catch {
+          console.warn("[quartermaster] turn completion write failed")
+        }
+      }
       const compaction = projectCompactionEvent(event)
       if (compaction && compactionLedger) {
         let compactionProject: string | null = fallbackProjectID ?? null
@@ -93,7 +102,16 @@ export async function consumeTokenEvents(
         }
       }
       const candidate = projectTokenEvents([event])[0]
-      if (!candidate) continue
+      if (!candidate) {
+        if (turnTracker && typeof event === "object" && event !== null) {
+          const raw = event as { type?: unknown; data?: { sessionID?: unknown } }
+          if ((raw.type === "session.step.ended" || raw.type === "session.step.failed") &&
+            typeof raw.data?.sessionID === "string" && raw.data.sessionID.length > 0) {
+            turnTracker.markStepLost(raw.data.sessionID)
+          }
+        }
+        continue
+      }
 
       // Every row is bound to a project: when the host has not resolved one for the
       // session yet, this instance's own project is the correct owner.
@@ -159,7 +177,10 @@ export async function consumeTokenEvents(
         agentID,
         ...(model ? { model: { providerID: model.providerID, modelID: model.modelID, ...(model.variant === null ? {} : { variant: model.variant }) } } : {}),
       }))[0]
-      if (!record) continue
+      if (!record) {
+        turnTracker?.markStepLost(candidate.hostSessionID)
+        continue
+      }
       if (claim.performance) record.performance = claim.performance
       try {
         await ledger.ingest(record)
@@ -169,8 +190,14 @@ export async function consumeTokenEvents(
           await ledger.ingest(record)
         } catch {
           console.warn("[quartermaster] token ledger write failed")
+          turnTracker?.markStepLost(record.hostSessionID)
           continue
         }
+      }
+      if (turnTracker) {
+        const persisted = await ledger.get(record.hostEventID).catch(() => undefined)
+        if (persisted) turnTracker.recordStep(persisted)
+        else turnTracker.markStepLost(record.hostSessionID)
       }
       try {
         onPersist?.(record)

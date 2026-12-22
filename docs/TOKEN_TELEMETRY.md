@@ -176,6 +176,81 @@ Values above 16,777,216 ms or 167,772.16 tok/s (after converting to hundredths)
 have no sample. Positive rates that round below one hundredth use the first
 positive bucket.
 
+## Observed turn cost
+
+`src/telemetry/turns.ts` and `src/telemetry/collector.ts` observe clean,
+single-delivery completed user turns from the live host event stream and attach
+an optional `completion` object (`completedAt`, sorted distinct `models[]`,
+`steps`, `fullyPriced`, `apiCostUSD`, `hasUnknownModel`) once to the matching
+`TurnRecord` on `session.execution.succeeded`. This is an observed-sample
+metric, never estimated from step counts or high-water prompt counts. When
+reading persisted `TurnRecord`s, a malformed `completion` is dropped while
+preserving the underlying delivered turn.
+
+Qualification is fail-closed per session execution (bounded to 2,000 active and
+pending sessions in memory):
+
+- Requires an observed `session.execution.started`, exactly one matched `"user"`
+  `session.inbox.delivered` (accepting either `execution.started -> delivered`
+  or `delivered -> execution.started` ordering, ignoring idempotent redelivery
+  of the same `inboxID`), at least one persisted terminal step, zero
+  outstanding `session.step.started` starts, and `session.execution.succeeded`.
+- Taints an active or pending execution (producing no completion on
+  `session.execution.succeeded`) on any second or mid-turn delivery (including
+  `steer` deliveries), unmatched or non-user deliveries (`synthetic`,
+  `compaction`, `move`, or unseen/evicted enqueues), missing
+  `assistantMessageID` on `session.step.started`, failed token-ledger writes,
+  or tombstoned/missing post-ingest `TokenLedger.get` reads (`markStepLost`).
+- Drops execution state without producing a completion on
+  `session.execution.failed`, `session.execution.interrupted`,
+  `session.deleted`, LRU eviction past the 2,000-session in-memory cap,
+  mid-flight subscribes (steps without an observed `session.execution.started`),
+  or plugin restarts. Each distinct `session.step.started` (deduplicated by
+  event ID) increments a per-`assistantMessageID` outstanding-start counter,
+  and each distinct persisted terminal step (`recordStep`, deduplicated by
+  `hostEventID`) decrements it; any remaining non-zero count at
+  `session.execution.succeeded` rejects the turn.
+- Tool loops and retried steps within the same session execution sum every
+  persisted terminal step (`session.step.ended` and `session.step.failed`),
+  deduplicated by `hostEventID`, using each step's frozen `apiPrice` snapshot
+  via `frozenApiCost` (`input`, `output`, `cacheRead`, and `cacheWrite`;
+  `reasoning` has no catalog rate and is not priced separately, and host
+  `session.compaction.ended` events live in the separate compaction ledger
+  rather than as token step records). Child sessions (`parentSessionID !== null`)
+  run under distinct `sessionID`s and are tracked independently on their own
+  `TurnRecord`s; their steps never roll into a parent turn's cost.
+- A turn is `fullyPriced: true` only when every step has an attributed
+  `providerID/modelID` and a complete frozen API price with no unpriced,
+  partial, missing-usage, or unpriced-cache records. Otherwise `fullyPriced` is
+  `false` and `apiCostUSD` is `null`.
+
+Named host model rows (`report.dimensions.items`, `dimension: "model"`) expose
+`turnCost` aggregated over **root turns only** (`parentSessionID === null`),
+filtered by non-excluded projects and `inRange(completion.completedAt, query)`
+(inclusive window on `completion.completedAt`, not `deliveredAt`). Child-session
+turns are excluded from `turnCost`, and a root turn's cost excludes any
+spawned subagent/child-session cost:
+
+- `basis`: `"observed-completed-turns-frozen-api-price"`
+- `turns`: confirmed single-model completed root turns attributed to this model
+  (`pricedTurns + unpricedTurns`)
+- `avgUsd`, `minUsd`, `maxUsd`: mean, min, and max frozen API-equivalent USD
+  across `pricedTurns` (`null` when `pricedTurns === 0`)
+- `pricedTurns`: single-model completed root turns whose steps were all fully
+  priced
+- `unpricedTurns`: single-model completed root turns excluded from
+  `avgUsd`/`minUsd`/`maxUsd` because at least one step was unpriced, partial,
+  missing usage, or had unpriced cache tokens
+- `mixedModelTurns`: completed root turns spanning more than one model (or
+  combining this model with an unattributed-model step, `hasUnknownModel: true`)
+  that included this model; counted on each participating named model and
+  excluded from `turns` and `avgUsd`/`minUsd`/`maxUsd`
+
+Provider rows and unattributed (`value: null`) model rows omit `turnCost`.
+Turns are retained in `TurnLedger` for 90 days and up to 10,000 per project and
+are never folded into lifetime rollups, so both all-time and windowed
+`turnCost` samples are bounded by that retention window and cap.
+
 ## Provider error observations
 
 `src/telemetry/errors.ts` observes OpenCode's V2 [`session.retry` hook](https://opencode.ai/v2/docs/build/plugins/effect)

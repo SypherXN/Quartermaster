@@ -694,6 +694,15 @@ export class TokenLedger {
     })
   }
 
+  /** Read one raw record by hostEventID without pruning or recovery. */
+  async get(hostEventID: string): Promise<TokenTelemetryRecord | undefined> {
+    if (typeof hostEventID !== "string" || hostEventID.length === 0) return undefined
+    return this.serialize(async () => {
+      const record = asRecord(await this.storage.get(keyFor(hostEventID)))
+      return record && record.hostEventID === hostEventID ? record : undefined
+    })
+  }
+
   async list(query: TokenLedgerQuery = {}): Promise<TokenTelemetryRecord[]> {
     const limit = Math.max(1, Math.floor(query.limit ?? Infinity))
     return this.serialize(async () => {

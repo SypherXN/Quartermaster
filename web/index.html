@@ -163,7 +163,7 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .editor-intro{margin-bottom:24px}
 .editor-intro p{max-width:850px}
 .editor-section{padding:24px 0;border-top:1px solid var(--line)}
-.editor-section>label{font:700 21px/1.3 Georgia,serif;letter-spacing:-.4px}
+.editor-section>label,.editor-section>summary>strong{font:700 21px/1.3 Georgia,serif;letter-spacing:-.4px}
 .editor-actions{display:flex;flex-wrap:wrap;gap:8px;padding:20px 0 0}
 .tab-strip{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
 .tab{display:inline-flex;align-items:center;padding:9px 15px;background:transparent;border:1px solid var(--line);border-radius:var(--radius);box-shadow:none;color:var(--muted);font:11px/1.5 var(--mono);letter-spacing:1.4px;text-transform:uppercase}
@@ -212,6 +212,7 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .ledger td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle}
 .ledger .num{text-align:right;font-family:var(--mono)}
 .ledger th.num{text-align:right}
+.ledger .cell-sub{display:block;margin-top:2px;font-size:11px;color:var(--muted);white-space:nowrap}
 .project-row{cursor:pointer}
 .project-row:hover td{background:rgba(0,0,0,.025)}
 .project-row .caret{display:inline-block;width:14px;color:var(--muted)}
@@ -296,10 +297,10 @@ summary:focus-visible{border-radius:1px}
 .editor-actions{margin-bottom:24px}
 .panel a{color:var(--green)}
 
-details.plan>summary,summary.panel-head{position:relative;padding-right:20px;list-style:none}
-details.plan>summary::-webkit-details-marker,summary.panel-head::-webkit-details-marker{display:none}
-details.plan>summary::after,summary.panel-head::after{content:'+';position:absolute;right:0;top:0;color:var(--muted);font:20px var(--mono)}
-details.plan[open]>summary::after,details[open]>summary.panel-head::after{content:'−'}
+details.plan>summary,summary.panel-head,details.category-section>summary{position:relative;padding-right:20px;list-style:none}
+details.plan>summary::-webkit-details-marker,summary.panel-head::-webkit-details-marker,details.category-section>summary::-webkit-details-marker{display:none}
+details.plan>summary::after,summary.panel-head::after,details.category-section>summary::after{content:'+';position:absolute;right:0;top:0;color:var(--muted);font:20px var(--mono)}
+details.plan[open]>summary::after,details[open]>summary.panel-head::after,details.category-section[open]>summary::after{content:'−'}
 details.plan>summary>strong{font:700 21px Georgia,serif}
 details.plan>summary>span:not(.chain){font-size:12px;color:var(--muted)}
 details.plan>summary .chain{display:block;margin:7px 0 0}
@@ -557,7 +558,7 @@ details.plan[open]>summary{margin-bottom:18px}
    </div>
    <div class="tab-panel" id="routing-panel-categories" role="tabpanel" aria-labelledby="routing-tab-categories" tabindex="-1" hidden>
      <fieldset id="category-fields" style="border:0;padding:0;margin:0;min-width:0">
-    <div class="editor-section"><label for="categories">Categories</label><p class="hint">@name in a plan refers to a category, so editing that category updates every plan that references it. Reset soonest orders a category at request time by the provider window that resets first, breaking ties by used quota and then by the provider path. Balanced pace orders by remaining room per minute of the tightest window. In order leaves the chain exactly as written — the right pick when several models share one provider bucket and you want them tried in your own sequence.</p><div id="categories"></div></div>
+    <details open class="editor-section category-section"><summary><strong>Categories</strong></summary><p class="hint">@name in a plan refers to a category, so editing that category updates every plan that references it. Reset soonest orders a category at request time by the provider window that resets first, breaking ties by used quota and then by the provider path. Balanced pace orders by remaining room per minute of the tightest window. In order leaves the chain exactly as written — the right pick when several models share one provider bucket and you want them tried in your own sequence.</p><div id="categories"></div></details>
      <div class="editor-actions"><button id="apply-routing" class="primary apply-changes" type="button" disabled>Apply changes</button></div>
      <p id="routing-apply-status" class="status-line apply-status" role="status" aria-live="polite">Edits stay in this browser draft until Apply changes saves the winning settings file.</p>
      </fieldset>
@@ -693,10 +694,10 @@ function paintOverview(){
       stat('Observed tokens',report?number(total):'—',`All token classes · ${RANGES[activeRange].label}`),
       stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'))
     if(!rows.length){mount('#models-table',empty('No model data yet.','Refresh the workspace to read the ledger.'));return}
-     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Median effective output tok/s','num'],['Median time to first output','num']]
+     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Avg API / turn','num',TURN_COST_TITLE],['Median effective output tok/s','num'],['Median time to first output','num']]
     const body=rows.flatMap(item=>{
       const key=String(item.value), name=modelLabel(item), open=expandedModels.has(key)
-      const perf=item.performance
+      const perf=item.performance, turn=turnCostCell(item)
       const metric=(value,count,unit)=>known(value)&&value>=0&&known(count)&&count>0?`${value.toLocaleString(undefined,{maximumFractionDigits:2})} ${unit}`:'—'
       const toggle=()=>{if(expandedModels.has(key))expandedModels.delete(key);else expandedModels.add(key);paintModels()}
       const line=h('tr',{class:'project-row'+(open?' row-open':''),tabindex:'0',role:'button','aria-expanded':String(open),onclick:toggle,onkeydown:event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle()}}},
@@ -707,6 +708,7 @@ function paintOverview(){
         h('td',{class:'num',text:known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'}),
         h('td',{class:'num',text:typeof item.hostCostUSD==='number'?`${item.hostCostUSD.toFixed(2)} USD`:'—'}),
         h('td',{class:'num',text:apiCostText(item)}),
+        h('td',{class:'num',title:turn.title},h('span',{text:turn.text}),...(turn.sub?[h('span',{class:'cell-sub',text:turn.sub})]:[])),
         h('td',{class:'num',text:metric(perf?.medianOutputTokensPerSecond,perf?.outputTokensPerSecondSamples,'tok/s')}),
          h('td',{class:'num',text:metric(perf?.medianObservedTtftMs,perf?.observedTtftSamples,'ms')}))
       if(!open)return [line]
@@ -736,11 +738,11 @@ function paintOverview(){
               h('td',{class:'num',text:key&&costs?money(costs[key]):'—'}))),
             h('tr',{},h('td',{text:'Known subtotal'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:priced})))),
         h('p',{class:'hint',text:notes.join(' ')}))
-       return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[])))]
+       return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),...(turnCostOf(item)?[h('p',{class:'hint',text:`Avg API / turn · ${turn.title}`})]:[])))]
     })
     mount('#models-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
-       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first. Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost.`}),
-      h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),
+       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first. Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost. Avg API / turn is the observed average over completed turns that used only this model, at the same frozen API prices, with the min–max range below; it is not billed and not based on step counts.`}),
+      h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,text:label,...(title?{title}:{})})))),
       h('tbody',{},...body))))
     const attention=document.querySelector('#models-attention')
     if(attention)attention.textContent=`Showing ${number(rows.length)} of ${number(all.length)} provider/model combinations across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknown>0?` ${number(unknown)} tokens have no recorded model and are not listed.`:''} Rows are recorded per step, so one session can appear under several models. ${coverageNote()}`
@@ -1287,6 +1289,36 @@ function apiCostText(item){
   const api=apiCostOf(item)
   if(!api||!(api.priced>0)||api.total===undefined)return '—' // zero priced work stays unavailable, not 0 USD
   return `${api.total.toFixed(2)} USD`
+}
+// Observed average API-equivalent cost per completed single-model turn. Accept only
+// the backend shape; anything else renders as unavailable, never as 0 USD.
+const TURN_COST_BASIS='observed-completed-turns-frozen-api-price'
+const TURN_COST_TITLE='Average API-equivalent cost per completed turn, from observed turns that used only this model, priced at the API price frozen on each step. Not billed, not the host cost, and not based on step counts. Turns without a price are left out of the average; turns that used several models are counted separately and left out.'
+function turnCostOf(item){
+  const tc=item?.turnCost
+  if(!tc||typeof tc!=='object'||tc.basis!==TURN_COST_BASIS)return undefined
+  const count=value=>Number.isSafeInteger(value)&&value>=0
+  if(![tc.turns,tc.pricedTurns,tc.unpricedTurns,tc.mixedModelTurns].every(count)||tc.turns!==tc.pricedTurns+tc.unpricedTurns)return undefined
+  const usd=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0
+  if(tc.pricedTurns>0){
+    if(!usd(tc.avgUsd)||!usd(tc.minUsd)||!usd(tc.maxUsd)||tc.minUsd>tc.avgUsd||tc.avgUsd>tc.maxUsd)return undefined
+  }else if(tc.avgUsd!==null||tc.minUsd!==null||tc.maxUsd!==null)return undefined
+  return tc
+}
+const turnUsd=value=>value>0&&value<0.01?'<0.01':value.toFixed(2)
+function turnCostCell(item){
+  const tc=turnCostOf(item)
+  if(!tc)return {text:'—',sub:'',title:`${TURN_COST_TITLE} Not reported for this model.`}
+  const subs=[], notes=[]
+  if(tc.pricedTurns>0){
+    if(tc.pricedTurns>1)subs.push(`${turnUsd(tc.minUsd)}–${turnUsd(tc.maxUsd)}`)
+    notes.push(`Range ${turnUsd(tc.minUsd)}–${turnUsd(tc.maxUsd)} USD over ${number(tc.pricedTurns)} priced turn${tc.pricedTurns===1?'':'s'}.`)
+  }
+  subs.push(tc.unpricedTurns>0?`${number(tc.pricedTurns)} of ${number(tc.turns)} priced`:`${number(tc.turns)} turn${tc.turns===1?'':'s'}`)
+  if(tc.unpricedTurns>0)notes.push(`${number(tc.unpricedTurns)} turn${tc.unpricedTurns===1?'':'s'} had no recorded API price and ${tc.unpricedTurns===1?'is':'are'} left out.`)
+  if(tc.mixedModelTurns>0){subs.push(`+${number(tc.mixedModelTurns)} mixed`);notes.push(`${number(tc.mixedModelTurns)} more completed turn${tc.mixedModelTurns===1?'':'s'} also used other models and ${tc.mixedModelTurns===1?'is':'are'} not in these figures.`)}
+  if(tc.turns===0)notes.push('No completed single-model turns in this range.')
+  return {text:tc.pricedTurns>0?`${turnUsd(tc.avgUsd)} USD`:'—',sub:subs.join(' · '),title:[TURN_COST_TITLE,...notes].join(' ')}
 }
 function apiCostCoverage(item){
   const api=apiCostOf(item)

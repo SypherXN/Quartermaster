@@ -554,3 +554,188 @@ test("an interruption drops open steps and a stale terminal cannot clear the nex
   assert.deepEqual(rows["next-end"].performance?.histogram.observedTtftMs, { 10: 1 })
   assert.deepEqual(rows["next-end"].performance?.histogram.outputTokensPerSecond, { 6144: 1 })
 })
+
+test("collector attaches frozen API-equivalent turn completion across tool loops, retries, child sessions, mixed models, and excludes steered/interrupted/lost turns", async () => {
+  const storage = new MemoryStorage()
+  const now = () => E + 1_000
+  const prices = new Map([
+    ["openai/gpt-5", [{ tierSize: null, input: 2, output: 10, cacheRead: 0.5, cacheWrite: 1, cacheReadKnown: true, cacheWriteKnown: true }]],
+    ["anthropic/claude", [{ tierSize: null, input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, cacheReadKnown: true, cacheWriteKnown: true }]],
+  ])
+  const tokenLedger = new TokenLedger(storage, {
+    now,
+    apiPrice: async (providerID, modelID) => prices.get(`${providerID}/${modelID}`),
+  })
+  const turnLedger = new TurnLedger(storage, now)
+  const ctx = {
+    event: {} as never,
+    storage,
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) =>
+        (sessionID === "child"
+          ? { projectID: "project-a", parentID: "root", agent: "explorer" }
+          : { projectID: "project-a", agent: "build" }) as never,
+      context: async () => [] as never,
+    },
+  }
+  const enq = (sessionID: string, inboxID: string) =>
+    ({ id: `e-${inboxID}`, type: "session.inbox.enqueued", created: E + 1, data: { sessionID, inboxID, item: { type: "user", delivery: "steer", payload: { text: "secret" } } } })
+  const del = (sessionID: string, inboxID: string, at: number) =>
+    ({ id: `d-${inboxID}`, type: "session.inbox.delivered", created: at, data: { sessionID, inboxID } })
+  const exStart = (id: string, sessionID: string, at: number) =>
+    ({ id, type: "session.execution.started", created: at, data: { sessionID } })
+  const exOk = (id: string, sessionID: string, at: number) =>
+    ({ id, type: "session.execution.succeeded", created: at, data: { sessionID } })
+  const stStart = (id: string, sessionID: string, msg: string, providerID: string, modelID: string, at: number) =>
+    ({ id, type: "session.step.started", created: at, data: { sessionID, assistantMessageID: msg, model: { providerID, id: modelID }, started: at } })
+  const stEnd = (id: string, sessionID: string, msg: string, tokens: Record<string, unknown>, at: number) =>
+    ({ id, type: "session.step.ended", created: at, data: { sessionID, assistantMessageID: msg, finish: "stop", tokens } })
+  const stFail = (id: string, sessionID: string, msg: string, tokens: Record<string, unknown> | undefined, at: number) =>
+    ({ id, type: "session.step.failed", created: at, data: { sessionID, assistantMessageID: msg, ...(tokens === undefined ? {} : { tokens }) } })
+
+  await consumeTokenEvents(ctx, tokenLedger, events([
+    // 1. Root turn with tool loop (2 steps) + interleaved child turn on another model.
+    exStart("ex-r1", "root", E + 10),
+    enq("root", "r1"), del("root", "r1", E + 11),
+    stStart("ss-r1a", "root", "m1", "openai", "gpt-5", E + 12),
+    stEnd("se-r1a", "root", "m1", { input: 500_000, output: 100_000, reasoning: 0, cache: { read: 0, write: 0 } }, E + 13), // $1 + $1 = $2
+    // Child executes cleanly during root's tool call (delivered -> execution.started order).
+    enq("child", "c1"), del("child", "c1", E + 14),
+    exStart("ex-c1", "child", E + 15),
+    stStart("ss-c1", "child", "cm1", "anthropic", "claude", E + 16),
+    stEnd("se-c1", "child", "cm1", { input: 1_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 17), // $3
+    exOk("ex-c1-ok", "child", E + 18),
+    stStart("ss-r1b", "root", "m2", "openai", "gpt-5", E + 19),
+    stEnd("se-r1b", "root", "m2", { input: 500_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 20), // $1
+    exOk("ex-r1-ok", "root", E + 21),
+
+    // 2. Retry with missing usage on failed step -> completed, unpriced.
+    exStart("ex-r2", "root", E + 30),
+    enq("root", "r2"), del("root", "r2", E + 31),
+    stStart("ss-r2a", "root", "m3", "openai", "gpt-5", E + 32),
+    stFail("sf-r2a", "root", "m3", undefined, E + 33),
+    stStart("ss-r2b", "root", "m3", "openai", "gpt-5", E + 34),
+    stEnd("se-r2b", "root", "m3", { input: 500_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 35),
+    exOk("ex-r2-ok", "root", E + 36),
+
+    // 3. Mixed-model turn -> records both sorted models.
+    exStart("ex-r3", "root", E + 40),
+    enq("root", "r3"), del("root", "r3", E + 41),
+    stStart("ss-r3a", "root", "m4", "openai", "gpt-5", E + 42),
+    stEnd("se-r3a", "root", "m4", { input: 500_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 43), // $1
+    stStart("ss-r3b", "root", "m5", "anthropic", "claude", E + 44),
+    stEnd("se-r3b", "root", "m5", { input: 1_000_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 45), // $3
+    exOk("ex-r3-ok", "root", E + 46),
+
+    // 4. Mid-turn steer -> no completion persisted.
+    exStart("ex-r4", "root", E + 50),
+    enq("root", "r4a"), del("root", "r4a", E + 51),
+    stStart("ss-r4", "root", "m6", "openai", "gpt-5", E + 52),
+    stEnd("se-r4", "root", "m6", { input: 100_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 53),
+    enq("root", "r4b"), del("root", "r4b", E + 54),
+    exOk("ex-r4-ok", "root", E + 55),
+
+    // 5. Interrupted execution -> no completion persisted.
+    exStart("ex-r5", "root", E + 60),
+    enq("root", "r5"), del("root", "r5", E + 61),
+    stStart("ss-r5", "root", "m7", "openai", "gpt-5", E + 62),
+    stEnd("se-r5", "root", "m7", { input: 100_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, E + 63),
+    { id: "ex-r5-int", type: "session.execution.interrupted", created: E + 64, data: { sessionID: "root", reason: "user" } },
+  ]), new AbortController().signal, undefined, undefined, undefined, undefined, "project-a", undefined, turnLedger)
+
+  const persistedStep = await tokenLedger.get("se-r1a")
+  assert.equal(persistedStep?.apiPrice?.source, "catalog")
+  assert.equal(await tokenLedger.get("nonexistent"), undefined)
+
+  const byInbox = new Map((await turnLedger.list()).map((row) => [row.inboxID, row]))
+  assert.deepEqual(byInbox.get("r1")?.completion, {
+    completedAt: E + 21, models: ["openai/gpt-5"], steps: 2, fullyPriced: true, apiCostUSD: 3, hasUnknownModel: false,
+  })
+  assert.deepEqual(byInbox.get("c1")?.completion, {
+    completedAt: E + 18, models: ["anthropic/claude"], steps: 1, fullyPriced: true, apiCostUSD: 3, hasUnknownModel: false,
+  })
+  assert.deepEqual(byInbox.get("r2")?.completion, {
+    completedAt: E + 36, models: ["openai/gpt-5"], steps: 2, fullyPriced: false, apiCostUSD: null, hasUnknownModel: false,
+  })
+  assert.deepEqual(byInbox.get("r3")?.completion, {
+    completedAt: E + 46, models: ["anthropic/claude", "openai/gpt-5"], steps: 2, fullyPriced: true, apiCostUSD: 4, hasUnknownModel: false,
+  })
+  assert.equal(byInbox.get("r4a")?.completion, undefined)
+  assert.equal(byInbox.get("r4b")?.completion, undefined)
+  assert.equal(byInbox.get("r5")?.completion, undefined)
+})
+
+test("collector drops turn completion when token-ledger ingest throws twice or a step is tombstoned", async () => {
+  const backing = new MemoryStorage()
+  let failedStepWrites = 0
+  const storage: StorageDomain = {
+    get: (key) => backing.get(key),
+    set: async (key, value) => {
+      if (key.startsWith("quartermaster:telemetry:v1:") && key.includes("se-write-fail")) {
+        failedStepWrites += 1
+        throw new Error("simulated kv failure")
+      }
+      return backing.set(key, value)
+    },
+    remove: (key) => backing.remove(key),
+    scan: (args) => backing.scan(args),
+  }
+  // Pre-seed a folded-step tombstone so TokenLedger.ingest no-ops and TokenLedger.get returns undefined.
+  await backing.set(
+    `quartermaster:telemetry:tombstone:v1:${encodeURIComponent("se-tombstoned")}`,
+    { version: 1, foldedAt: E } as unknown as Schema.Json,
+  )
+
+  const now = () => E + 1_000
+  const prices = new Map([
+    ["openai/gpt-5", [{ tierSize: null, input: 2, output: 10, cacheRead: 0.5, cacheWrite: 1, cacheReadKnown: true, cacheWriteKnown: true }]],
+  ])
+  const tokenLedger = new TokenLedger(storage, {
+    now,
+    apiPrice: async (providerID, modelID) => prices.get(`${providerID}/${modelID}`),
+  })
+  const turnLedger = new TurnLedger(storage, now)
+  const ctx = {
+    event: {} as never,
+    storage,
+    session: {
+      get: async () => ({ projectID: "project-a", agent: "build" }) as never,
+      context: async () => [] as never,
+    },
+  }
+  const tokens = { input: 500_000, output: 100_000, reasoning: 0, cache: { read: 0, write: 0 } }
+
+  await consumeTokenEvents(ctx, tokenLedger, events([
+    // Turn 1: step 1 persists, step 2 throws twice on token-ledger write -> markStepLost -> no completion.
+    { id: "ex-wf", type: "session.execution.started", created: E + 10, data: { sessionID: "s-wf" } },
+    { id: "e-wf", type: "session.inbox.enqueued", created: E + 10, data: { sessionID: "s-wf", inboxID: "wf1", item: { type: "user", delivery: "steer", payload: { text: "hi" } } } },
+    { id: "d-wf", type: "session.inbox.delivered", created: E + 11, data: { sessionID: "s-wf", inboxID: "wf1" } },
+    { id: "ss-wf1", type: "session.step.started", created: E + 12, data: { sessionID: "s-wf", assistantMessageID: "m1", model: { providerID: "openai", id: "gpt-5" }, started: E + 12 } },
+    { id: "se-wf1", type: "session.step.ended", created: E + 13, data: { sessionID: "s-wf", assistantMessageID: "m1", finish: "tool-calls", tokens } },
+    { id: "ss-wf2", type: "session.step.started", created: E + 14, data: { sessionID: "s-wf", assistantMessageID: "m2", model: { providerID: "openai", id: "gpt-5" }, started: E + 14 } },
+    { id: "se-write-fail", type: "session.step.ended", created: E + 15, data: { sessionID: "s-wf", assistantMessageID: "m2", finish: "stop", tokens } },
+    { id: "ex-wf-ok", type: "session.execution.succeeded", created: E + 16, data: { sessionID: "s-wf" } },
+
+    // Turn 2: step 1 persists, step 2 hits tombstone -> ledger.get returns undefined -> markStepLost -> no completion.
+    { id: "ex-tb", type: "session.execution.started", created: E + 20, data: { sessionID: "s-tb" } },
+    { id: "e-tb", type: "session.inbox.enqueued", created: E + 20, data: { sessionID: "s-tb", inboxID: "tb1", item: { type: "user", delivery: "steer", payload: { text: "hi" } } } },
+    { id: "d-tb", type: "session.inbox.delivered", created: E + 21, data: { sessionID: "s-tb", inboxID: "tb1" } },
+    { id: "ss-tb1", type: "session.step.started", created: E + 22, data: { sessionID: "s-tb", assistantMessageID: "m3", model: { providerID: "openai", id: "gpt-5" }, started: E + 22 } },
+    { id: "se-tb1", type: "session.step.ended", created: E + 23, data: { sessionID: "s-tb", assistantMessageID: "m3", finish: "tool-calls", tokens } },
+    { id: "ss-tb2", type: "session.step.started", created: E + 24, data: { sessionID: "s-tb", assistantMessageID: "m4", model: { providerID: "openai", id: "gpt-5" }, started: E + 24 } },
+    { id: "se-tombstoned", type: "session.step.ended", created: E + 25, data: { sessionID: "s-tb", assistantMessageID: "m4", finish: "stop", tokens } },
+    { id: "ex-tb-ok", type: "session.execution.succeeded", created: E + 26, data: { sessionID: "s-tb" } },
+  ]), new AbortController().signal, undefined, undefined, undefined, undefined, "project-a", undefined, turnLedger)
+
+  assert.equal(failedStepWrites, 2, "token ledger ingest retried once before failing")
+  assert.equal(await tokenLedger.get("se-write-fail"), undefined)
+  assert.equal(await tokenLedger.get("se-tombstoned"), undefined)
+  assert.ok(await tokenLedger.get("se-wf1"))
+  assert.ok(await tokenLedger.get("se-tb1"))
+
+  const byInbox = new Map((await turnLedger.list()).map((row) => [row.inboxID, row]))
+  assert.ok(byInbox.get("wf1"), "delivered turn row is still persisted")
+  assert.equal(byInbox.get("wf1")?.completion, undefined, "ingest-throws-twice taints execution")
+  assert.ok(byInbox.get("tb1"), "delivered turn row is still persisted")
+  assert.equal(byInbox.get("tb1")?.completion, undefined, "tombstoned step taints execution")
+})

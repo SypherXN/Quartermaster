@@ -842,3 +842,112 @@ test("a daily count from before slices stays in the headline, and a sliced call 
   assert.equal(page.directUsage.dimensions.items[0]?.records, 1)
   assert.equal(page.directUsage.dimensions.items[0]?.cacheHitRate, 2 / 5)
 })
+
+test("model rows expose observed completed turnCost with mixed, unpriced, range, and project exclusions", async () => {
+  const step = (id: string, providerID: string | null, modelID: string | null, at: number, projectID = "project-a"): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", hostEventID: id, sourceEvent: "session.step.ended",
+    hostSessionID: "s1", hostMessageID: `m-${id}`, hostProjectID: projectID,
+    parentSessionID: null, hostAgentID: "build", providerID, modelID, variant: null,
+    completedAt: at, counts: { input: 10, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false,
+  })
+  const completedTurn = (
+    inboxID: string,
+    completedAt: number,
+    completion: NonNullable<TurnRecord["completion"]>,
+    projectID: string | null = "project-a",
+    parentSessionID: string | null = null,
+    sessionID = parentSessionID ? "child-s1" : "s1",
+  ): TurnRecord => ({
+    sessionID, inboxID, parentSessionID, projectID, agentID: "build", deliveredAt: completedAt - 5, completion,
+  })
+  const records = [
+    step("a1", "openai", "gpt-5", 150),
+    step("b1", "anthropic", "claude", 150),
+    step("c1", "google", "gemini", 150),
+    step("u1", null, null, 150),
+  ]
+  const turns: TurnRecord[] = [
+    // Priced single-model root turns for openai/gpt-5 in range: $0.10 and $0.30 -> avg 0.20, min 0.10, max 0.30.
+    completedTurn("t1", 120, { completedAt: 120, models: ["openai/gpt-5"], steps: 2, fullyPriced: true, apiCostUSD: 0.1, hasUnknownModel: false }),
+    completedTurn("t2", 180, { completedAt: 180, models: ["openai/gpt-5"], steps: 3, fullyPriced: true, apiCostUSD: 0.3, hasUnknownModel: false }),
+    // Child-session turn on the same model -> excluded from turnCost (root turns only).
+    completedTurn("t-child", 170, { completedAt: 170, models: ["openai/gpt-5"], steps: 1, fullyPriced: true, apiCostUSD: 50, hasUnknownModel: false }, "project-a", "s1"),
+    // Unpriced single-model root turn for openai/gpt-5 -> counts in unpricedTurns & turns, excluded from avg/min/max.
+    completedTurn("t3", 190, { completedAt: 190, models: ["openai/gpt-5"], steps: 2, fullyPriced: false, apiCostUSD: null, hasUnknownModel: false }),
+    // Mixed-model root turn spanning openai/gpt-5 and anthropic/claude -> mixedModelTurns on both, excluded from turns/avg/min/max.
+    completedTurn("t4", 195, { completedAt: 195, models: ["anthropic/claude", "openai/gpt-5"], steps: 2, fullyPriced: true, apiCostUSD: 5, hasUnknownModel: false }),
+    // Root turn with one named model + one unknown-model step -> excluded from turns, counted in mixedModelTurns.
+    completedTurn("t-unk", 196, { completedAt: 196, models: ["openai/gpt-5"], steps: 2, fullyPriced: false, apiCostUSD: null, hasUnknownModel: true }),
+    // Out-of-range completed turn (before since=100 and after until=200) -> excluded when ranged.
+    completedTurn("t5", 50, { completedAt: 50, models: ["openai/gpt-5"], steps: 1, fullyPriced: true, apiCostUSD: 9, hasUnknownModel: false }),
+    completedTurn("t6", 250, { completedAt: 250, models: ["openai/gpt-5"], steps: 1, fullyPriced: true, apiCostUSD: 9, hasUnknownModel: false }),
+    // Excluded project turn -> excluded always.
+    completedTurn("t7", 150, { completedAt: 150, models: ["openai/gpt-5"], steps: 1, fullyPriced: true, apiCostUSD: 99, hasUnknownModel: false }, "project-x"),
+    // Turn for a model with no usage rows -> must not invent an empty 0-record model row.
+    completedTurn("t8", 160, { completedAt: 160, models: ["orphan/model"], steps: 1, fullyPriced: true, apiCostUSD: 1, hasUnknownModel: false }),
+    // Delivered but uncompleted turn -> ignored.
+    { sessionID: "s1", inboxID: "t9", parentSessionID: null, projectID: "project-a", agentID: "build", deliveredAt: 155 },
+  ]
+
+  const run = (since?: number, until?: number) => buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => records, listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    turnLedger: { list: async () => turns },
+    budgets: [], tokenRates: [], now: () => 300,
+  }, { ...(since === undefined ? {} : { since }), ...(until === undefined ? {} : { until }), limit: 50, offset: 0 }, false, {
+    names: new Map(), merge: new Map(), exclude: new Set(["project-x"]), known: new Set(), fallback: null,
+  })
+
+  const ranged = await run(100, 200)
+  const byModel = new Map(
+    ranged.dimensions.items.filter((item) => item.dimension === "model").map((item) => [item.value, item]),
+  )
+  assert.equal(byModel.has("orphan/model"), false, "never invents empty 0-record model rows")
+  assert.equal(byModel.get(null)?.turnCost, undefined, "unattributed model row omits turnCost")
+  for (const row of ranged.dimensions.items.filter((item) => item.dimension === "provider")) {
+    assert.equal(row.turnCost, undefined, "provider rows omit turnCost")
+  }
+  const gpt5 = byModel.get("openai/gpt-5")?.turnCost
+  assert.ok(gpt5)
+  assert.equal(gpt5.basis, "observed-completed-turns-frozen-api-price")
+  assert.equal(gpt5.turns, 3)
+  assert.equal(gpt5.pricedTurns, 2)
+  assert.equal(gpt5.unpricedTurns, 1)
+  assert.equal(gpt5.mixedModelTurns, 2)
+  assert.ok(Math.abs((gpt5.avgUsd ?? 0) - 0.2) < 1e-12)
+  assert.equal(gpt5.minUsd, 0.1)
+  assert.equal(gpt5.maxUsd, 0.3)
+
+  assert.deepEqual(byModel.get("anthropic/claude")?.turnCost, {
+    basis: "observed-completed-turns-frozen-api-price",
+    turns: 0,
+    avgUsd: null,
+    minUsd: null,
+    maxUsd: null,
+    pricedTurns: 0,
+    unpricedTurns: 0,
+    mixedModelTurns: 1,
+  })
+  assert.deepEqual(byModel.get("google/gemini")?.turnCost, {
+    basis: "observed-completed-turns-frozen-api-price",
+    turns: 0,
+    avgUsd: null,
+    minUsd: null,
+    maxUsd: null,
+    pricedTurns: 0,
+    unpricedTurns: 0,
+    mixedModelTurns: 0,
+  })
+
+  // Unfiltered report includes t5 ($9) and t6 ($9), still excludes project-x ($99).
+  const allTime = await run()
+  const allGpt5 = allTime.dimensions.items.find((item) => item.dimension === "model" && item.value === "openai/gpt-5")?.turnCost
+  assert.equal(allGpt5?.pricedTurns, 4)
+  assert.equal(allGpt5?.turns, 5)
+  assert.equal(allGpt5?.minUsd, 0.1)
+  assert.equal(allGpt5?.maxUsd, 9)
+  assert.ok(Math.abs((allGpt5?.avgUsd ?? 0) - (0.1 + 0.3 + 9 + 9) / 4) < 1e-12)
+})

@@ -136,6 +136,13 @@ const QUOTA_PRICE_EQUIVALENTS: readonly QuotaPriceEquivalent[] = [
   { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-neon-xhigh", targetProvider: "opencode", targetModel: "gemini-4-neon" },
   { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-hydrogen-low", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
   { sourceProvider: "google-agy-acp", sourceModel: "gemini-4-hydrogen-medium", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
+  // Helium list price is the same 1.5/7.5/0.075 as hydrogen (Gemini API Standard tier,
+  // thinking billed as output). The host catalog has no gemini-helium row yet, so it
+  // aliases to the hydrogen price row; retarget once a helium row exists.
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-helium-low", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-helium-medium", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-helium-high", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
+  { sourceProvider: "google-agy-acp", sourceModel: "gemini-helium-xhigh", targetProvider: "opencode", targetModel: "gemini-4-hydrogen" },
 ]
 
 // Rolling alias ids are the lowercased family name (the same list models-dev parses).

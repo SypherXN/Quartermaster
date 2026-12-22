@@ -1,5 +1,7 @@
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import type { Schema } from "effect"
+import { frozenApiCost } from "./costs.ts"
+import type { TokenTelemetryRecord } from "./types.ts"
 
 // A turn is one user prompt the host actually delivered to a session: a
 // `session.inbox.enqueued` item of type "user" joined to the matching
@@ -12,6 +14,20 @@ const MAX_RECORDS_PER_PROJECT = 10_000
 const PAGE_SIZE = 1_000
 const MATCHER_CAP = 2_000
 
+export interface TurnCompletion {
+  completedAt: number
+  // Sorted distinct "providerID/modelID" keys observed across the turn's steps.
+  models: string[]
+  // Count of distinct terminal steps recorded in this turn.
+  steps: number
+  // True iff every step had a known model and a complete frozen API price.
+  fullyPriced: boolean
+  // Sum of frozen step API-equivalent USD costs when fullyPriced is true; null otherwise.
+  apiCostUSD: number | null
+  // True when at least one step had no attributed provider/model.
+  hasUnknownModel: boolean
+}
+
 export interface TurnRecord {
   inboxID: string
   sessionID: string
@@ -21,6 +37,8 @@ export interface TurnRecord {
   // not name one. Reports never guess it.
   agentID: string | null
   deliveredAt: number
+  // Attached once when a clean single-delivery execution succeeds.
+  completion?: TurnCompletion
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -29,6 +47,44 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 const text = (value: unknown) => typeof value === "string" && value.length > 0 ? value : undefined
 
 const keyFor = (sessionID: string, inboxID: string) => `${PREFIX}${encodeURIComponent(JSON.stringify([sessionID, inboxID]))}`
+
+function asCompletion(value: unknown): TurnCompletion | undefined {
+  if (!isObject(value)) return undefined
+  const completedAt = value.completedAt
+  const steps = value.steps
+  const fullyPriced = value.fullyPriced
+  const apiCostUSD = value.apiCostUSD
+  const hasUnknownModel = value.hasUnknownModel
+  if (typeof completedAt !== "number" || !Number.isSafeInteger(completedAt) || completedAt < 0) return undefined
+  if (typeof steps !== "number" || !Number.isSafeInteger(steps) || steps < 1) return undefined
+  if (typeof fullyPriced !== "boolean" || typeof hasUnknownModel !== "boolean") return undefined
+  if (!Array.isArray(value.models) || value.models.length > steps) return undefined
+  const seen = new Set<string>()
+  const models: string[] = []
+  for (const item of value.models) {
+    const name = text(item)
+    const slash = name ? name.indexOf("/") : -1
+    if (!name || slash <= 0 || slash === name.length - 1 || seen.has(name)) return undefined
+    seen.add(name)
+    models.push(name)
+  }
+  if (!hasUnknownModel && models.length === 0) return undefined
+  if (fullyPriced) {
+    if (hasUnknownModel || models.length === 0) return undefined
+    if (typeof apiCostUSD !== "number" || !Number.isFinite(apiCostUSD) || apiCostUSD < 0) return undefined
+  } else if (apiCostUSD !== null) {
+    return undefined
+  }
+  models.sort()
+  return {
+    completedAt,
+    models,
+    steps,
+    fullyPriced,
+    apiCostUSD: fullyPriced ? (apiCostUSD as number) : null,
+    hasUnknownModel,
+  }
+}
 
 function asRecord(value: unknown): TurnRecord | undefined {
   if (!isObject(value)) return undefined
@@ -39,6 +95,7 @@ function asRecord(value: unknown): TurnRecord | undefined {
   for (const field of ["parentSessionID", "projectID", "agentID"] as const) {
     if (value[field] !== null && !text(value[field])) return undefined
   }
+  const completion = value.completion === undefined ? undefined : asCompletion(value.completion)
   return {
     inboxID,
     sessionID,
@@ -46,6 +103,7 @@ function asRecord(value: unknown): TurnRecord | undefined {
     projectID: text(value.projectID) ?? null,
     agentID: text(value.agentID) ?? null,
     deliveredAt,
+    ...(completion === undefined ? {} : { completion }),
   }
 }
 
@@ -71,13 +129,33 @@ export class TurnLedger {
 
   ingest(input: TurnRecord): Promise<void> {
     const record = asRecord(input)
-    if (!record) return Promise.reject(new TypeError("Invalid turn record"))
+    if (!record || (input.completion !== undefined && record.completion === undefined)) {
+      return Promise.reject(new TypeError("Invalid turn record"))
+    }
     return this.serialize(async () => {
       const key = keyFor(record.sessionID, record.inboxID)
       if (asRecord(await this.storage.get(key).catch(() => undefined))) return
       await this.storage.set(key, record as unknown as Schema.Json)
       this.written += 1
       // Retention and the cap run on reads: an ingest never scans or sorts the store.
+    })
+  }
+
+  /** Attach completion evidence once to an already-ingested turn; idempotent. */
+  complete(sessionID: string, inboxID: string, input: TurnCompletion): Promise<boolean> {
+    const cleanSession = text(sessionID)
+    const cleanInbox = text(inboxID)
+    const completion = asCompletion(input)
+    if (!cleanSession || !cleanInbox || !completion) {
+      return Promise.reject(new TypeError("Invalid turn completion"))
+    }
+    return this.serialize(async () => {
+      const key = keyFor(cleanSession, cleanInbox)
+      const existing = asRecord(await this.storage.get(key).catch(() => undefined))
+      if (!existing || existing.completion !== undefined) return false
+      await this.storage.set(key, { ...existing, completion } as unknown as Schema.Json)
+      this.written += 1
+      return true
     })
   }
 
@@ -209,6 +287,210 @@ export class TurnEventMatcher {
     if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) return undefined
     const known = this.created.get(sessionID)
     return { sessionID, inboxID, deliveredAt: at, projectID: known?.projectID ?? null, parentSessionID: known?.parentID ?? null }
+  }
+
+  private remember<V>(map: Map<string, V>, key: string, value: V) {
+    map.delete(key)
+    map.set(key, value)
+    while (map.size > this.cap) map.delete(map.keys().next().value!)
+  }
+}
+
+export interface CompletedTurn {
+  sessionID: string
+  inboxID: string
+  completion: TurnCompletion
+}
+
+interface ObservedTurnStep {
+  model: string | null
+  fullyPriced: boolean
+  costUSD: number | null
+}
+
+interface PendingDelivery {
+  inboxID: string | null
+  tainted: boolean
+}
+
+interface ActiveExecution {
+  startEventID: string | null
+  inboxID: string | null
+  tainted: boolean
+  seenStartEvents: Set<string>
+  outstandingSteps: Map<string, number>
+  steps: Map<string, ObservedTurnStep>
+}
+
+/**
+ * Tracks per-session executions to attribute completed steps and frozen API-equivalent
+ * costs to clean single-delivery user turns. Fails closed on steer/multi-delivery,
+ * unmatched/non-user deliveries, mid-flight subscribes, dropped step terminals,
+ * ingest losses, and failed/interrupted/deleted executions.
+ */
+export class TurnExecutionTracker {
+  private readonly active = new Map<string, ActiveExecution>()
+  private readonly pending = new Map<string, PendingDelivery>()
+  private readonly cap: number
+
+  constructor(cap = MATCHER_CAP) {
+    this.cap = cap
+  }
+
+  observe(event: unknown, matchedTurn?: DeliveredTurn): CompletedTurn | undefined {
+    if (!isObject(event) || !isObject(event.data)) return undefined
+    const data = event.data
+    const sessionID = text(data.sessionID)
+    if (!sessionID) return undefined
+
+    switch (event.type) {
+      case "session.execution.started": {
+        const startEventID = text(event.id) ?? null
+        const existing = this.active.get(sessionID)
+        if (existing && startEventID && existing.startEventID === startEventID) return undefined
+        const pending = this.pending.get(sessionID)
+        this.pending.delete(sessionID)
+        this.remember(this.active, sessionID, {
+          startEventID,
+          inboxID: pending && !pending.tainted ? pending.inboxID : null,
+          tainted: pending ? pending.tainted : false,
+          seenStartEvents: new Set(),
+          outstandingSteps: new Map(),
+          steps: new Map(),
+        })
+        return undefined
+      }
+      case "session.inbox.delivered": {
+        const inboxID = text(data.inboxID)
+        const current = this.active.get(sessionID)
+        if (current) {
+          if (inboxID && current.inboxID === inboxID) return undefined
+          if (!current.tainted && current.inboxID === null && current.steps.size === 0 &&
+            current.outstandingSteps.size === 0 && matchedTurn &&
+            matchedTurn.sessionID === sessionID && matchedTurn.inboxID === inboxID) {
+            current.inboxID = inboxID
+          } else {
+            current.tainted = true
+          }
+          return undefined
+        }
+        const pending = this.pending.get(sessionID)
+        if (inboxID && pending && !pending.tainted && pending.inboxID === inboxID) return undefined
+        if (matchedTurn && matchedTurn.sessionID === sessionID && matchedTurn.inboxID === inboxID) {
+          this.remember(this.pending, sessionID, pending
+            ? { inboxID: null, tainted: true }
+            : { inboxID, tainted: false })
+        } else {
+          this.remember(this.pending, sessionID, { inboxID: null, tainted: true })
+        }
+        return undefined
+      }
+      case "session.step.started": {
+        const current = this.active.get(sessionID)
+        if (!current) {
+          this.pending.delete(sessionID)
+          return undefined
+        }
+        const eventID = text(event.id)
+        if (eventID) {
+          if (current.seenStartEvents.has(eventID)) return undefined
+          current.seenStartEvents.add(eventID)
+        }
+        const messageID = text(data.assistantMessageID)
+        if (messageID) {
+          current.outstandingSteps.set(messageID, (current.outstandingSteps.get(messageID) ?? 0) + 1)
+        } else {
+          current.tainted = true
+        }
+        return undefined
+      }
+      case "session.execution.failed":
+      case "session.execution.interrupted":
+      case "session.deleted": {
+        this.active.delete(sessionID)
+        this.pending.delete(sessionID)
+        return undefined
+      }
+      case "session.execution.succeeded": {
+        const current = this.active.get(sessionID)
+        this.active.delete(sessionID)
+        this.pending.delete(sessionID)
+        if (!current || current.tainted || !current.inboxID || current.steps.size === 0 || current.outstandingSteps.size > 0) {
+          return undefined
+        }
+        const completedAt = event.created
+        if (typeof completedAt !== "number" || !Number.isSafeInteger(completedAt) || completedAt < 0) return undefined
+        const modelSet = new Set<string>()
+        let hasUnknownModel = false
+        let fullyPriced = true
+        let totalUSD = 0
+        for (const step of current.steps.values()) {
+          if (step.model === null) {
+            hasUnknownModel = true
+            fullyPriced = false
+          } else {
+            modelSet.add(step.model)
+          }
+          if (!step.fullyPriced || step.costUSD === null || !Number.isFinite(totalUSD + step.costUSD)) {
+            fullyPriced = false
+          } else if (fullyPriced) {
+            totalUSD += step.costUSD
+          }
+        }
+        const models = [...modelSet].sort()
+        if (hasUnknownModel || models.length === 0) fullyPriced = false
+        return {
+          sessionID,
+          inboxID: current.inboxID,
+          completion: {
+            completedAt,
+            models,
+            steps: current.steps.size,
+            fullyPriced,
+            apiCostUSD: fullyPriced ? totalUSD : null,
+            hasUnknownModel,
+          },
+        }
+      }
+      default:
+        return undefined
+    }
+  }
+
+  recordStep(record: TokenTelemetryRecord): void {
+    const current = this.active.get(record.hostSessionID)
+    if (!current) {
+      this.pending.delete(record.hostSessionID)
+      return
+    }
+    if (!current.steps.has(record.hostEventID)) {
+      const open = current.outstandingSteps.get(record.hostMessageID)
+      if (open !== undefined) {
+        if (open <= 1) current.outstandingSteps.delete(record.hostMessageID)
+        else current.outstandingSteps.set(record.hostMessageID, open - 1)
+      }
+    }
+    const model = record.providerID && record.modelID ? `${record.providerID}/${record.modelID}` : null
+    const frozen = frozenApiCost(record)
+    const fullyPriced = model !== null &&
+      frozen !== undefined &&
+      frozen.pricedRecords === 1 &&
+      frozen.unpricedRecords === 0 &&
+      frozen.partialRecords === 0 &&
+      frozen.cacheUnpricedRecords === 0 &&
+      Number.isFinite(frozen.total) &&
+      frozen.total >= 0
+    current.steps.set(record.hostEventID, {
+      model,
+      fullyPriced,
+      costUSD: fullyPriced ? frozen.total : null,
+    })
+  }
+
+  markStepLost(sessionID: string): void {
+    const current = this.active.get(sessionID)
+    if (current) current.tainted = true
+    this.pending.delete(sessionID)
   }
 
   private remember<V>(map: Map<string, V>, key: string, value: V) {

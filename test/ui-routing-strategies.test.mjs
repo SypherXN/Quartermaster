@@ -396,6 +396,24 @@ test("weighted-priority preview survives huge finite weights without overflowing
   assert.deepEqual(shareCells("#routing-groups"), ["—", "100%"], "an infinite product is dropped, as the router does")
 })
 
+test("categories section starts open as one native disclosure around the hint and render target", async () => {
+  const page = await readPage()
+  const panel = page.slice(page.indexOf('id="routing-panel-categories"'), page.indexOf('<section data-page="providers"'))
+  const match = panel.match(/<details\b([^>]*)>([\s\S]*?)<\/details>/)
+  assert.ok(match, "categories section is a details disclosure")
+  const [, attrs, body] = match
+  assert.match(attrs, /\bopen\b/, "starts expanded")
+  assert.match(attrs, /\bclass="editor-section category-section"/)
+  assert.doesNotMatch(attrs, /\bname\s*=/, "the disclosure is independent")
+  assert.match(body, /^<summary><strong>Categories<\/strong><\/summary>/, "one summary names the whole section")
+  assert.ok(body.includes("In order leaves the chain exactly as written"), "hint stays inside the section")
+  assert.ok(body.indexOf('<div id="categories"></div>') > body.indexOf("</summary>"), "render target sits inside the disclosure body")
+  const after = panel.slice(panel.indexOf("</details>"))
+  assert.ok(after.indexOf('id="apply-routing"') >= 0 && after.indexOf('id="routing-apply-status"') >= 0, "Apply and status stay outside the collapsed section")
+  const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
+  assert.match(style, /details\.category-section>summary::after/, "uses the shared disclosure +/- treatment")
+})
+
 test("static wiring: both strategy selects and the strategy cards carry the strategies; no network calls", async () => {
   const page = await readPage()
   assert.equal(page.split("value:'weighted-pace',text:'Weighted pace'").length - 1, 2, "slot control and plan pick select both list it")

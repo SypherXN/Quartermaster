@@ -746,7 +746,11 @@ test("google-agy-acp Gemini models copy the catalog's opencode list prices by ba
     catalogModel("opencode", "gemini-4-hydrogen", "Gemini 4 Hydrogen", [catalogRow(1.5, 7.5, 0.075, 0)]),
   ]
   const ids = ["neon-medium", "neon-high", "neon-xhigh", "hydrogen-low", "hydrogen-medium"]
-  const acpModels = ids.map((id) => catalogModel("google-agy-acp", `gemini-4-${id}`, id))
+  const heliumIds = ["low", "medium", "high", "xhigh"].map((effort) => `gemini-helium-${effort}`)
+  const acpModels = [
+    ...ids.map((id) => catalogModel("google-agy-acp", `gemini-4-${id}`, id)),
+    ...heliumIds.map((id) => catalogModel("google-agy-acp", id, id)),
+  ]
   const unpriced = [
     catalogModel("google-agy-acp", "gemini-4-carbon-high", "carbon"),
     catalogModel("google-agy-acp", "orchestrator", "Orchestrator"),
@@ -756,6 +760,10 @@ test("google-agy-acp Gemini models copy the catalog's opencode list prices by ba
     const rows = quota.get(`google-agy-acp/gemini-4-${id}`)
     assert.equal(rows?.[0].input, id.startsWith("neon") ? 3 : 1.5)
     assert.equal(rows?.[0].cacheWrite, 0)
+  }
+  for (const id of heliumIds) {
+    const rows = quota.get(`google-agy-acp/${id}`)
+    assert.deepEqual([rows?.[0].input, rows?.[0].output, rows?.[0].cacheRead, rows?.[0].cacheWrite], [1.5, 7.5, 0.075, 0])
   }
   for (const model of unpriced) assert.equal(quota.has(`google-agy-acp/${model.modelID}`), false)
   const missingTarget = quotaPricesFromModels(acpModels)

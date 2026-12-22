@@ -26,6 +26,24 @@ export interface ReportQuery {
   offset: number
 }
 
+export interface ModelTurnCost {
+  basis: "observed-completed-turns-frozen-api-price"
+  // Confirmed single-model completed root turns (parentSessionID === null) attributed to
+  // this model (pricedTurns + unpricedTurns). Child-session turns are excluded, and a
+  // root turn's cost does not include spawned subagent sessions.
+  turns: number
+  // Mean, minimum, and maximum frozen API-equivalent USD across pricedTurns; null when pricedTurns is 0.
+  avgUsd: number | null
+  minUsd: number | null
+  maxUsd: number | null
+  // Single-model completed root turns whose steps were all fully priced.
+  pricedTurns: number
+  // Single-model completed root turns excluded from avg/min/max due to unpriced, partial, missing-usage, or unpriced-cache steps.
+  unpricedTurns: number
+  // Completed root turns that spanned more than one model (or included an unattributed-model step) alongside this model; excluded from turns and avg/min/max.
+  mixedModelTurns: number
+}
+
 export interface UsageDimension {
   dimension: "provider" | "model"
   value: string | null
@@ -49,6 +67,8 @@ export interface UsageDimension {
   apiCosts?: ApiComponentCost | null
   // Named host model rows only; no evidence is null with zero samples.
   performance?: ModelPerformance
+  // Named host model rows only; observed completed single-model root turns (subagent cost excluded) priced from frozen step API prices.
+  turnCost?: ModelTurnCost
 }
 
 export interface PluginUsageDimension {
@@ -522,6 +542,73 @@ function addSliceApiCost(target: ApiCostAggregate, slice: { records: number } & 
 function inRange(timestamp: number, query: ReportQuery): boolean {
   return (query.since === undefined || timestamp >= query.since) &&
     (query.until === undefined || timestamp <= query.until)
+}
+
+const emptyModelTurnCost = (): ModelTurnCost => ({
+  basis: "observed-completed-turns-frozen-api-price",
+  turns: 0,
+  avgUsd: null,
+  minUsd: null,
+  maxUsd: null,
+  pricedTurns: 0,
+  unpricedTurns: 0,
+  mixedModelTurns: 0,
+})
+
+function summarizeModelTurnCosts(turns: readonly TurnRecord[], query: ReportQuery): Map<string, ModelTurnCost> {
+  interface TurnCostAggregate {
+    pricedTurns: number
+    unpricedTurns: number
+    mixedModelTurns: number
+    sumUsd: number
+    minUsd: number | null
+    maxUsd: number | null
+  }
+  const groups = new Map<string, TurnCostAggregate>()
+  const groupOf = (model: string): TurnCostAggregate => {
+    let item = groups.get(model)
+    if (!item) {
+      item = { pricedTurns: 0, unpricedTurns: 0, mixedModelTurns: 0, sumUsd: 0, minUsd: null, maxUsd: null }
+      groups.set(model, item)
+    }
+    return item
+  }
+  for (const turn of turns) {
+    if (turn.parentSessionID !== null) continue
+    const completion = turn.completion
+    if (!completion || !inRange(completion.completedAt, query)) continue
+    if (completion.models.length > 1 || completion.hasUnknownModel) {
+      for (const model of completion.models) groupOf(model).mixedModelTurns += 1
+      continue
+    }
+    if (completion.models.length !== 1) continue
+    const group = groupOf(completion.models[0])
+    const cost = completion.apiCostUSD
+    if (completion.fullyPriced &&
+      typeof cost === "number" && Number.isFinite(cost) && cost >= 0 &&
+      Number.isFinite(group.sumUsd + cost)) {
+      group.pricedTurns += 1
+      group.sumUsd += cost
+      group.minUsd = group.minUsd === null ? cost : Math.min(group.minUsd, cost)
+      group.maxUsd = group.maxUsd === null ? cost : Math.max(group.maxUsd, cost)
+    } else {
+      group.unpricedTurns += 1
+    }
+  }
+  const result = new Map<string, ModelTurnCost>()
+  for (const [model, group] of groups) {
+    result.set(model, {
+      basis: "observed-completed-turns-frozen-api-price",
+      turns: group.pricedTurns + group.unpricedTurns,
+      avgUsd: group.pricedTurns > 0 ? group.sumUsd / group.pricedTurns : null,
+      minUsd: group.minUsd,
+      maxUsd: group.maxUsd,
+      pricedTurns: group.pricedTurns,
+      unpricedTurns: group.unpricedTurns,
+      mixedModelTurns: group.mixedModelTurns,
+    })
+  }
+  return result
 }
 
 // Delivered user turns per session, ascending by delivery. Built from the full
@@ -2172,6 +2259,7 @@ export async function buildQuartermasterReport(
     archivedRecords: allTime ? archived.records : 0,
     legacyUnknownRecords,
   } : undefined
+  const modelTurnCosts = summarizeModelTurnCosts(turns, query)
   for (const item of dimensions.values()) {
     item.cacheHitRate = hitRate(item)
     // Component costs for a model row, so the page can price each part of the split.
@@ -2180,6 +2268,7 @@ export async function buildQuartermasterReport(
       item.costs = componentCosts.get(item.value) ?? null
       const apiCost = apiComponentCosts.get(item.value)
       item.apiCosts = apiCost && apiCost.pricedRecords > 0 ? apiCost : null
+      item.turnCost = modelTurnCosts.get(item.value) ?? emptyModelTurnCost()
     } else if (item.dimension === "provider") {
       item.apiCosts = finalizeApiCost(providerApi.get(item.value ?? "\u0000") ?? blankApiCostAggregate())
     }
