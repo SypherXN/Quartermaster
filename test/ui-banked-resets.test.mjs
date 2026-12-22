@@ -319,6 +319,32 @@ test("banked inventory shows a quiet last-checked age from observedAt and hides 
   assert.match(text(cardFor(nodes, "codex")), /Banked resets · none banked · checked 2d ago/)
 })
 
+test("banked reset history shows each prior reading once and distinguishes an unknown drop from none", async () => {
+  const { context, nodes } = await harness()
+  const observedAt = Date.now(), windowValuesAt = observedAt - 15 * 60_000
+  const used = { observedAt, type: "used", kind: "general", count: 2, expiresAt: null }
+  const event = { ...used, windowValuesAt, windowValues: [
+    { name: "secondary_7d", usedPercent: 15, dropped: false },
+    { name: "primary_5h", usedPercent: 90, dropped: true },
+    { name: "monthly", usedPercent: 0 },
+    { name: "invalid", usedPercent: 101 }, null,
+  ] }
+  const events = [event, used, { ...event, type: "earned" }, { ...event, type: "expired" },
+    { ...used, windowValues: [{ name: "rolling", usedPercent: 12.5 }] }]
+  const sources = { claude: { bankedResetHistory: { events, totals: { used: 6, earned: 2, expired: 2 } } } }
+  runInContext(`renderDashboard(${JSON.stringify({ availability: { status: "ok", sources } })})`, context)
+  const [history] = byClass(cardFor(nodes, "claude"), "banked-history")
+  const values = byClass(history, "banked-values")
+  assert.equal(values.length, 2)
+  assert.ok(text(values[0]).includes(new Date(windowValuesAt).toLocaleString()))
+  assert.match(text(values[0]), /5h: 90% used · usage fell afterward.*weekly: 15% used · no drop observed.*monthly: 0% used · later usage unknown/)
+  assert.equal(text(values[0]).match(/%/g).length, 3)
+  assert.equal(text(values[1].children[0]), "Before removal")
+  assert.match(text(values[1].children[1]), /5h rolling: 12[.,]5% used · later usage unknown/)
+  assert.equal(text(history).match(/Older entries have no figure/g).length, 1)
+  assert.match(text(history), /not necessarily that it was spent/)
+})
+
 test("Quota shows neutral banked history totals and ten newest changes before the disclosure", async () => {
   const { context, nodes } = await harness()
   const lastCheckedAt = Date.now() - 89 * 60_000

@@ -216,6 +216,10 @@ report grant remains read-only. This local gateway does not provide that
 active-project bridge. See the [options RPC contract](../docs/PLUGIN_INTEGRATION.md#configuration-editing-capability)
 and [historical bridge evidence](../docs/OPENCHAMBER_BRIDGE.md).
 
+### Value per banked reset
+
+In **Quota → Banked reset history**, a **used / removed** entry means a reset disappeared before expiry. It may not have been spent. Each window shows the percentage used before a drop that looked like a reset ahead of its scheduled reset (either on the removal poll within 15 minutes, or captured up to 6.5 hours earlier when inventory stayed cached). Timing is the only link, so a figure can be wrong (for example, after an account switch or a provider correction). A drop does not tell us how much quota the reset restored. Read each window separately, even when multiple resets disappeared together. Older entries and events without a corroborated drop have no figure.
+
 ## Checking the layout without a gateway
 
 Open `index.html` directly. It does not fetch anything. In the browser console, `render`, `renderCatalog`, and `renderDashboard` accept local objects. Use fixture ids such as `fixture`. Then set `location.hash` to `#overview`, `#plans`, `#providers`, or `#quota`. `#usage` opens Quota.

@@ -218,6 +218,8 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .banked-history .banked-list{margin-bottom:8px}
 .banked-events{list-style:none;margin:8px 0;padding:0}
 .banked-events li{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 8px;padding:4px 0}
+.banked-values{flex:1 0 100%;border-left:2px solid var(--line);padding-left:8px;font-size:12px}
+.banked-values p{margin:0}
 .usage-totals{display:flex;gap:28px;margin:22px 0}
 .usage-totals strong{font:26px Georgia,serif;display:block}
 .usage-totals span{font-size:11px;color:var(--muted)}
@@ -2099,6 +2101,18 @@ function bankedResetsNode(source,now=Date.now(),horizon=bankedResetHorizonMs()){
  const items=sortedBankedResets(resets,now).map(item=>bankedResetChip(item,now,horizon,source))
  return h('div',{class:'banked'},head,h('ul',{class:'banked-list','aria-label':'Banked resets'},...items))
 }
+function bankedValuesNode(event){
+ if(event.type!=='used'||!Array.isArray(event.windowValues))return null
+ const values=event.windowValues.filter(value=>typeof value?.name==='string'&&value.name.trim()&&known(value.usedPercent)&&value.usedPercent>=0&&value.usedPercent<=100)
+ if(!values.length)return null
+ const at=event.windowValuesAt
+ const when=known(at)&&at>0&&at<=event.observedAt?` · ${new Date(at).toLocaleString()}`:''
+ return h('div',{class:'banked-values'},
+  h('p',{class:'time',text:`Before removal${when}`}),
+  ...orderedWindows(values,value=>value.name).map(value=>h('p',{},
+   h('strong',{text:`${windowLabel(value.name)}: ${number(value.usedPercent)}% used`}),
+   h('span',{class:'muted',text:value.dropped===true?' · usage fell afterward':value.dropped===false?' · no drop observed':' · later usage unknown'}))))
+}
 function bankedHistoryNode(history){
  const types=['earned','used','expired']
  const label=type=>type==='used'?'used / removed':type
@@ -2106,17 +2120,18 @@ function bankedHistoryNode(history){
  const events=history.events.flatMap(event=>{
   const observedAt=epoch(event?.observedAt)
   if(!types.includes(event?.type)||!(observedAt>0))return []
-  return usageBankedResets([event]).map(reset=>({...reset,observedAt,type:event.type}))
+  return usageBankedResets([event]).map(reset=>({...reset,observedAt,type:event.type,windowValues:event.windowValues,windowValuesAt:event.windowValuesAt}))
  }).sort((a,b)=>b.observedAt-a.observedAt)
  const lastChange=epoch(history.lastCheckedAt)
  const list=rows=>h('ol',{class:'banked-events'},...rows.map(event=>h('li',{},
   h('span',{text:`${event.count}× ${event.kind}${event.model?` (${event.model})`:''} · ${label(event.type)}`}),
-  h('span',{class:'time',text:timeText(event.observedAt)}))))
+  h('span',{class:'time',text:timeText(event.observedAt)}),bankedValuesNode(event))))
  return h('div',{class:'banked banked-history'},
   h('strong',{text:'Banked reset history'}),
   lastChange>0?h('span',{class:'time',text:` · last change ${ageText(lastChange)}`,title:new Date(lastChange).toLocaleString()}):null,
   h('ul',{class:'banked-list','aria-label':'Reset totals'},...types.map(type=>h('li',{class:'badge neutral',text:`${number(history.totals[type])} ${label(type)}`}))),
   h('p',{class:'time',text:'History starts at the first observation. Earlier changes aren’t included. Expired means first seen missing after expiry.'}),
+  events.some(event=>event.type==='used')?h('p',{class:'time',text:'Used / removed means a reset disappeared before expiry, not necessarily that it was spent. Percentages are from before a drop that looked like a reset; timing is the only link, so they can be wrong. Older entries have no figure.'}):null,
   events.length?list(events.slice(0,10)):h('p',{class:'time',text:'No changes recorded yet.'}),
   events.length>10?h('details',{},h('summary',{text:`Earlier changes (${events.length-10})`}),list(events.slice(10))):null)
 }

@@ -406,8 +406,39 @@ stored inventory keeps its events and re-baselines on the next read. Because
 dropped or truncated upstream can look like a disappearance (`used`). The additive
 `bankedResetHistory` field on each dashboard/status source carries
 `lastCheckedAt`, `events`, and `totals` (reset counts, not event rows), and is
-absent for sources never observed with a defined inventory. Storage failures
-are swallowed per source and never break routing or quota observation.
+absent for sources never observed with a defined inventory. On `used` events, two optional fields record the pre-drop fullness of the quota
+window(s) the reset would have refreshed (reusing `bankedResetWindows` in
+`src/eligibility.ts`: `session` -> `5h`, `weekly` -> `weekly`/`7d` on
+`codex`/`claude-agent`, `general` -> `weekly`/`7d` with the same family
+scoping, `model` -> that model's family windows, or `7d_overage_included` on
+`claude-agent`): `windowValues` is an array of
+`{ name, usedPercent, dropped: true }` entries (never collapsed and never
+multiplied by `count`), and `windowValuesAt` is the `checkedAt` of the prior
+clean, non-stale observation that supplied them. Figures are only recorded when
+the window actually fell before its known future `resetsAt` — either directly
+on the removal observation (within 15 minutes of the prior reading), or from a
+persisted pre-drop reading captured when a window fell by at least 10 points to
+`<= 5%` before `resetsAt` while resets were banked and inventory was unchanged
+(kept up to 6.5 hours to cover `opencode-usage`'s 6-hour Claude inventory TTL,
+expired on rollover, and consumed once on removal; a second qualifying drop
+before removal marks that window ambiguous and omits its figure). Timing is the
+only link between the drop and the removal, so a figure can still be wrong
+(for example, after an account switch or a provider correction). Both fields
+are omitted on `earned` and `expired` events, on existing stored events (no
+migration), when no drop is corroborated, when the prior reading is
+missing/stale/errored or has a null or unparseable `resetsAt`, when the target
+window is ambiguous or unidentifiable (including `claude-agent` `general`
+resets, whose scope the provider does not state), when an entry appears
+re-keyed in the same observation (e.g. `expiresAt` changing from `null` to a
+date), or when two separate `used` events in one observation claim the same
+window. The ledger keeps the latest clean window snapshot and pending drops in
+memory and persists them inside the source record when the record is written,
+on a sharp pre-reset drop, and at most once every 5 minutes while resets are
+banked (re-reading and merging pending drops first so another instance's event
+or ambiguity is never overwritten). `used` still means only "removed before
+expiry"; `dropped: true` corroborates a drop that looked like a reset but does
+not prove a spend. Storage failures are swallowed per source and never break
+routing or quota observation.
 
 ## Reporting RPC
 

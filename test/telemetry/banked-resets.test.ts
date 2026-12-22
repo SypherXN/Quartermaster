@@ -5,10 +5,12 @@ import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import {
   BANKED_RESET_EXPIRY_TOLERANCE_MS,
   BANKED_RESET_MAX_EVENTS_PER_SOURCE,
+  BANKED_RESET_MAX_PRIOR_AGE_MS,
+  BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS,
   BankedResetLedger,
   type BankedResetEvent,
 } from "../../src/telemetry/banked-resets.ts"
-import type { BankedReset, UsageReadResult, UsageSnapshot, UsageSource } from "../../src/usage.ts"
+import type { BankedReset, UsageReadResult, UsageSnapshot, UsageSource, UsageWindow } from "../../src/usage.ts"
 
 class MemoryStorage implements StorageDomain {
   values = new Map<string, Schema.Json>()
@@ -335,4 +337,509 @@ test("storage failures fail soft per source and never throw from record or histo
   assert.deepEqual(go?.events.map(meaning), [`earned:weekly:1@${future}`])
   const codex = await ledger.history("codex")
   assert.deepEqual(codex?.events, [], "codex recovers with a fresh baseline after storage heals")
+})
+
+const snapshotWith = (
+  sourceID: keyof UsageSnapshot["sources"],
+  at: number,
+  bankedResets: BankedReset[],
+  windows: UsageWindow[],
+  extra: Partial<UsageSource> = {},
+): UsageReadResult => ({
+  status: "ok",
+  snapshot: {
+    updatedAt: at,
+    sources: {
+      go: source(null),
+      codex: source(null),
+      cursor: source(null),
+      [sourceID]: {
+        authenticated: true,
+        checkedAt: at,
+        stale: false,
+        error: null,
+        windows,
+        nextAvailableAt: null,
+        availability: "available",
+        bankedResets,
+        ...extra,
+      },
+    } as UsageSnapshot["sources"],
+  },
+})
+
+const win = (name: string, usedPercent: number | null, resetsAt: number | null, state: UsageWindow["state"] = "ok"): UsageWindow => ({
+  name, usedPercent, state, resetsAt,
+})
+
+test("used events record pre-removal windowValues, corroborate dropped, and never multiply by count", async () => {
+  let now = 10_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 3 * DAY
+  const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+
+  await ledger.record(snapshotWith("codex", now, [weekly(2, expiresAt)], [
+    win("primary_5h", 40, now + 3_600_000),
+    win("secondary_7d", 90, futureReset),
+  ]))
+  now += 60_000
+  // Earned event must never carry windowValues.
+  await ledger.record(snapshotWith("codex", now, [weekly(3, expiresAt)], [
+    win("primary_5h", 45, now + 3_600_000),
+    win("secondary_7d", 92, futureReset),
+  ]))
+  now += 60_000
+  // count=2 removed at once while secondary_7d dropped from 92 -> 0: value is NOT multiplied.
+  await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [
+    win("primary_5h", 45, now + 3_600_000),
+    win("secondary_7d", 0, futureReset + DAY),
+  ]))
+  // Flat/rising percentage: no corroborated drop, so windowValues is omitted.
+  const usedFlatAt = now + 60_000
+  now = usedFlatAt
+  await ledger.record(snapshotWith("codex", now, [], [
+    win("primary_5h", 50, now + 3_600_000),
+    win("secondary_7d", 15, futureReset + DAY),
+  ]))
+
+  const events = (await ledger.history("codex"))?.events ?? []
+  assert.equal(events.length, 3)
+  assert.equal("windowValues" in events[0], false)
+  assert.equal("windowValuesAt" in events[0], false)
+  assert.deepEqual(events[1], {
+    observedAt: now - 60_000,
+    type: "used",
+    kind: "weekly",
+    count: 2,
+    expiresAt,
+    windowValues: [{ name: "secondary_7d", usedPercent: 92, dropped: true }],
+    windowValuesAt: now - 120_000,
+  })
+  assert.deepEqual(events[2], {
+    observedAt: usedFlatAt,
+    type: "used",
+    kind: "weekly",
+    count: 1,
+    expiresAt,
+  })
+})
+
+test("kind/family mapping keeps multiple model windows and omits ambiguous or unsupported kinds", async () => {
+  const start = 20_000_000
+  const expiresAt = start + DAY
+  const futureReset = start + 3 * DAY
+  const windowsBefore = [
+    win("gemini_5h", 80, start + 3_600_000),
+    win("gemini_weekly", 65, futureReset),
+    win("claude_weekly", 20, futureReset),
+  ]
+  const windowsAfter = [
+    win("gemini_5h", 0, start + 3_600_000),
+    win("gemini_weekly", 0, futureReset + DAY),
+    win("claude_weekly", 20, futureReset),
+  ]
+
+  const runOne = async (reset: BankedReset) => {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("antigravity", now, [reset], windowsBefore))
+    now += 60_000
+    await ledger.record(snapshotWith("antigravity", now, [], windowsAfter))
+    return (await ledger.history("antigravity"))?.events[0]
+  }
+
+  assert.equal("windowValues" in ((await runOne({ kind: "weekly", count: 1, expiresAt })) ?? {}), false, "weekly is unverified on antigravity")
+  assert.deepEqual((await runOne({ kind: "general", count: 1, expiresAt }))?.windowValues, [{ name: "gemini_weekly", usedPercent: 65, dropped: true }])
+  assert.deepEqual((await runOne({ kind: "session", count: 1, expiresAt }))?.windowValues, [{ name: "gemini_5h", usedPercent: 80, dropped: true }])
+  assert.deepEqual((await runOne({ kind: "model", model: "gemini-2.5-pro", count: 1, expiresAt }))?.windowValues, [
+    { name: "gemini_5h", usedPercent: 80, dropped: true },
+    { name: "gemini_weekly", usedPercent: 65, dropped: true },
+  ])
+  assert.equal("windowValues" in ((await runOne({ kind: "model", model: "unknown-model", count: 1, expiresAt })) ?? {}), false, "unmatched model on multi-family source fails closed")
+})
+
+test("windowValues are omitted when prior reading is missing, stale, too old, rolled over, or on expired events", async () => {
+  const start = 30_000_000
+  const expiresAt = start + DAY
+
+  // Too old prior reading (> 15 min)
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 88, now + 2 * DAY)]))
+    now += BANKED_RESET_MAX_PRIOR_AGE_MS + 1
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, now + 7 * DAY)]))
+    const [event] = (await ledger.history("codex"))?.events ?? []
+    assert.equal(event.type, "used")
+    assert.equal("windowValues" in event, false)
+  }
+
+  // Natural rollover between readings (currentCheckedAt >= prior.resetsAt)
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 88, now + 30_000)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, now + 7 * DAY)]))
+    const [event] = (await ledger.history("codex"))?.events ?? []
+    assert.equal(event.type, "used")
+    assert.equal("windowValues" in event, false)
+  }
+
+  // Stale prior reading is not captured
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 88, now + 2 * DAY)], { stale: true }))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, now + 7 * DAY)]))
+    const [event] = (await ledger.history("codex"))?.events ?? []
+    assert.equal(event.type, "used")
+    assert.equal("windowValues" in event, false)
+  }
+
+  // Expired event never carries windowValues
+  {
+    let now = start
+    const soonExpiry = start + 120_000
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, soonExpiry)], [win("secondary_7d", 88, now + 2 * DAY)]))
+    now = soonExpiry
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 88, now + 2 * DAY)]))
+    const [event] = (await ledger.history("codex"))?.events ?? []
+    assert.equal(event.type, "expired")
+    assert.equal("windowValues" in event, false)
+  }
+})
+
+test("window snapshot persists across restarts with throttled writes", async () => {
+  const backing = new MemoryStorage()
+  let writes = 0
+  const storage: StorageDomain = {
+    get: (key) => backing.get(key),
+    set: async (key, value) => { writes += 1; await backing.set(key, value) },
+    remove: (key) => backing.remove(key),
+    scan: (options) => backing.scan(options),
+  }
+  let now = 40_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 3 * DAY
+
+  const first = new BankedResetLedger(storage, () => now)
+  await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 50, futureReset)]))
+  assert.equal(writes, 1, "baseline write")
+
+  // Unchanged inventory within the persist interval does not write.
+  now += 60_000
+  await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 70, futureReset)]))
+  assert.equal(writes, 1, "no extra write within persist interval")
+
+  // Once the interval elapses while resets are banked, the checkpoint refreshes without advancing lastCheckedAt.
+  now += BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS
+  await first.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 85, futureReset)]))
+  assert.equal(writes, 2, "one throttled checkpoint write")
+  assert.equal((await first.history("codex"))?.lastCheckedAt, 40_000_000, "lastCheckedAt remains last inventory change")
+
+  // Restart: a brand new ledger instance uses the persisted window snapshot.
+  const second = new BankedResetLedger(storage, () => now)
+  now += 60_000
+  await second.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, futureReset + DAY)]))
+  const [event] = (await second.history("codex"))?.events ?? []
+  assert.deepEqual(event, {
+    observedAt: now,
+    type: "used",
+    kind: "weekly",
+    count: 1,
+    expiresAt,
+    windowValues: [{ name: "secondary_7d", usedPercent: 85, dropped: true }],
+    windowValuesAt: now - 60_000,
+  })
+})
+
+test("cached inventory: 90% -> 0% still listed -> removed later records 90 (never 0), survives restart, and consumes once", async () => {
+  const storage = new MemoryStorage()
+  let now = 50_000_000
+  const preDropAt = now
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+
+  const first = new BankedResetLedger(storage, () => now)
+  await first.record(snapshotWith("claude-agent", now, [weekly(2, expiresAt)], [
+    win("5h", 20, now + 3_600_000),
+    win("7d", 90, futureReset),
+  ]))
+  // Window drops sharply before resetsAt while cached inventory still lists the resets.
+  now += 60_000
+  await first.record(snapshotWith("claude-agent", now, [weekly(2, expiresAt)], [
+    win("5h", 20, now + 3_600_000),
+    win("7d", 0, futureReset + DAY),
+  ]))
+
+  // Restart and wait 4h (within 6.5h drop TTL, still before original resetsAt).
+  const second = new BankedResetLedger(storage, () => now)
+  now += 4 * 60 * 60_000
+  await second.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [
+    win("5h", 10, now + 3_600_000),
+    win("7d", 10, futureReset + DAY),
+  ]))
+  // Second removal must NOT reuse the consumed 90% drop.
+  now += 60_000
+  await second.record(snapshotWith("claude-agent", now, [], [
+    win("5h", 10, now + 3_600_000),
+    win("7d", 10, futureReset + DAY),
+  ]))
+
+  const events = (await second.history("claude-agent"))?.events ?? []
+  assert.equal(events.length, 2)
+  assert.deepEqual(events[0], {
+    observedAt: now - 60_000,
+    type: "used",
+    kind: "weekly",
+    count: 1,
+    expiresAt,
+    windowValues: [{ name: "7d", usedPercent: 90, dropped: true }],
+    windowValuesAt: preDropAt,
+  })
+  assert.equal("windowValues" in events[1], false, "pending drop is consumed once")
+})
+
+test("Claude model reset maps only to 7d_overage_included; familyless non-Claude model reset omits", async () => {
+  let now = 60_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+
+  const claude = new BankedResetLedger(new MemoryStorage(), () => now)
+  await claude.record(snapshotWith("claude-agent", now, [{ kind: "model", model: "claude-opus-4-6", count: 1, expiresAt }], [
+    win("5h", 50, now + 3_600_000),
+    win("7d", 60, futureReset),
+    win("7d_opus", 70, futureReset),
+    win("7d_sonnet", 40, futureReset),
+    win("7d_overage_included", 85, futureReset),
+  ]))
+  now += 60_000
+  await claude.record(snapshotWith("claude-agent", now, [], [
+    win("5h", 0, now + 3_600_000),
+    win("7d", 0, futureReset),
+    win("7d_opus", 0, futureReset),
+    win("7d_sonnet", 0, futureReset),
+    win("7d_overage_included", 0, futureReset),
+  ]))
+  const [claudeEvent] = (await claude.history("claude-agent"))?.events ?? []
+  assert.deepEqual(claudeEvent.windowValues, [{ name: "7d_overage_included", usedPercent: 85, dropped: true }])
+
+  const codex = new BankedResetLedger(new MemoryStorage(), () => now)
+  await codex.record(snapshotWith("codex", now, [{ kind: "model", model: "gpt-5", count: 1, expiresAt }], [
+    win("primary_5h", 80, now + 3_600_000),
+    win("secondary_7d", 90, futureReset),
+  ]))
+  now += 60_000
+  await codex.record(snapshotWith("codex", now, [], [
+    win("primary_5h", 0, now + 3_600_000),
+    win("secondary_7d", 0, futureReset),
+  ]))
+  const [codexEvent] = (await codex.history("codex"))?.events ?? []
+  assert.equal("windowValues" in codexEvent, false, "familyless non-Claude model reset fails closed")
+})
+
+test("stale/windowless removal clears prior reading so a second removal cannot reuse it", async () => {
+  let now = 70_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 3 * DAY
+  const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+
+  await ledger.record(snapshotWith("codex", now, [weekly(2, expiresAt)], [win("secondary_7d", 90, futureReset)]))
+  // First removal arrives stale (windowless to captureWindows).
+  now += 60_000
+  await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [], { stale: true }))
+  // Second removal arrives fresh with 0%: must NOT reuse the 90% from before the first removal.
+  now += 60_000
+  await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, futureReset + DAY)]))
+
+  const events = (await ledger.history("codex"))?.events ?? []
+  assert.equal(events.length, 2)
+  assert.equal("windowValues" in events[0], false)
+  assert.equal("windowValues" in events[1], false)
+})
+
+test("re-keyed Codex entry, null resetsAt, and conflicting used events in one observation omit figures", async () => {
+  const start = 80_000_000
+  const expiresAt = start + DAY
+  const futureReset = start + 3 * DAY
+
+  // Codex re-key: expiresAt null -> date in same observation.
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, null)], [win("secondary_7d", 90, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 0, futureReset)]))
+    const events = (await ledger.history("codex"))?.events ?? []
+    const used = events.find((event) => event.type === "used")
+    assert.ok(used)
+    assert.equal("windowValues" in used, false, "re-keyed entry gets no figure")
+  }
+
+  // Null resetsAt: cannot rule out natural rollover.
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 90, null)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, futureReset)]))
+    const [used] = (await ledger.history("codex"))?.events ?? []
+    assert.equal("windowValues" in used, false, "null resetsAt omits figure")
+  }
+
+  // Two separate used events claiming the same window in one observation omit both figures.
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [
+      { kind: "weekly", count: 1, expiresAt },
+      { kind: "general", count: 1, expiresAt: expiresAt + DAY },
+    ], [win("secondary_7d", 90, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 0, futureReset + DAY)]))
+    const events = (await ledger.history("codex"))?.events ?? []
+    assert.equal(events.length, 2)
+    assert.equal("windowValues" in events[0], false)
+    assert.equal("windowValues" in events[1], false)
+  }
+})
+
+test("checkpoint write re-reads and does not overwrite another ledger instance's event", async () => {
+  const backing = new MemoryStorage()
+  let injectOnSecondRead = false
+  let now = 90_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 3 * DAY
+
+  const writerA = new BankedResetLedger(backing, () => now)
+  await writerA.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 50, futureReset)]))
+
+  let gets = 0
+  const racyStorage: StorageDomain = {
+    get: async (key) => {
+      gets += 1
+      if (injectOnSecondRead && gets === 2) {
+        // Simulate instance B recording a removal event between A's initial read and checkpoint write.
+        const writerB = new BankedResetLedger(backing, () => now)
+        await writerB.record(snapshotWith("codex", now + 1, [], [win("secondary_7d", 0, futureReset + DAY)]))
+      }
+      return backing.get(key)
+    },
+    set: (key, value) => backing.set(key, value),
+    remove: (key) => backing.remove(key),
+    scan: (options) => backing.scan(options),
+  }
+
+  now += BANKED_RESET_WINDOW_PERSIST_INTERVAL_MS
+  injectOnSecondRead = true
+  const writerARacy = new BankedResetLedger(racyStorage, () => now)
+  await writerARacy.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 80, futureReset)]))
+
+  const history = await writerA.history("codex")
+  assert.equal(history?.events.length, 1, "instance B's event survived instance A's checkpoint write")
+  assert.equal(history?.events[0].type, "used")
+  assert.equal(history?.events[0].observedAt, now + 1)
+})
+
+test("two qualifying drops before removal mark the window ambiguous and omit the figure", async () => {
+  const storage = new MemoryStorage()
+  let now = 100_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+
+  const first = new BankedResetLedger(storage, () => now)
+  await first.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)]))
+  now += 60_000
+  await first.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
+  // Usage climbs again and drops sharply a second time before any removal.
+  now += 60_000
+  await first.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 80, futureReset)]))
+  now += 60_000
+  await first.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 2, futureReset)]))
+
+  // Ambiguity survives a restart and suppresses the figure on removal.
+  const second = new BankedResetLedger(storage, () => now)
+  now += 60_000
+  await second.record(snapshotWith("claude-agent", now, [], [win("7d", 2, futureReset)]))
+  const [event] = (await second.history("claude-agent"))?.events ?? []
+  assert.equal(event.type, "used")
+  assert.equal("windowValues" in event, false)
+})
+
+test("partial drop (90 -> 70) and claude-agent general resets omit figures", async () => {
+  const start = 110_000_000
+  const expiresAt = start + DAY
+  const futureReset = start + 7 * DAY
+
+  // 90 -> 70 does not land near empty (<= 5%), so no pending drop is captured.
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 70, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("claude-agent", now, [], [win("7d", 70, futureReset)]))
+    const [event] = (await ledger.history("claude-agent"))?.events ?? []
+    assert.equal(event.type, "used")
+    assert.equal("windowValues" in event, false)
+  }
+
+  // claude-agent general reset scope is unstated: record no figure.
+  {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("claude-agent", now, [{ kind: "general", count: 1, expiresAt }], [win("7d", 90, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("claude-agent", now, [], [win("7d", 0, futureReset + DAY)]))
+    const [event] = (await ledger.history("claude-agent"))?.events ?? []
+    assert.equal(event.type, "used")
+    assert.equal("windowValues" in event, false)
+  }
+})
+
+test("interleaved checkpoint write merges pending drops and ambiguity wins across two ledgers", async () => {
+  const backing = new MemoryStorage()
+  let now = 120_000_000
+  const expiresAt = now + DAY
+  const futureReset = now + 7 * DAY
+
+  const setup = new BankedResetLedger(backing, () => now)
+  await setup.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 90, futureReset)]))
+
+  // Instance A captures a pending drop at t+1m, and before its write commits,
+  // instance B records a second qualifying drop at t+2m (same checkedAt/inventory).
+  let injectOnSecondRead = false
+  let gets = 0
+  const racyStorage: StorageDomain = {
+    get: async (key) => {
+      gets += 1
+      if (injectOnSecondRead && gets === 2) {
+        let bNow = now
+        const writerB = new BankedResetLedger(backing, () => bNow)
+        await writerB.record(snapshotWith("claude-agent", bNow, [weekly(1, expiresAt)], [win("7d", 80, futureReset)]))
+        bNow = now + 60_000
+        await writerB.record(snapshotWith("claude-agent", bNow, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
+      }
+      return backing.get(key)
+    },
+    set: (key, value) => backing.set(key, value),
+    remove: (key) => backing.remove(key),
+    scan: (options) => backing.scan(options),
+  }
+
+  now += 60_000
+  injectOnSecondRead = true
+  const writerA = new BankedResetLedger(racyStorage, () => now)
+  await writerA.record(snapshotWith("claude-agent", now, [weekly(1, expiresAt)], [win("7d", 0, futureReset)]))
+
+  // Because A and B recorded distinct qualifying drops, the merged state must be ambiguous -> no figure.
+  const reader = new BankedResetLedger(backing, () => now + 180_000)
+  await reader.record(snapshotWith("claude-agent", now + 180_000, [], [win("7d", 0, futureReset)]))
+  const [event] = (await reader.history("claude-agent"))?.events ?? []
+  assert.equal(event.type, "used")
+  assert.equal("windowValues" in event, false, "merged ambiguity wins over single pending drop")
 })

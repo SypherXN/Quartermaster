@@ -463,6 +463,22 @@ function sanitizeBoostedModels(value) {
     .sort((left, right) => left.expiresAt - right.expiresAt)
 }
 
+const MAX_WINDOW_VALUES = 16
+const MAX_WINDOW_NAME = 80
+function sanitizeBankedWindowValues(value) {
+  if (!Array.isArray(value)) return undefined
+  const result = []
+  for (const item of value) {
+    if (result.length >= MAX_WINDOW_VALUES) break
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    if (typeof item.name !== "string" || item.name.length === 0 || item.name.length > MAX_WINDOW_NAME) continue
+    if (typeof item.usedPercent !== "number" || !Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) continue
+    const dropped = typeof item.dropped === "boolean" ? item.dropped : undefined
+    result.push({ name: item.name, usedPercent: item.usedPercent, ...(dropped === undefined ? {} : { dropped }) })
+  }
+  return result.length > 0 ? result : undefined
+}
+
 // Banked-reset history is derived telemetry: absent stays absent (never
 // observed), malformed events are dropped, and totals are recomputed from the
 // sanitized events so an upstream figure cannot reach the page unchecked.
@@ -481,9 +497,15 @@ export function sanitizeBankedResetHistory(value) {
     if (!(entry.expiresAt === null || entry.expiresAt === undefined || (Number.isFinite(entry.expiresAt) && entry.expiresAt >= 0))) continue
     if (!Number.isSafeInteger(totals[entry.type] + entry.count)) continue
     const model = entry.kind === "model" && typeof entry.model === "string" ? entry.model.trim().slice(0, 80) : ""
+    const windowValues = entry.type === "used" ? sanitizeBankedWindowValues(entry.windowValues) : undefined
+    const windowValuesAt = windowValues && wholeNumber(entry.windowValuesAt) && entry.windowValuesAt <= entry.observedAt
+      ? entry.windowValuesAt
+      : undefined
     totals[entry.type] += entry.count
     events.push({ observedAt: entry.observedAt, type: entry.type, kind: entry.kind,
-      ...(model ? { model } : {}), count: entry.count, expiresAt: entry.expiresAt ?? null })
+      ...(model ? { model } : {}), count: entry.count, expiresAt: entry.expiresAt ?? null,
+      ...(windowValues === undefined ? {} : { windowValues }),
+      ...(windowValuesAt === undefined ? {} : { windowValuesAt }) })
   }
   return { lastCheckedAt: value.lastCheckedAt ?? null, totals, events }
 }
