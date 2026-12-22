@@ -58,18 +58,6 @@ export function estimateComponentCosts(
   prices?: PriceTable,
   groupKey?: (record: TokenTelemetryRecord) => string,
 ) {
-  return componentCosts(records, rates, prices, true, groupKey)
-}
-
-// `honorUnknownCache` zeroes a cache rate flagged unknown, as the totals do.
-// Frozen snapshot pricing passes false so archived math is not repriced.
-function componentCosts(
-  records: readonly TokenTelemetryRecord[],
-  rates: readonly TokenRateConfig[],
-  prices: PriceTable | undefined,
-  honorUnknownCache: boolean,
-  groupKey?: (record: TokenTelemetryRecord) => string,
-) {
   const byKey = new Map(rates.map((rate) => [
     JSON.stringify([rate.providerID, rate.modelID, rate.variant ?? null]), rate,
   ]))
@@ -91,7 +79,7 @@ function componentCosts(
       summary.unpricedRecords += 1
       continue
     }
-    const rate = byKey.get(JSON.stringify([record.providerID, record.modelID, record.variant ?? null]))
+    const rate = byKey.size ? byKey.get(JSON.stringify([record.providerID, record.modelID, record.variant ?? null])) : undefined
     const catalog = rate ? undefined : selectPrice(prices?.get(modelKey), counts.input + counts.cacheRead)
     const terms = rate ?? catalog
     if (!terms) {
@@ -100,8 +88,8 @@ function componentCosts(
     }
     const inputRate = rate ? rate.inputPerMillion : catalog!.input
     const outputRate = rate ? rate.outputPerMillion : catalog!.output
-    const cacheReadRate = rate || (honorUnknownCache && catalog!.cacheReadKnown === false) ? 0 : catalog!.cacheRead
-    const cacheWriteRate = rate || (honorUnknownCache && catalog!.cacheWriteKnown === false) ? 0 : catalog!.cacheWrite
+    const cacheReadRate = rate || catalog!.cacheReadKnown === false ? 0 : catalog!.cacheRead
+    const cacheWriteRate = rate || catalog!.cacheWriteKnown === false ? 0 : catalog!.cacheWrite
     const input = counts.input * inputRate / 1_000_000
     const output = counts.output * outputRate / 1_000_000
     const cacheRead = counts.cacheRead * cacheReadRate / 1_000_000
@@ -193,9 +181,10 @@ export function estimateTokenCosts(
       continue
     }
     const tokens = counts.input + counts.output
-    const identity = record.providerID && record.modelID
+    const identity = byKey.size && record.providerID && record.modelID
       ? JSON.stringify([record.providerID, record.modelID, record.variant ?? null])
       : undefined
+    // Only built when config rates exist: it is a per-record allocation.
     const rate = identity ? byKey.get(identity) : undefined
     const catalog = rate || !record.providerID || !record.modelID
       ? undefined
@@ -388,13 +377,15 @@ export interface FrozenApiCost extends ApiComponentCost {
   unknownTokenRecords?: number
 }
 
+const positivePrice = (row: CatalogPrice): boolean =>
+  row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0
+
 /** All-zero catalog rows are subscription metadata, not a $0 API price. */
 export function positiveCatalogPrices(prices?: PriceTable): PriceTable {
   const table = new Map<string, CatalogPrice[]>()
   if (!prices) return table
   for (const [key, rows] of prices) {
-    const positive = rows.filter((row) =>
-      row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0)
+    const positive = rows.filter(positivePrice)
     if (positive.length) table.set(key, positive)
   }
   return table
@@ -405,13 +396,6 @@ function hasUnpricedCache(counts: NonNullable<TokenTelemetryRecord["counts"]>, p
     (counts.cacheWrite > 0 && (price === undefined || price.cacheWriteKnown === false))
 }
 
-function unknownCache(record: TokenTelemetryRecord, prices: PriceTable): boolean {
-  const counts = record.counts
-  if (!counts || !record.providerID || !record.modelID) return false
-  const row = selectPrice(prices.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
-  return row !== undefined && hasUnpricedCache(counts, row)
-}
-
 const incompleteCount = (record: TokenTelemetryRecord): boolean =>
   record.partial || record.usageStatus !== "reported" || record.counts === null
 
@@ -420,32 +404,56 @@ const blankApiComponent = (): ApiComponentCost => ({
   pricedRecords: 0, unpricedRecords: 0, cacheUnpricedRecords: 0, partialRecords: 0,
 })
 
-/** Per-record frozen API cost; undefined only when the row predates snapshots. */
-export function frozenApiCost(record: TokenTelemetryRecord): FrozenApiCost | undefined {
+// One report asks for the same record's cost several times. Ledger records are
+// not mutated after parsing, and the entry dies with its record.
+const frozenCosts = new WeakMap<TokenTelemetryRecord, Readonly<FrozenApiCost>>()
+
+/**
+ * Per-record frozen API cost; undefined only when the row predates snapshots.
+ * The result is shared between callers: read it, never write to it.
+ */
+export function frozenApiCost(record: TokenTelemetryRecord): Readonly<FrozenApiCost> | undefined {
   const snapshot = record.apiPrice
   if (!snapshot) return undefined
-  const key = record.providerID && record.modelID ? `${record.providerID}/${record.modelID}` : undefined
-  const table = new Map<string, CatalogPrice[]>()
-  if (key) {
-    const rows = positiveCatalogPrices(new Map([[key, snapshot.prices]])).get(key)
-    if (rows) table.set(key, [...rows])
-  }
-  const base = key ? componentCosts([record], [], table, false).get(key) : undefined
-  const priced = (base?.pricedRecords ?? 0) > 0
+  const known = frozenCosts.get(record)
+  if (known) return known
+  const identified = Boolean(record.providerID && record.modelID)
   const counts = record.counts
-  const tokens = counts && Number.isSafeInteger(counts.input + counts.output) ? counts.input + counts.output : undefined
-  return {
-    ...(base ?? blankApiComponent()),
-    pricedRecords: priced ? 1 : 0,
-    unpricedRecords: priced ? 0 : 1,
-    partialRecords: incompleteCount(record) ? 1 : 0,
-    cacheUnpricedRecords: key !== undefined && unknownCache(record, table) ? 1 : 0,
-    ...(tokens === undefined ? { unknownTokenRecords: 1 } : {
-      pricedTokens: priced ? tokens : 0,
-      unpricedTokens: priced ? 0 : tokens,
-      unknownTokenRecords: 0,
-    }),
+  // All-zero rows are subscription metadata, as in positiveCatalogPrices.
+  const rows = identified ? snapshot.prices.filter(positivePrice) : undefined
+  const price = counts && rows?.length ? selectPrice(rows, counts.input + counts.cacheRead) : undefined
+  const cost = blankApiComponent()
+  let priced = false
+  if (price && counts && Number.isSafeInteger(counts.input) && counts.input >= 0 &&
+    Number.isSafeInteger(counts.output) && counts.output >= 0) {
+    // Recorded rates are used as stored: an unknown cache rate is not zeroed.
+    const input = counts.input * price.input / 1_000_000
+    const output = counts.output * price.output / 1_000_000
+    const cacheRead = counts.cacheRead * price.cacheRead / 1_000_000
+    const cacheWrite = counts.cacheWrite * price.cacheWrite / 1_000_000
+    const total = input + output + cacheRead + cacheWrite
+    if (Number.isFinite(input) && Number.isFinite(output) && Number.isFinite(cacheRead) &&
+      Number.isFinite(cacheWrite) && Number.isFinite(total)) {
+      priced = true
+      cost.input += input
+      cost.output += output
+      cost.cacheRead += cacheRead
+      cost.cacheWrite += cacheWrite
+      cost.total += total
+    }
   }
+  const tokens = counts && Number.isSafeInteger(counts.input + counts.output) ? counts.input + counts.output : undefined
+  cost.pricedRecords = priced ? 1 : 0
+  cost.unpricedRecords = priced ? 0 : 1
+  cost.partialRecords = incompleteCount(record) ? 1 : 0
+  cost.cacheUnpricedRecords = counts && price && hasUnpricedCache(counts, price) ? 1 : 0
+  const result: FrozenApiCost = Object.assign(cost, tokens === undefined ? { unknownTokenRecords: 1 } : {
+    pricedTokens: priced ? tokens : 0,
+    unpricedTokens: priced ? 0 : tokens,
+    unknownTokenRecords: 0,
+  })
+  frozenCosts.set(record, result)
+  return result
 }
 
 /** Selected raw records only; legacy rows without a snapshot stay unknown. */

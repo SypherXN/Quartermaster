@@ -321,7 +321,15 @@ test("report memo invalidates on a turn ledger revision; prunes remove matching 
 function memoFixture(options?: { reportMemoTtlMs?: number }) {
   let clock = 1
   const state = { builds: 0, ledger: { revision: 0, onList: undefined as undefined | (() => void),
-    list: async () => { state.builds += 1; state.ledger.onList?.(); return [] }, listRollups: async () => [] } }
+    gate: undefined as undefined | Promise<void>,
+    list: async () => {
+      state.builds += 1
+      state.ledger.onList?.()
+      const gate = state.ledger.gate
+      state.ledger.gate = undefined
+      await gate
+      return []
+    }, listRollups: async () => [] } }
   const reporting = {
     projectID: "project-a", tokenLedger: state.ledger,
     errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
@@ -330,6 +338,51 @@ function memoFixture(options?: { reportMemoTtlMs?: number }) {
   const testContext = context(undefined, reporting, undefined, undefined, options)
   return { ...testContext, state, tick: () => { clock += 1 } }
 }
+
+// Starts a report and holds its build open until release() is called.
+async function heldReport(fixture: ReturnType<typeof memoFixture>, client: ReturnType<ReturnType<typeof memoFixture>["client"]>, input: Record<string, unknown>) {
+  let release!: () => void
+  fixture.state.ledger.gate = new Promise<void>((resolve) => { release = resolve })
+  const entered = new Promise<void>((resolve) => { fixture.state.ledger.onList = () => { fixture.state.ledger.onList = undefined; resolve() } })
+  const result = client.report(input)
+  await entered
+  // A later build must get a later clock reading than this one.
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  return { result, release }
+}
+
+test("a slow build does not evict a range that was built while it ran", async () => {
+  const fixture = memoFixture()
+  await fixture.register()
+  const client = fixture.client()
+  const all = await heldReport(fixture, client, {})
+  const ranged = await client.report({ since: 1_000_000 })
+  all.release()
+  const whole = await all.result
+  assert.equal(await client.report({ since: 1_000_000 }), ranged)
+  assert.equal(await client.report({}), whole)
+  assert.equal(fixture.state.builds, 2)
+})
+
+test("a slow build does not replace a later-started report of the same range", async () => {
+  for (const [older, newer] of [
+    [{}, { refresh: true }],
+    [{ since: 1_000_000 }, { since: 1_000_000, refresh: true }],
+    [{ since: 1_000_000 }, { since: 1_000_001, refresh: true }],
+  ]) {
+    const fixture = memoFixture()
+    await fixture.register()
+    const client = fixture.client()
+    const slow = await heldReport(fixture, client, older!)
+    fixture.tick()
+    const fresh = await client.report(newer!)
+    slow.release()
+    assert.notEqual(await slow.result, fresh)
+    const { refresh: _refresh, ...again } = newer as { since?: number; refresh?: boolean }
+    assert.equal(await client.report(again), fresh)
+    assert.equal(fixture.state.builds, 2)
+  }
+})
 
 test("a revision that moves during a build is not claimed by the memo", async () => {
   const fixture = memoFixture()
@@ -370,8 +423,46 @@ test("the dashboard and report pages keep separate memo slots", async () => {
   assert.equal(await client.report({ limit: 100, offset: 0 }), dashboard, "the 50-row read did not evict the dashboard")
   assert.equal(await client.report({ limit: 50, offset: 0 }), page)
   assert.equal(fixture.state.builds, 2)
-  await client.report({ limit: 10, offset: 0 })
-  assert.equal(fixture.state.builds, 3, "a third distinct request rebuilds and keeps at most two slots")
+  for (const limit of [10, 11, 12, 13, 14]) await client.report({ limit })
+  assert.equal(fixture.state.builds, 7)
+  await client.report({ limit: 100, offset: 0 })
+  assert.equal(fixture.state.builds, 8, "the slots are bounded: the oldest of seven requests was evicted")
+})
+
+test("a rolling range reuses its report; other ranges, refresh and new writes do not", async () => {
+  const fixture = memoFixture()
+  await fixture.register()
+  const client = fixture.client()
+  const day = 86_400_000
+  const now = 100 * day
+  const all = await client.report({})
+  const oneDay = await client.report({ since: now - day })
+  const week = await client.report({ since: now - 7 * day })
+  const month = await client.report({ since: now - 30 * day })
+  const page = await client.report({ limit: 100 })
+  assert.equal(fixture.state.builds, 5)
+
+  assert.equal(await client.report({ since: now - day + 2_000 }), oneDay)
+  assert.equal(await client.report({ since: now - 7 * day + 2_000 }), week)
+  assert.equal(await client.report({ since: now - 30 * day + 2_000 }), month)
+  assert.equal(await client.report({}), all)
+  assert.equal(await client.report({ limit: 100 }), page)
+  assert.equal(fixture.state.builds, 5, "four ranges and the report page are all held")
+
+  await client.report({ since: now - day - 1 })
+  assert.equal(fixture.state.builds, 6, "an earlier since would be missing steps")
+  await client.report({ since: now - day + 30_000 })
+  assert.equal(fixture.state.builds, 7, "since moved further than the clock did")
+  await client.report({ since: now - day, until: now })
+  await client.report({ since: now - day + 1, until: now })
+  assert.equal(fixture.state.builds, 9, "a bounded range matches exactly")
+  const forced = await client.report({ since: now - 7 * day + 2_000, refresh: true })
+  assert.notEqual(forced, week)
+  assert.equal(fixture.state.builds, 10)
+  assert.equal(await client.report({ since: now - 7 * day + 2_000 }), forced, "the forced read replaced the older one")
+  fixture.state.ledger.revision += 1
+  await client.report({ since: now - 30 * day + 2_000 })
+  assert.equal(fixture.state.builds, 11)
 })
 
 test("report helper returns explicit missing-service outcome", async () => {

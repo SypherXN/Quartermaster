@@ -25,7 +25,11 @@ export const QUARTERMASTER_API_VERSION = 1 as const
 // Deliberately not a multiple of the page's 30 s poll: a poll at ~29 s must not
 // alternate between a hit and a rebuild, and a hit is at most one poll stale.
 export const REPORT_MEMO_TTL_MS = 42_000
-const REPORT_MEMO_SLOTS = 2
+// The dashboard's four ranges, /api/report, and one spare.
+const REPORT_MEMO_SLOTS = 6
+// A rolling range sends since = now - span, so its since moves with the clock.
+// This covers the delay between the caller reading that clock and the call here.
+const REPORT_MEMO_SINCE_SLACK_MS = 5_000
 export type ReportingServices = {
   projectID: string
   tokenLedger: TokenLedger
@@ -499,7 +503,9 @@ export async function registerQuartermasterRpc(
   // the other inputs (prices, attribution, direct usage, errors) that carry no
   // revision of their own. `at` is the build START, the clock the content has.
   const reportMemoTtlMs = options?.reportMemoTtlMs ?? REPORT_MEMO_TTL_MS
-  let reportMemos: { key: string; revision: number | undefined; at: number; report: Awaited<ReturnType<typeof buildQuartermasterReport>> }[] = []
+  // `seq` orders builds by start; two can share a millisecond.
+  let reportMemos: { key: string; since: number | undefined; revision: number | undefined; at: number; seq: number; report: Awaited<ReturnType<typeof buildQuartermasterReport>> }[] = []
+  let reportBuilds = 0
   return ctx.rpc.register(QUARTERMASTER_RPC, {
     async selectModule(input, call) {
       if (!moduleInput(input, false)) throw call.error("invalid_input", "Invalid module selection.", { path: "module", message: "expected only a non-empty module" })
@@ -682,24 +688,53 @@ export async function registerQuartermasterRpc(
       // revision would claim knowledge the report does not contain. If the build
       // itself folds, the next poll rebuilds once; that is the accepted cost.
       // Both counters only grow, so their sum changes whenever either ledger does.
-      const tokenRevision = reporting.tokenLedger.revision
-      const revision = tokenRevision === undefined ? undefined : tokenRevision + (reporting.turnLedger?.revision ?? 0)
+      const currentRevision = () => {
+        const tokenRevision = reporting.tokenLedger.revision
+        return tokenRevision === undefined ? undefined : tokenRevision + (reporting.turnLedger?.revision ?? 0)
+      }
+      const revision = currentRevision()
       // `generatedAt` and `freshness` repeat on a memo hit: the same ledger state
       // is described by the same report, and the page polls for the figures.
-      const memoKey = JSON.stringify([limit, offset, query.since ?? null, query.until ?? null,
+      const memoKey = JSON.stringify([limit, offset, query.since === undefined, query.until ?? null,
         input.projectID ?? null, input.projects ?? null])
       const now = Date.now()
+      const seq = ++reportBuilds
+      // Takes the clock and revision as arguments: after a build both have moved.
+      const live = (entry: (typeof reportMemos)[number], time: number, current: number | undefined) =>
+        entry.revision === current && time >= entry.at && time - entry.at < reportMemoTtlMs
+      // With no until, a saved report also answers a since that moved forward by
+      // no more than the time since it was built: the same rolling range. It can
+      // then include steps up to (TTL + slack) older than the requested since,
+      // and its `range.since` says which since it used. With an until, or for a
+      // since that moved back, only the exact since matches.
+      const sameRange = (older: { since: number | undefined; at: number }, newer: { since: number | undefined; at: number }) => {
+        if (older.since === newer.since) return true
+        if (query.until !== undefined) return false
+        const moved = newer.since! - older.since!
+        return moved > 0 && moved <= newer.at - older.at + REPORT_MEMO_SINCE_SLACK_MS
+      }
+      const request = { since: query.since, at: now }
       const reused = input.refresh === true ? undefined : reportMemos.find((entry) =>
-        entry.key === memoKey && entry.revision === revision && now >= entry.at && now - entry.at < reportMemoTtlMs)
+        entry.key === memoKey && live(entry, now, revision) && sameRange(entry, request))
       const report = reused?.report ?? await buildQuartermasterReport({
         ...reporting,
         plans: reporting.plans ?? expandPlans(config),
         catalog: reporting.catalog ?? (() => readCatalogSnapshot(() => ctx.model.list())),
       }, query, input.refresh === true, { names, merge, exclude, known, fallback })
       if (!reused) {
-        // Two slots: the dashboard (limit 100) and /api/report (limit 50) differ by key.
-        const kept = reportMemos.filter((entry) => entry.key !== memoKey)
-        reportMemos = [{ key: memoKey, revision, at: now, report }, ...kept].slice(0, REPORT_MEMO_SLOTS)
+        // Replace the older build of this range and drop entries that can no
+        // longer match, so a moving since never crowds out the other ranges.
+        // Other requests may have stored while this one built, so judge the
+        // entries by the clock and revision now, not the ones it started with.
+        const done = Date.now()
+        const current = currentRevision()
+        const entry = { key: memoKey, since: query.since, revision, at: now, seq, report }
+        const kept = reportMemos.filter((other) => live(other, done, current))
+        // A build that is already outdated, or that a later-started one of the
+        // same range beat to the memo, is returned but not saved.
+        const superseded = kept.some((other) => other.key === memoKey && other.seq > seq && sameRange(entry, other))
+        reportMemos = !live(entry, done, current) || superseded ? kept : [entry, ...kept.filter((other) =>
+          !(other.key === memoKey && other.seq < seq && sameRange(other, entry)))].slice(0, REPORT_MEMO_SLOTS)
       }
       // Opt-in only; ranged/paged requests must not replace the all-time snapshot.
       if (process.env.QUARTERMASTER_REPORT_CACHE && query.since === undefined && query.until === undefined && offset === 0) {

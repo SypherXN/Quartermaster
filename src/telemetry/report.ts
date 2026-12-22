@@ -1296,10 +1296,13 @@ function cacheWritesAfterCompaction(
   included?: ReadonlySet<string>,
 ): Map<string, { afterCompaction: number; other: number }> {
   const writes = new Map<string, Array<{ at: number; write: number; count: boolean }>>()
+  // sessionKey is a SHA-256: hash each session once, not each of its records.
+  const hashed = new Map<string, string>()
   for (const record of records) {
     const cache = knownCache(record)
     if (!cache || cache.cacheWrite === 0) continue
-    const key = sessionKey(record.hostSessionID)
+    let key = hashed.get(record.hostSessionID)
+    if (key === undefined) hashed.set(record.hostSessionID, key = sessionKey(record.hostSessionID))
     const list = writes.get(key) ?? []
     // A write outside the report still consumes the post-compaction slot so a
     // later in-range write is not labeled as the rebuild.

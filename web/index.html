@@ -705,7 +705,7 @@ function timeText(timestamp,now=Date.now()){
 function costText(costs){const values=costs?.currencies;return Array.isArray(values)&&values.length?values.map(item=>`${number(item.estimatedAmount)} ${item.currency}`).join(' + '):'Not priced'}
 function hostCostText(costs){const host=costs?.hostReported;if(!host||!known(host.amount))return null;const missing=known(host.missingRecords)&&host.missingRecords>0?` · ${number(host.missingRecords)} step${host.missingRecords===1?'':'s'} unpriced` : '';return `${number(host.amount)} ${host.currency||'USD'}${missing}`}
 function providerDimensions(){return (currentReport?.dimensions?.items||[]).filter(item=>item.dimension==='provider')}
-function telemetryIssue(){return dashboardData&&!currentReport?`Telemetry unavailable.${typeof dashboardData.reportError==='string'&&dashboardData.reportError?` ${dashboardData.reportError}`:''}`:''}
+function telemetryIssue(){return dashboardData&&!currentReport&&!rangePending()?`Telemetry unavailable.${typeof dashboardData.reportError==='string'&&dashboardData.reportError?` ${dashboardData.reportError}`:''}`:''}
 function paintProjectLabel(){
  const projectID=dashboardData?.projectID??currentReport?.projectID
  const project=document.querySelector('#project-label');if(project)project.textContent=projectID?`PROJECT / ${projectID}`:settingsRead?'CONNECTED':'—'
@@ -714,13 +714,14 @@ function paintOverview(){
  const report=currentReport, snapshot=dashboardData||report, totals=report?.totals, plans=snapshot?.plans??report?.plans
  const providers=catalogData?.providers
  const hostCost=report?hostCostText(report.costs):null
- mount('#overview-stats',stat('Observed tokens',number(totals?.observedTokens),telemetryIssue()?'Telemetry unavailable':'Input, output, reasoning and cache · partial telemetry',true),stat('Routing plans',plans?number(Object.keys(plans).length):'—','From the running host'),stat('Catalog providers',Array.isArray(providers)?number(providers.length):'—','Metadata · not a connectivity check'),stat('Estimated cost',report?(hostCost??costText(report.costs)):'—',hostCost?'Host-reported per step · not an invoice':'Partial estimate · not a bill'))
+ mount('#overview-stats',stat('Observed tokens',number(totals?.observedTokens),rangePending()?rangePendingText():telemetryIssue()?'Telemetry unavailable':'Input, output, reasoning and cache · partial telemetry',true),stat('Routing plans',plans?number(Object.keys(plans).length):'—','From the running host'),stat('Catalog providers',Array.isArray(providers)?number(providers.length):'—','Metadata · not a connectivity check'),stat('Estimated cost',report?(hostCost??costText(report.costs)):'—',hostCost?'Host-reported per step · not an invoice':'Partial estimate · not a bill'))
  const rows=[...providerDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0)), max=Math.max(0,...rows.map(item=>item.observedTokens||0))
   const providerLabel=item=>{const name=item.value||'Unattributed';if(item.unknownCacheRecords>0||item.cacheHitRate===null||!known(item.cacheHitRate))return name;return `${name} · ${Math.round(item.cacheHitRate*100)}% cache hit`}
   mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
   paintProjectLabel()
   paintOverviewBanked()
    paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsServed();paintModelsCompaction();paintPlugins()
+   if(rangePending())paintRangePending()
  }
     // Model rows carry value "provider/model"; agents and plugins are already folded in.
   function modelDimensions(){return (currentReport?.dimensions?.items||[]).filter(item=>item.dimension==='model')}
@@ -1122,6 +1123,7 @@ function partialUsedText(value){
  return `at least $${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:value<1?4:2,roundingMode:'floor'})} used`
 }
 function paintBudgets(){
+ if(rangePending()&&dashboardData)return // budgets count all history, so a range switch does not change them
  const mountNode=document.querySelector('#budget-readings');if(!mountNode)return
  const items=Array.isArray(currentReport?.budgets)?currentReport.budgets.filter(item=>item&&typeof item==='object'):[]
  if(!items.length){mountNode.replaceChildren();return}
@@ -1140,7 +1142,9 @@ function paintBudgets(){
  mountNode.replaceChildren(h('div',{class:'plan settings-card'},h('p',{class:'hint',text:'Budget readings count all history and are observed lower bounds, not a bill.'}),...rows))
 }
 const RANGES={'24h':{label:'last 24 hours',ms:86400000},'7d':{label:'last 7 days',ms:604800000},'30d':{label:'last 30 days',ms:2592000000},all:{label:'all history',ms:0}}
-let activeRange='all', shownProjects=[]
+// rangeState: idle, loading (no figures yet), updating, failed (kept figures), reverted, unavailable.
+let activeRange='all', shownProjects=[], rangeState='idle'
+const rangePending=()=>rangeState==='loading'||rangeState==='unavailable'
 // Which project rows are expanded; kept across the 30s repaint.
 const expandedProjects=new Set()
 const expandedModels=new Set()
@@ -1213,7 +1217,19 @@ function sessionBlock(kind,id){
 function paintRange(){
  for(const button of document.querySelectorAll?.('#range-presets button[data-range]') ?? [])button.setAttribute('aria-pressed',String(button.getAttribute('data-range')===activeRange))
  const range=currentReport?.range, note=typeof range?.budgets==='string'&&range.budgets==='all-history'?' Budgets always count all history.':''
- const active=document.querySelector('#range-active');if(active)active.textContent=`Range: ${RANGES[activeRange].label}.${note}`
+ const active=document.querySelector('#range-active');if(active)active.textContent=`Range: ${RANGES[activeRange].label}.${note}${rangeNote()}`
+}
+function rangeNote(){
+ const from=()=>timeText(snapshotTime(dashboardData))
+ return rangeState==='loading'?' Loading…':rangeState==='unavailable'?' Could not load.':rangeState==='updating'?` Updating… Showing figures from ${from()}.`:rangeState==='failed'?` Could not update. Showing figures from ${from()}.`:rangeState==='reverted'?` Could not load ${RANGES[failedRange].label}.`:''
+}
+function rangePendingText(){return rangeState==='loading'?`Loading ${RANGES[activeRange].label}…`:`Could not load ${RANGES[activeRange].label}.`}
+// No figures for this range yet: say so everywhere instead of showing zeros or another range.
+function paintRangePending(){
+ const title=rangePendingText(), detail=rangeState==='loading'?'Reading the ledger. This can take a few seconds.':rangeFailure
+ for(const id of ['models-stats','projects-stats','agents-stats','providers-stats','plugins-stats'])mount(`#${id}`,stat('Observed tokens','—',title,true))
+ for(const id of ['models-cost','models-table','models-compaction','projects-table','agents-table','providers-table','overview-chart','overview-direct'])mount(`#${id}`,empty(title,detail))
+ setMessage('#models-attention',title)
 }
 function paintProjects(){
  paintRange()
@@ -1329,7 +1345,7 @@ function csvCell(value){
  return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text
 }
 function exportUsageCsv(){
- if(!shownProjects.length){setDashboardStatus('No projects to export.');return}
+ if(!shownProjects.length){setDashboardStatus(rangePending()?`${rangePendingText()} There is nothing to export yet.`:'No projects to export.');return}
   const head=['projectID','projectName','sessions','records','observedTokens','unknownTokenRecords','models','lastObservedAt']
  const lines=[head.join(',')]
  for(const item of shownProjects){
@@ -1388,7 +1404,7 @@ function maybeLoadCatalog(){
   return refreshCatalog()
 }
 function maybeLoadWorkspace(){
-  if(dashboardData)return
+  if(dashboardData||rangeRequests.size)return
   const button=document.querySelector('#refresh-quota')
   if(!button||button.disabled)return
   try{const protocol=location.protocol;if(protocol!=='http:'&&protocol!=='https:')return}catch{return}
@@ -3289,6 +3305,9 @@ function renderCatalog(data){
   catalogData={generatedAt:epoch(data?.generatedAt),providers:list.map(normalizeCatalogProvider)}
     catalogSuggestions();for(const update of variantRefreshers)update();paintShortlist();paintCatalog();paintOverview();paintUsage()
 }
+const reportOf=data=>asReport(data?.report)||asReport(data)
+// A memoised report is older than its envelope, so use the time its totals are from.
+function snapshotTime(data){const reportTime=epoch(reportOf(data)?.generatedAt);return data?.reportReused===true&&reportTime!==undefined?reportTime:(epoch(data?.generatedAt)??reportTime)}
 function renderDashboard(data){
   if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Unsupported dashboard')
   dashboardData=data
@@ -3300,26 +3319,107 @@ function renderDashboard(data){
   const hasUsage=Array.isArray(data.usage)||!!data.availability||!!data.sources||!!report?.availability||Array.isArray(listed)
   usageData=hasUsage?attachCooldowns(usage||[], listed):null
   paintOverview();paintUsage()
-  const reportTime=epoch(report?.generatedAt),when=data.reportReused===true&&reportTime!==undefined?reportTime:(epoch(data.generatedAt)??reportTime) /* a memoised report is older than its envelope: stamp the sentence with the time its totals are from */
+  const when=snapshotTime(data)
     setDashboardStatus(`Workspace snapshot ${timeText(when)}. ${telemetryIssue()||'Telemetry shown from the report timestamp.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`)
   const quotaStatus=data.availability?.status||report?.availability?.status
     setMessage('#quota-status',`${hasUsage?`Quota snapshot ${timeText(epoch(data.availability?.updatedAt)??epoch(data.updatedAt))}.${typeof quotaStatus==='string'?` Source status: ${quotaStatus}.`:''}`:'No quota payload in this workspace snapshot.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`.trim())
 }
-async function refreshWorkspace(range=activeRange,silent=false){
- if(!Object.hasOwn(RANGES,range))range=activeRange
- const buttons=['#refresh-dashboard','#refresh-quota','#export-usage-csv'];for(const selector of buttons){const node=document.querySelector(selector);if(node)node.disabled=true}
- const presets=[...(document.querySelectorAll?.('#range-presets button') ?? [])];for(const node of presets)node.disabled=true
- if(!silent){setDashboardStatus('Reading workspace…');setMessage('#quota-status','Reading quota…')}
- try{
-  const params=[];if(RANGES[range].ms)params.push(`since=${Date.now()-RANGES[range].ms}`);if(!silent)params.push('refresh=1') /* the 30 s poll is silent and may hit the report memo; a click asks for a fresh read */;const since=params.length?`?${params.join('&')}`:''
-  const response=await fetch(`/api/dashboard${since}`,{cache:'no-store',credentials:'same-origin'})
-  if(!response.ok)throw Error('Gateway unavailable')
-  const data=await response.json();activeRange=range;renderDashboard(data)
- }catch{
-  setDashboardStatus(`Could not refresh${range!==activeRange?` for ${RANGES[range].label}`:''}. Start the opted-in local gateway, then try again. Any previous snapshot stays visible.`)
-  setMessage('#quota-status','Could not refresh quota. Any previous snapshot stays visible; its timestamps have not changed.')
- }finally{for(const selector of buttons)document.querySelector(selector).disabled=false;for(const node of presets)node.disabled=false}
+// The last response per time range, in memory only. A visited range shows at once and updates in
+// the background; figures on screen always belong to activeRange, never to the range before it.
+const rangeSnapshots=new Map(), rangeRequests=new Map()
+let latestWorkspace=null, readSeq=0, readGeneration=0, forcedReads=0, shownRange=null, failedRange=null, rangeFailure=''
+// Quota, plans and cooldowns do not depend on the range, so an older range snapshot takes them
+// from the newest response instead of moving them back in time.
+// Returns false when the response cannot be painted; that snapshot is dropped so it never blocks the range.
+function renderRange(range){
+ const own=rangeSnapshots.get(range).data, latest=latestWorkspace?.data
+ const views=[own]
+ if(latest&&latest!==own&&'report' in latest&&'report' in own)views.unshift({...latest,report:own.report,reportError:own.reportError,reportReused:own.reportReused,generatedAt:own.generatedAt})
+ for(const view of views){
+  try{renderDashboard(view)}catch{latestWorkspace=null;continue}
+  shownRange=range
+  if(rangeState==='updating')setDashboardStatus(`Workspace snapshot ${timeText(snapshotTime(dashboardData))}. Updating in the background…`)
+  return true
+ }
+ rangeSnapshots.delete(range)
+ dashboardData=currentReport=usageData=null
+ paintUsage()
+ return false
 }
+function openRange(range,silent,force){
+ const changed=range!==activeRange
+ activeRange=range
+ let shown=rangeSnapshots.has(range)
+ if(shown&&(changed||!silent)){rangeState='updating';shown=renderRange(range)}
+ if(!shown){
+  if(rangeState!=='loading'||changed){rangeState='loading';currentReport=null;paintOverview()}
+  status.textContent=`Loading ${RANGES[range].label}…`
+  setDashboardStatus(`Loading ${RANGES[range].label}…`)
+  if(!dashboardData)setMessage('#quota-status','Reading quota…')
+ }
+ if(force)setMessage('#quota-status','Reading quota…')
+}
+function paintRefreshButtons(){for(const selector of ['#refresh-dashboard','#refresh-quota']){const node=document.querySelector(selector);if(node)node.disabled=forcedReads>0}}
+// Only the Refresh buttons force a rebuild. Everything else may be answered from the report memo.
+function refreshWorkspace(range=activeRange,silent=false,force=false){
+ if(!Object.hasOwn(RANGES,range))range=activeRange
+ openRange(range,silent,force)
+ const running=rangeRequests.get(range)
+ if(running&&(running.force||!force))return running.promise
+ const request={force}
+ rangeRequests.set(range,request)
+ return request.promise=readRange(range,request)
+}
+async function readRange(range,request){
+ const seq=++readSeq, generation=readGeneration
+ let failure='', unreachable=false, kept
+ if(request.force){forcedReads++;paintRefreshButtons()}
+ try{
+  const params=[];if(RANGES[range].ms)params.push(`since=${Date.now()-RANGES[range].ms}`);if(request.force)params.push('refresh=1')
+  const response=await fetch(`/api/dashboard${params.length?`?${params.join('&')}`:''}`,{cache:'no-store',credentials:'same-origin'})
+  if(!response.ok)throw Error('Gateway unavailable')
+  const data=await response.json()
+  if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Unsupported dashboard')
+  // Applied options make earlier reads out of date; a newer read of this range also wins.
+  kept=rangeSnapshots.get(range)
+  if(generation!==readGeneration||kept?.seq>seq)return
+  if(!(latestWorkspace?.seq>seq))latestWorkspace={seq,data}
+  if(!reportOf(data)&&reportOf(kept?.data))failure=typeof data.reportError==='string'&&data.reportError?`${data.reportError}.`:'Telemetry unavailable.'
+  else rangeSnapshots.set(range,{seq,data})
+ }catch{
+  if(generation!==readGeneration||rangeSnapshots.get(range)?.seq>seq)return
+  failure='Start the opted-in local gateway, then try again.';unreachable=true
+ }finally{
+  if(rangeRequests.get(range)===request)rangeRequests.delete(range)
+  if(request.force){forcedReads--;paintRefreshButtons()}
+ }
+ // A late answer for a range the user has left is kept for later, not shown.
+ if(range!==activeRange)return
+ const label=RANGES[range].label, busy=rangeRequests.has(range)
+ if(!failure){
+  rangeState=busy?'updating':'idle'
+  if(renderRange(range))return
+  failure='The gateway sent a response this page cannot show.'
+  if(kept)rangeSnapshots.set(range,kept)
+  if(busy){openRange(range,false,false);return}
+ }
+ if(busy)return
+ rangeFailure=failure
+ const show=(target,state)=>{if(!rangeSnapshots.has(target))return false;activeRange=target;rangeState=state;if(unreachable&&target===range){paintRange();return true}return renderRange(target)}
+ if(show(range,'failed')){
+  setDashboardStatus(`Could not refresh ${label}. ${failure} Still showing the snapshot from ${timeText(snapshotTime(dashboardData))}.`)
+ }else if(shownRange&&shownRange!==range&&(failedRange=range,show(shownRange,'reverted'))){
+  // Nothing to show for this range: back to the last one that has figures.
+  syncRangeHash()
+  setDashboardStatus(`Could not load ${label}. ${failure} Showing ${RANGES[shownRange].label} from ${timeText(snapshotTime(dashboardData))} instead.`)
+ }else{
+  activeRange=range;rangeState='unavailable';paintOverview()
+  status.textContent='No report loaded.'
+  setDashboardStatus(`Could not load ${label}. ${failure}`)
+ }
+ if(unreachable||!dashboardData)setMessage('#quota-status','Could not refresh quota. Any previous snapshot stays visible; its timestamps have not changed.')
+}
+function syncRangeHash(){if(resolveRoute().route==='usage')history.replaceState(null,'',activeRange==='all'?'#usage':`#usage?range=${activeRange}`)}
 async function refreshCatalog(){
  const button=document.querySelector('#refresh-providers');button.disabled=true;setMessage('#catalog-status','Reading the OpenCode catalog…')
  try{
@@ -4728,19 +4828,24 @@ async function applyChanges(){
     show(saved)
     if(capsChanged){modelRatesGeneration++;modelRatesCache.clear();paintUsage()}
     optionsStatus.textContent='Applied. The current session is unchanged. The next assignment uses these options.'
-    if(dashboardData)void refreshWorkspace(activeRange,true)
+    // New options can change every range, so drop the other snapshots and any read already under way.
+    if(dashboardData||rangeRequests.size){
+      readGeneration++;rangeRequests.clear()
+      for(const range of [...rangeSnapshots.keys()])if(range!==activeRange)rangeSnapshots.delete(range)
+      void refreshWorkspace(activeRange,true)
+    }
   }catch(error){optionsStatus.textContent=error.message||'Could not apply changes.'}
   finally{lockOptions(false);paintAccess()}
 }
 document.querySelector('#apply-options').addEventListener('click',applyChanges)
 for(const applySelector of['#apply-routing','#apply-pools']){const button=document.querySelector(applySelector);if(button)button.addEventListener('click',applyChanges)}
 function bind(selector,type,handler){const node=document.querySelector(selector);if(node&&typeof node.addEventListener==='function')node.addEventListener(type,handler)}
-bind('#refresh-dashboard','click',()=>{void refreshWorkspace()})
-bind('#refresh-quota','click',()=>{void refreshWorkspace()})
+bind('#refresh-dashboard','click',()=>{void refreshWorkspace(activeRange,false,true)})
+bind('#refresh-quota','click',()=>{void refreshWorkspace(activeRange,false,true)})
 bind('#export-usage-csv','click',exportUsageCsv)
 for(const button of document.querySelectorAll?.('#range-presets button[data-range]') ?? [])button.addEventListener('click',()=>{
  const range=button.getAttribute('data-range')
- if(Object.hasOwn(RANGES,range))void refreshWorkspace(range).then(()=>{if(activeRange===range)history.replaceState(null,'',range==='all'?'#usage':`#usage?range=${range}`)})
+ if(Object.hasOwn(RANGES,range)){void refreshWorkspace(range);syncRangeHash()}
 })
 bind('#refresh-providers','click',()=>{void refreshCatalog()})
 bind('#model-search','input',()=>paintCatalog())
@@ -4818,7 +4923,7 @@ function autoRefresh(){
   if(document.visibilityState!=='visible')return
   if(quietRefreshRoutes.has(resolveRoute().route))return
   const guard=document.querySelector('#refresh-quota')
-  if(!guard||guard.disabled)return
+  if(!guard||guard.disabled||rangeRequests.has(activeRange))return
   void refreshWorkspace(activeRange,true)
 }
 setInterval(autoRefresh,AUTO_REFRESH_MS)

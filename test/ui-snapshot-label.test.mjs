@@ -76,13 +76,13 @@ test("the snapshot sentence shows the report's own time when a memoised report i
   assert.ok(sentence().includes(new Date(envelope).toLocaleString()), "a gateway that does not say keeps the envelope time")
 })
 
-test("a click asks for a fresh report; the silent poll does not", async () => {
+test("only a forced refresh asks for a rebuild; polls and range switches do not", async () => {
   const { context, urls } = await harness()
   runInContext("refreshWorkspace(activeRange,true)", context)
-  runInContext("refreshWorkspace(activeRange)", context)
+  runInContext("refreshWorkspace(activeRange,false,true)", context)
   runInContext("refreshWorkspace('24h')", context)
   assert.equal(urls.length, 3)
-  assert.ok(!urls[0].includes("refresh=1"), `poll: ${urls[0]}`)
-  assert.ok(urls[1].includes("refresh=1"), `click: ${urls[1]}`)
-  assert.match(urls[2], /^\/api\/dashboard\?since=\d+&refresh=1$/, "a range click keeps its since and asks for a fresh read")
+  assert.equal(urls[0], "/api/dashboard")
+  assert.equal(urls[1], "/api/dashboard?refresh=1")
+  assert.match(urls[2], /^\/api\/dashboard\?since=\d+$/, "a range switch keeps its since and may reuse the report memo")
 })

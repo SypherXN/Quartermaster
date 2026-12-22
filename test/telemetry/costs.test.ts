@@ -252,3 +252,33 @@ test("without fallback prices costs stay direct-only and omit the fallback block
   assert.equal(estimateTokenCosts(records, [], undefined, { fallbackPrices: quota }).unpricedRecords, 0)
   assert.equal(estimateTokenCosts(records, [{ providerID: "provider-a", modelID: "sub", inputPerMillion: 1, outputPerMillion: 1, currency: "USD", source: "fixture", asOf: 100 }], undefined, { fallbackPrices: quota }).apiEquivalentFallback!.pricedRecords, 0)
 })
+
+test("a repeated frozen cost matches the first and picks the tier of its own record", () => {
+  const price = (tierSize: number | null, input: number): CatalogPrice => ({ tierSize, input, output: 0, cacheRead: 0, cacheWrite: 0 })
+  const apiPrice = { recordedAt: 100, source: "catalog" as const, prices: [price(null, 1), price(1_000, 2), price(null, 0)] }
+  const small = { ...row("small", "model-a", null, { input: 1_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }), apiPrice }
+  const large = { ...row("large", "model-a", null, { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }), apiPrice }
+  for (const [record, total] of [[small, 0.002], [large, 2], [small, 0.002]] as const) {
+    assert.equal(frozenApiCost(record)?.total, total)
+    assert.deepEqual(frozenApiCost(record), frozenApiCost(structuredClone(record)))
+  }
+})
+
+test("frozen cost leaves bad counts, overflow and unidentified rows unpriced", () => {
+  const frozen = (record: ReturnType<typeof row>, inputRate = 1) => frozenApiCost({
+    ...record,
+    apiPrice: { recordedAt: 100, source: "catalog", prices: [{ tierSize: null, input: inputRate, output: 1, cacheRead: 1, cacheWrite: 1 }] },
+  })
+  const unpriced = {
+    currency: "USD", input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0,
+    pricedRecords: 0, unpricedRecords: 1, partialRecords: 0, cacheUnpricedRecords: 0,
+  }
+  const known = (tokens: number) => ({ ...unpriced, pricedTokens: 0, unpricedTokens: tokens, unknownTokenRecords: 0 })
+  const use = (input: number, output: number, cacheRead = 0) => ({ input, output, reasoning: 0, cacheRead, cacheWrite: 0 })
+
+  assert.deepEqual(frozen(row("negative", "model-a", null, use(-1, 5))), known(4))
+  assert.deepEqual(frozen(row("fraction", "model-a", null, use(1.5, 5.5))), known(7))
+  assert.deepEqual(frozen(row("unsafe", "model-a", null, use(2 ** 53, 0))), { ...unpriced, unknownTokenRecords: 1 })
+  assert.deepEqual(frozen(row("overflow", "model-a", null, use(2_000_000, 0)), Number.MAX_VALUE), known(2_000_000))
+  assert.deepEqual(frozen(row("unidentified", null, null, use(10, 5, 100))), known(15))
+})
