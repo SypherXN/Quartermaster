@@ -2,7 +2,7 @@ import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
 import { QUOTA_BLOCK_PERCENT, freshObservationAt, isMonthlyWindow, modelMatchesFamily, quotaBlockPercent, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
-import type { UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
+import type { BankedReset, UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
 export { QUOTA_BLOCK_PERCENT }
 
@@ -447,4 +447,92 @@ export function moduleUsageDecision(
     return { quota: "unknown", skip: "usage-unavailable" }
   }
   return { quota: "available" }
+}
+
+/**
+ * Own model family for multi-family usage sources when scoping `kind: "general"`
+ * banked resets. A source with two or more window families only applies a general
+ * reset to models matching its own family; an unknown multi-family source fails
+ * closed (no general boost).
+ */
+const SOURCE_OWN_FAMILY: Partial<Record<UsageSourceID, string>> = {
+  antigravity: "gemini",
+}
+
+function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, modelID: string): boolean {
+  const ownFamily = Object.hasOwn(SOURCE_OWN_FAMILY, sourceID) ? SOURCE_OWN_FAMILY[sourceID] : undefined
+  if (ownFamily !== undefined) return modelMatchesFamily(modelID, ownFamily)
+  const families = new Set<string>()
+  for (const window of source.windows) {
+    const family = windowFamily(window.name)
+    if (family !== undefined) families.add(family)
+  }
+  return families.size < 2
+}
+
+/**
+ * Soonest expiry if one banked reset unambiguously applies to `model` and
+ * expires within `(now, now + horizonMs]`.
+ *
+ * Only `model` (with a non-empty `model` matching `modelID` or
+ * `providerID/modelID`) and `general` (scoped to the provider's own family on
+ * multi-family sources, source-wide on single-/no-family sources, fail-closed
+ * on unknown multi-family sources) qualify. Window-scoped kinds (`session`,
+ * `weekly`) are skipped because their kind-to-window mapping is unverified.
+ */
+function applicableExpiringResetAt(
+  entry: BankedReset,
+  sourceID: UsageSourceID,
+  source: UsageSource,
+  model: Pick<ModelRef, "providerID" | "modelID">,
+  now: number,
+  horizonMs: number,
+): number | undefined {
+  if (typeof entry.count !== "number" || !Number.isSafeInteger(entry.count) || entry.count < 1) return undefined
+  const expiresAt = entry.expiresAt
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return undefined
+  if (!(expiresAt > now) || expiresAt - now > horizonMs) return undefined
+  if (entry.kind === "model") {
+    const target = typeof entry.model === "string" ? entry.model.trim() : ""
+    if (!target) return undefined
+    return target === model.modelID || target === `${model.providerID}/${model.modelID}` ? expiresAt : undefined
+  }
+  if (entry.kind === "general") {
+    return generalResetApplies(sourceID, source, model.modelID) ? expiresAt : undefined
+  }
+  return undefined
+}
+
+/**
+ * Soonest qualifying banked-reset expiry (epoch ms) for a model, or `undefined`
+ * when no unambiguous banked reset expires within `horizonMs`.
+ *
+ * Uses the same freshness rule as `quotaFreshHeadroom`: authenticated,
+ * error-free, non-stale source observed within five minutes. Quota-exempt
+ * models, absent `bankedResets` (unknown), and `[]` (none banked) all report
+ * `undefined`.
+ */
+export function quotaExpiringBankedReset(
+  usageSources: QuartermasterConfig["usageSources"],
+  quotaExemptModels: readonly string[],
+  usage: UsageReadResult | undefined,
+  horizonMs: number,
+  now = Date.now(),
+): (model: Pick<ModelRef, "providerID" | "modelID">) => number | undefined {
+  if (typeof horizonMs !== "number" || !Number.isFinite(horizonMs) || horizonMs <= 0) return () => undefined
+  const exemptions = new Set(quotaExemptModels)
+  return (model) => {
+    if (!Object.hasOwn(usageSources, model.providerID) || usage?.status !== "ok") return undefined
+    if (exemptions.has(`${model.providerID}/${model.modelID}`)) return undefined
+    const sourceID = usageSources[model.providerID] as UsageSourceID
+    const source = usage.snapshot.sources[sourceID]
+    if (!source || freshObservationAt(source, now) === undefined) return undefined
+    if (!Array.isArray(source.bankedResets) || source.bankedResets.length === 0) return undefined
+    let soonest: number | undefined
+    for (const entry of source.bankedResets) {
+      const expiresAt = applicableExpiringResetAt(entry, sourceID, source, model, now, horizonMs)
+      if (expiresAt !== undefined && (soonest === undefined || expiresAt < soonest)) soonest = expiresAt
+    }
+    return soonest
+  }
 }

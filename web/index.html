@@ -347,6 +347,8 @@ details.plan[open]>summary{margin-bottom:18px}
 .module-model-actions button,.module-card>.toolbar button{font-size:12px}
 .module-card>.toolbar{margin-top:0;padding-top:14px;border-top:1px solid var(--line)}
 .settings-card{display:grid;gap:16px}
+#settings-fields .editor-actions{padding-top:0}
+.settings-card .check{padding:0}
 .settings-card .field{display:grid;gap:6px;max-width:320px;min-width:0;font-weight:400}
 .settings-card .field>span,.settings-label{font:700 11px var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .settings-fact{display:grid;grid-template-columns:minmax(0,170px) minmax(0,1fr);gap:4px 16px;align-items:baseline;padding-top:14px;border-top:1px solid var(--line);overflow-wrap:anywhere}
@@ -473,6 +475,7 @@ details.plan[open]>summary{margin-bottom:18px}
     <a href="#routing"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h5l4 6-4 6H4M13 12h7M17 8l3 4-3 4"/></svg>Routing<span class="nav-index" aria-hidden="true">04</span></a>
     <a href="#providers"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></svg>Providers &amp; models<span class="nav-index" aria-hidden="true">05</span></a>
     <a href="#quota"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19a7 7 0 1 1 7-7M12 12l4-3"/></svg>Quota<span class="nav-index" aria-hidden="true">06</span></a>
+    <a href="#settings"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>Settings<span class="nav-index" aria-hidden="true">07</span></a>
   </nav>
   <div class="sidebar-foot"><span class="badge neutral"><span class="local-dot"></span>Local workspace</span><p>Deliberate routing.<br>A little more headroom.</p></div>
 </aside>
@@ -522,10 +525,12 @@ details.plan[open]>summary{margin-bottom:18px}
 <section id="editor" data-page="plans" hidden class="fade-in" aria-labelledby="plan-heading">
    <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">03</span>Routing plans</div><h1 id="plan-heading">Routing plans.</h1><p>Set the first choice. Give it a fallback. Keep every agent on course.</p></div><span class="badge neutral">Winning settings</span></div>
    <div class="note editor-intro"><strong id="options-heading">Your routing playbook.</strong> Earlier models are tried first; named variants stay separate. Apply saves the winning quartermaster.jsonc, including a settings file outside this project. A registration with no settings file stays read-only. The current session is unchanged; the next assignment reads the saved file. Cancel discards unsaved edits, not a submitted save.</div>
-   <p id="options-status" class="status-line" role="status" aria-live="polite">Plans load from the local gateway when this page is open.</p>
-  <div class="tab-strip" role="tablist" aria-label="Routing plan settings"><button type="button" class="tab" role="tab" id="tab-plans" aria-selected="true" aria-controls="panel-plans" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Plans</button><button type="button" class="tab" role="tab" id="plan-tab-agents" aria-selected="false" aria-controls="plan-panel-agents" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Agent bindings</button><button type="button" class="tab" role="tab" id="tab-modules" aria-selected="false" aria-controls="panel-modules" tabindex="-1"><span class="register-index" aria-hidden="true">03</span>Modules</button><button type="button" class="tab" role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" tabindex="-1"><span class="register-index" aria-hidden="true">04</span>Settings</button></div>
+  <div class="tab-strip" role="tablist" aria-label="Routing plan settings"><button type="button" class="tab" role="tab" id="tab-plans" aria-selected="true" aria-controls="panel-plans" tabindex="0"><span class="register-index" aria-hidden="true">01</span>Plans</button><button type="button" class="tab" role="tab" id="plan-tab-agents" aria-selected="false" aria-controls="plan-panel-agents" tabindex="-1"><span class="register-index" aria-hidden="true">02</span>Agent bindings</button><button type="button" class="tab" role="tab" id="tab-modules" aria-selected="false" aria-controls="panel-modules" tabindex="-1"><span class="register-index" aria-hidden="true">03</span>Modules</button></div>
   <fieldset id="options-fields" aria-labelledby="options-heading" style="border:0;padding:0;margin:0;min-width:0">
-    <div class="editor-actions"><button id="load-options" type="button">Load plans</button><button id="apply-options" class="primary apply-changes" type="button" disabled>Apply changes</button><button id="cancel-options" type="button">Cancel edits</button><button id="download-options" type="button">Download draft</button></div>
+    <div id="plans-options-slot"><div id="options-toolbar">
+      <div class="editor-actions"><button id="load-options" type="button">Load plans</button><button id="apply-options" class="primary apply-changes" type="button" disabled>Apply changes</button><button id="cancel-options" type="button">Cancel edits</button><button id="download-options" type="button">Download draft</button></div>
+      <p id="options-status" class="status-line" role="status" aria-live="polite">Options load from the local gateway when this page is open.</p>
+    </div></div>
    <div class="tab-panel" id="panel-plans" role="tabpanel" aria-labelledby="tab-plans" tabindex="0">
       <div class="editor-section"><label for="plans">Plans</label><p class="hint">Order matters. Use providerID/modelID and the exact variant name from the catalog. Browser-shortlisted models appear first in suggestions; existing values and chain order never change. Filter the list here. Browser categories stay in this browser, start collapsed, and do not change routing or the saved file.</p><p id="plan-preference-status" class="hint"></p><div id="plan-tools"></div><div id="plans"></div></div>
    </div>
@@ -539,16 +544,6 @@ details.plan[open]>summary{margin-bottom:18px}
      <div class="editor-section"><label for="modules">Modules</label><p class="hint">A module keeps its own ordered chain and cooldowns, used only while that module is selected. Changes here stay in the draft until Apply. Filter the list here. Browser categories stay in this browser, start collapsed, and do not change the saved file.</p>
   <div id="module-tools"></div>
   <div id="modules"></div>
-   </div>
-   </div>
-    <div class="tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" tabindex="-1" hidden>
-    <div class="editor-section"><label for="limits">Settings summary</label><p class="hint">The cooldown floor and the rest of the loaded configuration. Changes here stay in the draft until Apply.</p>
-  <div id="limits"></div>
-  <div id="ignored-projects"></div>
-  <div id="provider-priority"></div>
-  <div id="plan-allowances"></div>
-  <div id="usage-sources"></div>
-  <div id="budget-readings" class="settings-card"></div>
    </div>
    </div>
   </fieldset>
@@ -598,6 +593,21 @@ details.plan[open]>summary{margin-bottom:18px}
   <div class="tab-panel" id="quota-panel-efficiency" role="tabpanel" aria-labelledby="quota-tab-efficiency" tabindex="-1" hidden><div id="quota-efficiency" class="usage-grid"></div></div>
   <div class="tab-panel" id="quota-panel-windowusage" role="tabpanel" aria-labelledby="quota-tab-windowusage" tabindex="-1" hidden><div id="quota-windowusage" class="usage-grid"></div></div>
 </section>
+<section id="settings" data-page="settings" hidden class="fade-in" aria-labelledby="settings-heading">
+   <div class="page-head"><div><div class="eyebrow"><span class="register-index" aria-hidden="true">07</span>Workspace settings</div><h1 id="settings-heading">Settings.</h1><p>General options for routing, quota display and workspace behavior. They share the Plans draft and save together with Apply changes.</p></div><span class="badge neutral">Winning settings</span></div>
+   <div class="note editor-intro"><strong>Shared draft.</strong> Settings edits stay in the same draft as Plans. Apply saves the winning quartermaster.jsonc, including a settings file outside this project. A registration with no settings file stays read-only. The current session is unchanged; the next assignment reads the saved file. Cancel discards unsaved edits, not a submitted save.</div>
+   <fieldset id="settings-fields" aria-labelledby="settings-heading" style="border:0;padding:0;margin:0;min-width:0">
+    <div id="settings-options-slot"></div>
+    <div id="panel-settings" class="editor-section"><label for="limits">Settings summary</label><p class="hint">The cooldown floor and the rest of the loaded configuration. Changes here stay in the draft until Apply.</p>
+  <div id="limits"></div>
+  <div id="ignored-projects"></div>
+  <div id="provider-priority"></div>
+  <div id="plan-allowances"></div>
+  <div id="usage-sources"></div>
+  <div id="budget-readings" class="settings-card"></div>
+   </div>
+   </fieldset>
+</section>
 <footer class="footer"><span>QUARTERMASTER <span aria-hidden="true">/</span> MODEL SUPPLY OFFICE</span><span>Local data. Explicit actions. No background inference.</span></footer>
 </main></div></div>
 <datalist id="model-suggestions"></datalist>
@@ -606,7 +616,7 @@ const status=document.querySelector('#status')
 function chainText(models){return (Array.isArray(models)?models:[]).map(model=>{if(typeof model==='string')return model;const id=model?.id||(model?.providerID&&model?.modelID?`${model.providerID}/${model.modelID}`:'');return id&&model?.variant?`${id} · ${model.variant}`:id}).filter(Boolean).join(' → ')}
 let currentReport=null, dashboardData=null, catalogData=null, usageData=null
 
-const optionsFields=document.querySelector('#options-fields'), poolFields=document.querySelector('#pool-fields'), categoryFields=document.querySelector('#category-fields'), optionsStatus=mirrorStatus(document.querySelector('#options-status'))
+const optionsFields=document.querySelector('#options-fields'), settingsFields=document.querySelector('#settings-fields'), poolFields=document.querySelector('#pool-fields'), categoryFields=document.querySelector('#category-fields'), optionsStatus=mirrorStatus(document.querySelector('#options-status'))
 function mirrorStatus(node){
   if(!node)return{textContent:''}
   return Object.defineProperty({},'textContent',{
@@ -614,7 +624,7 @@ function mirrorStatus(node){
     set(message){node.textContent=message;for(const other of document.querySelectorAll?.('.apply-status')??[])other.textContent=message}
   })
 }
-function lockOptions(locked){if(optionsFields)optionsFields.disabled=locked;if(poolFields)poolFields.disabled=locked;if(categoryFields)categoryFields.disabled=locked;paintAccess()}
+function lockOptions(locked){if(optionsFields)optionsFields.disabled=locked;if(settingsFields)settingsFields.disabled=locked;if(poolFields)poolFields.disabled=locked;if(categoryFields)categoryFields.disabled=locked;paintAccess()}
 let revision, saved, draft
 let canWrite=false, settingsRead=false
 function ownCopy(value){
@@ -1187,14 +1197,27 @@ function bar(label,value,max){
  const fill=h('div',{class:'bar-fill'});fill.setAttribute('style',`width:${max>0&&known(value)?Math.min(100,Math.max(0,value/max*100)):0}%`)
  return h('div',{class:'bar-row'},h('div',{class:'bar-label'},h('span',{text:label}),h('span',{class:'mono',text:number(value)})),h('div',{class:'bar-track','aria-hidden':'true'},fill))
 }
+const routeNames={overview:'Overview',usage:'Usage',plans:'Plans',routing:'Routing',providers:'Providers & models',quota:'Quota',settings:'Settings'}
+const routeAliases={models:'usage',limits:'settings','panel-settings':'settings'}
+const routeScrollTargets={limits:'#limits','panel-settings':'#panel-settings'}
+const quietRefreshRoutes=new Set(['plans','providers','settings'])
+function resolveRoute(hash=window.location.hash){
+  const raw=String(hash).slice(1).split('?')[0]
+  const candidate=Object.hasOwn(routeAliases,raw)?routeAliases[raw]:raw
+  return {route:Object.hasOwn(routeNames,candidate)?candidate:'overview',scrollTo:routeScrollTargets[raw]??null}
+}
 function navigate(){
-  const names={overview:'Overview',usage:'Usage',plans:'Plans',routing:'Routing',providers:'Providers & models',quota:'Quota'}
-  const candidate=window.location.hash.slice(1).split('?')[0], route=Object.hasOwn(names,candidate)?candidate:candidate==='models'?'usage':'overview'
+  const {route,scrollTo}=resolveRoute()
  for(const page of document.querySelectorAll('[data-page]'))page.hidden=page.getAttribute('data-page')!==route
  for(const link of document.querySelectorAll('.nav a')){if(link.getAttribute('href')===`#${route}`)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current')}
-  document.querySelector('#breadcrumb').textContent=names[route]
-  document.title=`${names[route]} · Quartermaster`
+  document.querySelector('#breadcrumb').textContent=routeNames[route]
+  document.title=`${routeNames[route]} · Quartermaster`
+  // Plans and Settings share one options draft and action bar; keep a single copy of the controls and slot it into the active page.
+  const toolbar=document.querySelector('#options-toolbar'), slot=document.querySelector(route==='settings'?'#settings-options-slot':'#plans-options-slot')
+  if(toolbar&&slot&&typeof slot.replaceChildren==='function'&&!slot.contains?.(toolbar))slot.replaceChildren(toolbar)
+  if(scrollTo){const target=document.querySelector(scrollTo);if(typeof target?.scrollIntoView==='function')target.scrollIntoView()}
   if(route==='plans'||route==='providers')void maybeLoadPlans()
+  if(route==='settings')void maybeLoadPlans()
   if(route==='providers')void maybeLoadCatalog()
   // Plans and Routing suggest models, so the catalog has to be in hand there too.
   if(route==='plans'||route==='routing')void maybeLoadCatalog()
@@ -1820,11 +1843,12 @@ function paintQuotaEfficiency(){
  const sources=(usageData||[]).filter(item=>typeof item?.providerID==='string'&&item.providerID&&item.sourceID&&item.windows?.length)
  mount('#quota-efficiency',...(sources.length?sources.map(quotaEfficiencyCard):[h('p',{class:'hint',text:'No provider windows to analyse yet.'})]))
 }
-// One chip per banked reset. Informational only: nothing here is spent or used for routing.
+// One chip per banked reset. Display-only by default; used for routing only when
+// preferExpiringBankedResets is enabled. Quartermaster never spends a reset.
 // Undefined means the provider was not checked, so nothing shows; [] is a quiet "none banked".
 function bankedResetsNode(resets,now=Date.now()){
  if(!Array.isArray(resets))return null
- const head=h('p',{class:'time',text:resets.length?'Banked resets · informational, not used for routing':'Banked resets · none banked'})
+ const head=h('p',{class:'time',text:resets.length?'Banked resets · display-only by default; used for routing only when enabled, never spent':'Banked resets · none banked'})
  if(!resets.length)return h('div',{class:'banked'},head)
  // Live resets by soonest expiry, then those with no stated expiry, then expired ones last.
  const group=item=>item.expiresAt===null?1:item.expiresAt<=now?2:0
@@ -3169,6 +3193,8 @@ function parseAllowanceLines(text){
 }
 const usageSourceIDs=['go','codex','cursor','claude-agent','antigravity']
 let usageSourcesDraftText=null
+const DEFAULT_BANKED_RESET_HORIZON_MS=86400000
+let bankedHorizonDraftText=null
 function parseUsageSourceLines(text,strict){
   const out={}
   for(const [index,raw] of String(text).split(/\r?\n/).entries()){
@@ -3207,6 +3233,13 @@ function editedOptions(){
   out.workTypes=normalizeMap(out.workTypes,'work type')
   if(out.ignoredProjectDirectories!==undefined)out.ignoredProjectDirectories=normalizeIgnoredDirectories(out.ignoredProjectDirectories)
   if(out.providerPriority!==undefined)out.providerPriority=normalizeProviderPriority(out.providerPriority)
+  if(out.preferExpiringBankedResets!==undefined&&typeof out.preferExpiringBankedResets!=='boolean')throw Error('Prefer expiring banked resets must be a boolean.')
+  if(bankedHorizonDraftText!==null){
+    const raw=bankedHorizonDraftText.trim(), value=/^\d+$/.test(raw)?Number(raw):Number.NaN
+    if(!/^\d+$/.test(raw)||!Number.isSafeInteger(value)||value<=0)throw Error('Banked reset expiry horizon (ms) must be a positive safe integer.')
+    out.bankedResetExpiryHorizonMs=value
+  }
+  if(out.bankedResetExpiryHorizonMs!==undefined&&(typeof out.bankedResetExpiryHorizonMs!=='number'||!Number.isSafeInteger(out.bankedResetExpiryHorizonMs)||out.bankedResetExpiryHorizonMs<=0))throw Error('Banked reset expiry horizon (ms) must be a positive safe integer.')
   for(const [name,plan] of Object.entries(out.agents))if(!Object.hasOwn(out.plans,plan))throw Error(`Agent ${name} uses a plan that is not listed`)
   for(const [name,plan] of Object.entries(out.workTypes))if(!Object.hasOwn(out.plans,plan))throw Error(`Work type ${name} uses a plan that is not listed`)
   if(out.sharedRateLimits!==undefined){
@@ -3228,7 +3261,7 @@ function editedOptions(){
   }
   return out
 }
-function show(options){draft=ownCopy(options);allowanceDraftText=null;usageSourcesDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
+function show(options){draft=ownCopy(options);allowanceDraftText=null;usageSourcesDraftText=null;bankedHorizonDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
 function setPlanModels(plan,models){if(!draft?.plans)throw Error('Load project options before applying');draft.plans[plan]=models.slice();renderBoard()}
 function moveItem(list,index,delta){const target=index+delta;if(target<0||target>=list.length)return;list.splice(target,0,list.splice(index,1)[0]);renderBoard()}
 function moveKey(object,key,delta){
@@ -3897,6 +3930,17 @@ function renderBoard(){
   ]
   for(const [label,values] of facts)if(values.length)settingsCard.append(h('div',{class:'settings-fact'},h('span',{class:'settings-label',text:label}),h('span',{text:values.join(', ')})))
   mounts.limits.append(settingsCard)
+  const preferBanked=h('input',{id:'prefer-expiring-banked-resets',type:'checkbox','aria-describedby':'banked-reset-routing-hint',onChange:()=>{draft.preferExpiringBankedResets=Boolean(preferBanked.checked)}})
+  preferBanked.checked=draft.preferExpiringBankedResets===true
+  const bankedHorizon=h('input',{id:'banked-reset-horizon',type:'number',min:'1',step:'1',placeholder:String(DEFAULT_BANKED_RESET_HORIZON_MS),'aria-describedby':'banked-reset-routing-hint',value:bankedHorizonDraftText??String(draft.bankedResetExpiryHorizonMs??DEFAULT_BANKED_RESET_HORIZON_MS),onInput:()=>{
+    bankedHorizonDraftText=bankedHorizon.value
+    const raw=bankedHorizon.value.trim(), value=/^\d+$/.test(raw)?Number(raw):Number.NaN
+    if(/^\d+$/.test(raw)&&Number.isSafeInteger(value)&&value>0)draft.bankedResetExpiryHorizonMs=value
+  }})
+  mounts.limits.append(h('div',{class:'plan settings-card'},
+    h('label',{class:'check',for:'prefer-expiring-banked-resets'},preferBanked,h('span',{text:'Prefer expiring banked resets'})),
+    h('label',{class:'field',for:'banked-reset-horizon'},h('span',{text:'Banked reset expiry horizon (ms)'}),bankedHorizon),
+    h('p',{class:'hint',id:'banked-reset-routing-hint',text:"Off by default. When enabled, promotes eligible models with an applicable banked reset expiring within the horizon ahead of the strategy's normal order (and ahead of preferred providers where they apply) on all routing strategies. An active one-hour sticky model stays first. Quartermaster never spends a reset. Horizon bounds how soon the expiry must be (default 86400000 ms / 24h)."})))
   const ignoredPaths=Array.isArray(draft.ignoredProjectDirectories)?draft.ignoredProjectDirectories:[]
   const ignoredInput=h('textarea',{id:'ignored-projects-input',rows:'4',spellcheck:'false',placeholder:'/absolute/path/to/project','aria-describedby':'ignored-projects-hint',value:ignoredPaths.join('\n')})
   ignoredInput.addEventListener('input',()=>{draft.ignoredProjectDirectories=ignoredInput.value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean)})
@@ -4450,7 +4494,7 @@ bind('#provider-filter','change',()=>paintCatalog())
 bind('#thinking-filter','change',()=>paintCatalog())
 bind('#preferred-filter','change',()=>paintCatalog())
 bind('#retry-preferences','click',loadPreferences)
-const planTabs=[document.querySelector('#tab-plans'),document.querySelector('#plan-tab-agents'),document.querySelector('#tab-modules'),document.querySelector('#tab-settings')], planTabPanels=[document.querySelector('#panel-plans'),document.querySelector('#plan-panel-agents'),document.querySelector('#panel-modules'),document.querySelector('#panel-settings')]
+const planTabs=[document.querySelector('#tab-plans'),document.querySelector('#plan-tab-agents'),document.querySelector('#tab-modules')], planTabPanels=[document.querySelector('#panel-plans'),document.querySelector('#plan-panel-agents'),document.querySelector('#panel-modules')]
 function selectPlanTab(index){for(const [position,tab] of planTabs.entries()){if(!tab)continue
     tab.setAttribute?.('aria-selected',String(position===index))
     tab.tabIndex=position===index?0:-1
@@ -4518,8 +4562,7 @@ for(const [index,view] of quotaViews.entries()){
  const AUTO_REFRESH_MS=30000
 function autoRefresh(){
   if(document.visibilityState!=='visible')return
-  const route=window.location.hash.slice(1).split('?')[0]
-  if(route==='plans'||route==='providers')return
+  if(quietRefreshRoutes.has(resolveRoute().route))return
   const guard=document.querySelector('#refresh-quota')
   if(!guard||guard.disabled)return
   void refreshWorkspace(activeRange,true)

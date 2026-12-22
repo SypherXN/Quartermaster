@@ -4,7 +4,7 @@ import { registerAgentRouting } from "../src/agent-routing.ts"
 import { expandPlan, expandPlans, parseConfig, type ModelRef } from "../src/config.ts"
 import {
   orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
-  orderCategoryByWeightedPriority, prioritizeProviders,
+  orderCategoryByWeightedPriority, preferExpiringBankedResets, prioritizeProviders,
 } from "../src/decision.ts"
 import { quotaFreshHeadroom } from "../src/eligibility.ts"
 import { QuotaEstimates, QUOTA_ESTIMATE_STORAGE_KEY } from "../src/quota-estimates.ts"
@@ -52,6 +52,15 @@ function rawSource(source: UsageSource) {
     })),
     nextAvailableAt: source.nextAvailableAt === null ? null : iso(source.nextAvailableAt),
     availability: source.availability,
+    ...(source.bankedResets === undefined ? {} : {
+      bankedResets: source.bankedResets.map((entry) => ({
+        kind: entry.kind,
+        ...(entry.model === undefined ? {} : { model: entry.model }),
+        count: entry.count,
+        expiresAt: entry.expiresAt === null ? null : iso(entry.expiresAt),
+        ...(entry.spendable === true ? { spendable: true } : {}),
+      })),
+    }),
   }
 }
 
@@ -1022,4 +1031,938 @@ test("active sticky model stays first over providerPriority in a weighted-pace c
   assert.equal(selection.status, "selected")
   assert.equal(selection.model.providerID, "provider-b", "sticky model stays selected over providerPriority")
   assert.equal(selection.reason.code, "category-sticky")
+})
+
+test("preferExpiringBankedResets defaults off, boosts eligible expiring models when opted in, and respects plan slots", async (t) => {
+  const at = 6_000 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "cursor", modelID: "composer-2" },
+  ]
+  const baseConfig = {
+    categories: {
+      primary: { models: ["codex/gpt-5.4", "go/glm-5"], pick: { by: "in-order" as const } },
+      fallback: { models: ["cursor/composer-2"], pick: { by: "in-order" as const } },
+    },
+    plans: { review: ["@primary", "@fallback"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+  }
+  const usage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+    go: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "glm-5", count: 1, expiresAt: at + 30 * MIN }],
+    },
+    cursor: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 5 * MIN }],
+    },
+  })
+
+  // Default off: identical ordering and selection, banked resets ignored.
+  const hOff = await harness(parseConfig(baseConfig), models, { usage })
+  try {
+    hOff.sessions["s-off"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hOff.routing.diagnoseSession("s-off")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"],
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "codex")
+    assert.equal(selectedProvider(await hOff.routing.select("reviewer", undefined, "s-off")), "codex")
+  } finally {
+    await hOff.routing.dispose()
+  }
+
+  // Opt-in enabled: go/glm-5 is promoted inside @primary, but @fallback's cursor/composer-2
+  // (even though expiring sooner) never crosses plan slot boundaries.
+  const hOn = await harness(parseConfig({ ...baseConfig, preferExpiringBankedResets: true }), models, { usage })
+  try {
+    hOn.sessions["s-on"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hOn.routing.diagnoseSession("s-on")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"],
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "go")
+    assert.equal(selectedProvider(await hOn.routing.select("reviewer", undefined, "s-on")), "go")
+    assert.equal(selectedProvider(await hOn.routing.selectPlan("review")), "go")
+  } finally {
+    await hOn.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets never boosts ineligible models or feeds weighted group scores", async (t) => {
+  const at = 6_100 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-limited" },
+    { providerID: "codex", modelID: "gpt-sibling" },
+    { providerID: "codex", modelID: "gpt-cooldown" },
+    { providerID: "codex", modelID: "gpt-expiring" },
+    { providerID: "go", modelID: "glm-5" },
+  ]
+
+  // Case 1: Rate-limited model with expiring banked reset stays skipped and unpromoted.
+  const inOrderConfig = parseConfig({
+    categories: {
+      fast: { models: ["go/glm-5", "codex/gpt-limited"], pick: { by: "in-order" } },
+    },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    preferExpiringBankedResets: true,
+  })
+  const limitedUsage = reading(at, {
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 60 * MIN }], { availability: "limited" }),
+      bankedResets: [{ kind: "general", count: 2, expiresAt: at + 15 * MIN }],
+    },
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+  })
+  const hLimited = await harness(inOrderConfig, models, { usage: limitedUsage })
+  try {
+    hLimited.sessions["s-lim"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hLimited.routing.diagnoseSession("s-lim")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "codex/gpt-limited"],
+      "limited candidate with expiring reset is not promoted ahead of eligible go/glm-5",
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "go")
+  } finally {
+    await hLimited.routing.dispose()
+  }
+
+  // Also when the limited model is already first in-order, it is still skipped as limited.
+  const limitedFirstConfig = parseConfig({
+    categories: {
+      fast: { models: ["codex/gpt-limited", "go/glm-5"], pick: { by: "in-order" } },
+    },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    preferExpiringBankedResets: true,
+  })
+  const hLimitedFirst = await harness(limitedFirstConfig, models, { usage: limitedUsage })
+  try {
+    hLimitedFirst.sessions["s-lim-first"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hLimitedFirst.routing.diagnoseSession("s-lim-first")
+    assert.equal(diag?.recommendation.selected?.providerID, "go")
+    assert.ok(diag?.recommendation.skipped.some((entry) => entry.model.providerID === "codex" && entry.code === "limited"))
+  } finally {
+    await hLimitedFirst.routing.dispose()
+  }
+
+  // Case 2: Group-score non-leakage. All models are registered; codex/gpt-sibling (eligible, no
+  // reset), codex/gpt-cooldown (cooldown'd ineligible sibling with a SOONER expiring reset), and
+  // codex/gpt-expiring (eligible sibling with an expiring reset) share the codex weighted group
+  // against high-headroom go/glm-5. Feature-on order must equal feature-off order plus a single
+  // hoist of codex/gpt-expiring — neither lifting the codex group nor promoting gpt-cooldown.
+  const groupUsage = reading(at, {
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 99, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [
+        { kind: "model", model: "gpt-cooldown", count: 1, expiresAt: at + 5 * MIN },
+        { kind: "model", model: "gpt-expiring", count: 1, expiresAt: at + 20 * MIN },
+      ],
+    },
+    go: providerSource(at, [{ name: "5h", usedPercent: 0, state: "ok", resetsAt: at + 60 * MIN }]),
+  })
+  const cooldownEntry = [{ providerID: "codex", modelID: "gpt-cooldown", until: at + 30 * MIN }]
+  const weightedBase = {
+    categories: {
+      fast: {
+        models: ["codex/gpt-sibling", "codex/gpt-cooldown", "codex/gpt-expiring", "go/glm-5"],
+        pick: { by: "weighted-pace" as const },
+      },
+    },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+  }
+  const hLeakOff = await harness(parseConfig({ ...weightedBase, preferExpiringBankedResets: false }), models, {
+    usage: groupUsage,
+    stored: new Map<string, unknown>([["availability/cooldowns-v1", cooldownEntry]]),
+  })
+  const hLeakOn = await harness(parseConfig({ ...weightedBase, preferExpiringBankedResets: true }), models, {
+    usage: groupUsage,
+    stored: new Map<string, unknown>([["availability/cooldowns-v1", cooldownEntry]]),
+  })
+  try {
+    let goFirstInOff = 0
+    for (let index = 0; index < 10; index++) {
+      const id = `leak-${index}`
+      hLeakOff.sessions[id] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      hLeakOn.sessions[id] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      const offOrder = (await hLeakOff.routing.diagnoseSession(id))?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`)
+      const onDiag = await hLeakOn.routing.diagnoseSession(id)
+      const onOrder = onDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`)
+      assert.ok(offOrder && onOrder)
+      assert.deepEqual(
+        onOrder,
+        ["codex/gpt-expiring", ...offOrder.filter((entry) => entry !== "codex/gpt-expiring")],
+        "feature-on order must equal feature-off order plus a single hoist of the eligible expiring model",
+      )
+      assert.equal(onDiag?.recommendation.selected?.modelID, "gpt-expiring")
+      if (offOrder[0] === "go/glm-5") {
+        goFirstInOff++
+        assert.ok(
+          onOrder.indexOf("go/glm-5") < onOrder.indexOf("codex/gpt-sibling") &&
+            onOrder.indexOf("go/glm-5") < onOrder.indexOf("codex/gpt-cooldown"),
+          "non-boosted and ineligible codex siblings must stay behind go/glm-5 (no group-score feed)",
+        )
+      }
+    }
+    assert.ok(goFirstInOff > 0, "expected at least one deterministic draw where go/glm-5 beat codex when off")
+  } finally {
+    await hLeakOff.routing.dispose()
+    await hLeakOn.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets ignores null, expired, over-horizon, zero-count, and unverified kinds", async (t) => {
+  const at = 6_200 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+  ]
+  const config = parseConfig({
+    categories: { fast: { models: ["codex/gpt-5.4", "go/glm-5"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    preferExpiringBankedResets: true,
+    bankedResetExpiryHorizonMs: 60 * MIN,
+  })
+  const nonQualifyingUsage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+    go: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [
+        { kind: "model", model: "glm-5", count: 1, expiresAt: null },
+        { kind: "model", model: "glm-5", count: 1, expiresAt: at - MIN },
+        { kind: "model", model: "glm-5", count: 1, expiresAt: at + 61 * MIN },
+        { kind: "model", model: "glm-5", count: 0, expiresAt: at + 10 * MIN },
+        { kind: "session", count: 1, expiresAt: at + 10 * MIN },
+        { kind: "weekly", count: 1, expiresAt: at + 10 * MIN },
+      ],
+    },
+  })
+  const h = await harness(config, models, { usage: nonQualifyingUsage })
+  try {
+    h.sessions["s-none"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await h.routing.diagnoseSession("s-none")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["codex/gpt-5.4", "go/glm-5"],
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "codex")
+  } finally {
+    await h.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets never promotes cooldown'd, exclusive-busy, or stale-source candidates", async (t) => {
+  const at = 6_300 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "codex", modelID: "gpt-5.4" },
+  ]
+  const expiringCodexUsage = reading(at, {
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 15 * MIN }],
+    },
+  })
+
+  // 1. Cooldown'd model never promoted.
+  const cooldownConfig = parseConfig({
+    categories: { fast: { models: ["go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    preferExpiringBankedResets: true,
+  })
+  const hCooldown = await harness(cooldownConfig, models, {
+    usage: expiringCodexUsage,
+    stored: new Map<string, unknown>([
+      ["availability/cooldowns-v1", [{ providerID: "codex", modelID: "gpt-5.4", until: at + 30 * MIN }]],
+    ]),
+  })
+  try {
+    hCooldown.sessions["s-cd"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hCooldown.routing.diagnoseSession("s-cd")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "codex/gpt-5.4"],
+      "cooldown'd candidate with expiring reset must not be promoted",
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "go")
+    assert.equal(selectedProvider(await hCooldown.routing.select("reviewer", undefined, "s-cd")), "go")
+  } finally {
+    await hCooldown.routing.dispose()
+  }
+
+  // 2. Exclusive-busy model never promoted (diagnose and select agree).
+  const exclusiveConfig = parseConfig({
+    categories: { fast: { models: ["go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go" },
+    exclusiveModels: ["codex/gpt-5.4"],
+    preferExpiringBankedResets: true,
+  })
+  const hExclusive = await harness(exclusiveConfig, models, { usage: expiringCodexUsage })
+  try {
+    hExclusive.sessions["s-holder"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    await hExclusive.prompt("s-holder")
+    assert.deepEqual(
+      hExclusive.sessions["s-holder"].model,
+      { providerID: "codex", id: "gpt-5.4" },
+      "prompt/choose promotes the eligible exclusive expiring model for the first session",
+    )
+
+    hExclusive.sessions["s-other"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const diag = await hExclusive.routing.diagnoseSession("s-other")
+    assert.deepEqual(
+      diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "codex/gpt-5.4"],
+      "exclusive-busy candidate must not be promoted in another session's diagnostic order",
+    )
+    assert.equal(diag?.recommendation.selected?.providerID, "go")
+    assert.equal(selectedProvider(await hExclusive.routing.select("reviewer", undefined, "s-other")), "go")
+    assert.equal(selectedProvider(await hExclusive.routing.select("reviewer")), "go")
+    await hExclusive.prompt("s-other")
+    assert.deepEqual(hExclusive.sessions["s-other"].model, { providerID: "go", id: "glm-5" })
+  } finally {
+    await hExclusive.routing.dispose()
+  }
+
+  // 3. Stale source (explicit stale flag and aged-out checkedAt) ignored via real planOrderFor.
+  for (const [label, staleSource] of [
+    ["stale flag", providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }], { stale: true })],
+    ["aged-out checkedAt", providerSource(at - 10 * MIN, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }])],
+  ] as const) {
+    const staleUsage = reading(at, {
+      go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      codex: {
+        ...staleSource,
+        bankedResets: [{ kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 15 * MIN }],
+      },
+    })
+    const hStale = await harness(cooldownConfig, models, { usage: staleUsage })
+    try {
+      hStale.sessions["s-stale"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      const diag = await hStale.routing.diagnoseSession("s-stale")
+      assert.deepEqual(
+        diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+        ["go/glm-5", "codex/gpt-5.4"],
+        `stale source (${label}) must not promote via planOrderFor`,
+      )
+      assert.equal(diag?.recommendation.selected?.providerID, "go")
+      assert.equal(selectedProvider(await hStale.routing.select("reviewer", undefined, "s-stale")), "go")
+    } finally {
+      await hStale.routing.dispose()
+    }
+  }
+})
+
+test("preferExpiringBankedResets outranks providerPriority across hard strategies (including undefined pick), preserves flag-off parity when unboosted, and works on prompt and retry paths", async (t) => {
+  const at = 6_400 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "cursor", modelID: "composer-2" },
+    { providerID: "other", modelID: "m" },
+  ]
+  const noResetUsage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 50, state: "ok", resetsAt: at + 180 * MIN }]),
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 30 * MIN }]),
+    cursor: providerSource(at, [{ name: "5h", usedPercent: 60, state: "ok", resetsAt: at + 240 * MIN }]),
+  })
+  // Give go better pace/reset-soonest than codex and cursor, while codex is providerPriority-preferred
+  // and cursor has an expiring banked reset:
+  // - flag on with no resets: candidate order equals flag-off on in-order, reset-soonest, pace, and undefined pick.
+  // - flag on with expiring reset: expiring cursor ranks ahead of providerPriority codex, which ranks ahead of go.
+  const usage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 50, state: "ok", resetsAt: at + 180 * MIN }]),
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 30 * MIN }]),
+    cursor: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 60, state: "ok", resetsAt: at + 240 * MIN }]),
+      bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }],
+    },
+  })
+
+  for (const by of [undefined, "in-order", "reset-soonest", "pace"] as const) {
+    const category = by === undefined
+      ? { models: ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"] }
+      : { models: ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"], pick: { by } }
+    const label = by ?? "undefined-pick"
+    const base = {
+      categories: { fast: category },
+      plans: { review: ["@fast"] },
+      agents: { reviewer: "review" },
+      usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+      providerPriority: ["codex"],
+    }
+    const hOffNoReset = await harness(parseConfig({ ...base, preferExpiringBankedResets: false }), models, { usage: noResetUsage })
+    const hOnNoReset = await harness(parseConfig({ ...base, preferExpiringBankedResets: true }), models, { usage: noResetUsage })
+    const hOff = await harness(parseConfig({ ...base, preferExpiringBankedResets: false }), models, { usage })
+    const hOn = await harness(parseConfig({ ...base, preferExpiringBankedResets: true }), models, { usage })
+    try {
+      hOffNoReset.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      hOnNoReset.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      const offNoReset = await hOffNoReset.routing.diagnoseSession("s")
+      const onNoReset = await hOnNoReset.routing.diagnoseSession("s")
+      assert.deepEqual(
+        onNoReset?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+        offNoReset?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+        `${label}: flag-on with no boosted model matches flag-off order`,
+      )
+
+      hOff.sessions["s-off"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      hOn.sessions["s-on"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      const offDiag = await hOff.routing.diagnoseSession("s-off")
+      assert.equal(offDiag?.recommendation.selected?.providerID, "codex", `${label} default-off keeps providerPriority first`)
+      const onDiag = await hOn.routing.diagnoseSession("s-on")
+      assert.deepEqual(
+        onDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+        ["cursor/composer-2", "codex/gpt-5.4", "go/glm-5"],
+        `${label}: expiring reset outranks providerPriority, which still outranks the rest`,
+      )
+      assert.equal(onDiag?.recommendation.selected?.providerID, "cursor")
+      assert.equal(selectedProvider(await hOn.routing.select("reviewer", undefined, "s-on")), "cursor")
+    } finally {
+      await hOffNoReset.routing.dispose()
+      await hOnNoReset.routing.dispose()
+      await hOff.routing.dispose()
+      await hOn.routing.dispose()
+    }
+  }
+
+  // Sticky + lower-providerPriority model on a hard strategy:
+  // flag-off and flag-on with no resets both let providerPriority beat sticky;
+  // with an expiring reset on the sticky model, boost wins.
+  const stickyHardBase = {
+    categories: { fast: { models: ["go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" as const } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { go: "go", codex: "codex" },
+    providerPriority: ["go"],
+  }
+  const goLimited = reading(at, {
+    go: providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+    codex: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 180 * MIN }]),
+  })
+  const codexBoosted = reading(at, {
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 30 * MIN }]),
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 180 * MIN }]),
+      bankedResets: [{ kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 15 * MIN }],
+    },
+  })
+  for (const flag of [false, true]) {
+    let activeUsage = goLimited
+    const h = await harness(parseConfig({ ...stickyHardBase, preferExpiringBankedResets: flag }), models, {
+      usage: activeUsage, read: () => activeUsage,
+    })
+    try {
+      h.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      // Establish active one-hour stickiness on lower-priority codex/gpt-5.4 while go is limited.
+      await h.prompt("s")
+      assert.deepEqual(h.sessions.s.model, { providerID: "codex", id: "gpt-5.4" })
+      // Now go recovers with no resets: providerPriority beats sticky for both flag-off and flag-on.
+      activeUsage = noResetUsage
+      await h.routing.refresh()
+      const recovered = await h.routing.diagnoseSession("s")
+      assert.equal(
+        recovered?.recommendation.selected?.providerID,
+        "go",
+        `flag=${flag}: providerPriority beats sticky on hard strategy when no reset is expiring`,
+      )
+      // With an expiring reset on codex/gpt-5.4, flag-on promotes codex ahead of go while flag-off keeps go.
+      activeUsage = codexBoosted
+      await h.routing.refresh()
+      const boosted = await h.routing.diagnoseSession("s")
+      assert.equal(
+        boosted?.recommendation.selected?.providerID,
+        flag ? "codex" : "go",
+        `flag=${flag}: expiring reset on sticky lower-priority model`,
+      )
+    } finally {
+      await h.routing.dispose()
+    }
+  }
+
+  // Sticky with flag on and a boosted DIFFERENT model: sticky > boost > priority > rest, while a
+  // boosted-but-ineligible model leaves the flag-off order (priority beats sticky) untouched.
+  const stickyDiffSeedConfig = parseConfig({
+    categories: { fast: { models: ["other/m", "codex/gpt-5.4", "go/glm-5", "cursor/composer-2"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { other: "antigravity", codex: "codex", go: "go", cursor: "cursor" },
+    providerPriority: ["codex"],
+    preferExpiringBankedResets: true,
+  })
+  let diffUsage = reading(at, {
+    antigravity: providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+    codex: providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 30 * MIN }]),
+    cursor: providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+  })
+  const hDiff = await harness(stickyDiffSeedConfig, models, { usage: diffUsage, read: () => diffUsage })
+  try {
+    hDiff.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    await hDiff.prompt("s")
+    assert.deepEqual(hDiff.sessions.s.model, { providerID: "go", id: "glm-5" }, "sticky established on go/glm-5")
+    // 1) All available + cursor boosted -> active sticky (go) stays first over the boost (cursor) and priority (codex).
+    diffUsage = reading(at, {
+      antigravity: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      codex: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      cursor: {
+        ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+        bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }],
+      },
+    })
+    await hDiff.routing.refresh()
+    const step1 = await hDiff.routing.diagnoseSession("s")
+    assert.equal(step1?.recommendation.selected?.providerID, "go", "sticky stays first over boost, priority, and rest")
+    assert.equal(step1?.recommendation.reasonCode, "category-sticky")
+    // 2) Cursor limited -> priority (codex) beats sticky (go) and rest (other).
+    diffUsage = reading(at, {
+      antigravity: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      codex: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      cursor: {
+        ...providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+        bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }],
+      },
+    })
+    await hDiff.routing.refresh()
+    const step2 = await hDiff.routing.diagnoseSession("s")
+    assert.equal(step2?.recommendation.selected?.providerID, "codex", "priority beats sticky and rest")
+    // 3) Cursor and codex limited -> sticky (go) beats rest (other/m, even though other/m is first in-order).
+    diffUsage = reading(at, {
+      antigravity: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      codex: providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+      go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      cursor: {
+        ...providerSource(at, [{ name: "5h", usedPercent: 100, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" }),
+        bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }],
+      },
+    })
+    await hDiff.routing.refresh()
+    const step3 = await hDiff.routing.diagnoseSession("s")
+    assert.equal(step3?.recommendation.selected?.providerID, "go", "sticky beats rest")
+    assert.equal(step3?.recommendation.reasonCode, "category-sticky")
+  } finally {
+    await hDiff.routing.dispose()
+  }
+
+  // Prompt/choose and retry paths with preferExpiringBankedResets enabled (even with providerPriority set).
+  const hookConfig = parseConfig({
+    categories: { fast: { models: ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+    providerPriority: ["go"],
+    preferExpiringBankedResets: true,
+  })
+  const hHooks = await harness(hookConfig, models, { usage })
+  try {
+    hHooks.sessions["s-prompt"] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    await hHooks.prompt("s-prompt")
+    assert.deepEqual(
+      hHooks.sessions["s-prompt"].model,
+      { providerID: "cursor", id: "composer-2" },
+      "prompt/choose selects the promoted expiring model ahead of providerPriority",
+    )
+
+    hHooks.sessions["s-retry"] = { agent: "reviewer", model: { providerID: "codex", id: "gpt-5.4" } }
+    await hHooks.request("s-retry", hHooks.sessions["s-retry"].model)
+    await hHooks.retry("s-retry", hHooks.sessions["s-retry"].model, {
+      decision: { retry: true },
+      error: { type: "unknown", message: "Rate limit exceeded. Please try again later." },
+    })
+    assert.deepEqual(
+      hHooks.sessions["s-retry"].model,
+      { providerID: "cursor", id: "composer-2" },
+      "retry fallback promotes eligible expiring cursor/composer-2 ahead of providerPriority go/glm-5",
+    )
+  } finally {
+    await hHooks.routing.dispose()
+  }
+})
+
+test("selectAgentModel keeps an active sticky model first only when a promotion reorders the category", () => {
+  const a = { providerID: "a", modelID: "m" }
+  const b = { providerID: "b", modelID: "m" }
+  const c = { providerID: "c", modelID: "m" }
+  const d = { providerID: "d", modelID: "m" }
+  const registry = [a, b, c, d]
+  const sticky = { model: d, lastActiveAt: 0 }
+  const expiries = (map: Record<string, number>) => (model: ModelRef) => map[model.providerID]
+  const orderWith = (map: Record<string, number>) => Object.assign(
+    (category: { models: readonly ModelRef[] }) => category.models,
+    { promote: (models: readonly ModelRef[]) => preferExpiringBankedResets(models, expiries(map), () => true) },
+  )
+  /** Full effective order, revealed by limiting each selected model in turn. */
+  const orderOf = (by: string, order: ReturnType<typeof orderWith>, withSticky: boolean) => {
+    const config = {
+      categories: { cat: { models: registry, pick: { by } } },
+      plans: { plan: [{ category: "cat" }] },
+      agents: { agent: "plan" },
+      providerPriority: ["c"],
+    } as unknown as Parameters<typeof selectAgentModel>[0]
+    const eligibility = new Map<string, ModelEligibility>(registry.map((model) => [modelKey(model), { status: "available" }]))
+    const result: string[] = []
+    for (let index = 0; index < registry.length; index++) {
+      const selection = selectAgentModel(config, "agent", registry, eligibility, 100, undefined, undefined, order, withSticky ? sticky : undefined)
+      assert.equal(selection.status, "selected")
+      if (selection.status !== "selected") break
+      result.push(selection.model.providerID)
+      eligibility.set(modelKey(selection.model), { status: "limited" })
+    }
+    return result
+  }
+
+  // Hard strategy: sticky hoist -> providerPriority -> promote -> sticky back in front.
+  assert.deepEqual(orderOf("in-order", orderWith({}), true), ["c", "d", "a", "b"], "nothing promoted: priority beats sticky as with the flag off")
+  assert.deepEqual(orderOf("in-order", orderWith({ b: 20 }), true), ["d", "b", "c", "a"], "sticky > promoted > priority > rest")
+  assert.deepEqual(orderOf("in-order", orderWith({ b: 20, c: 10 }), true), ["d", "c", "b", "a"], "promoted models sort by soonest expiry behind sticky")
+  assert.deepEqual(orderOf("in-order", orderWith({ b: 20 }), false), ["b", "c", "a", "d"], "without an active sticky model the promotion leads")
+  // Tie-break strategy: priority is not a hard reorder, sticky still stays first.
+  assert.deepEqual(orderOf("weighted-pace", orderWith({}), true), ["d", "a", "b", "c"])
+  assert.deepEqual(orderOf("weighted-pace", orderWith({ b: 20 }), true), ["d", "b", "a", "c"], "sticky > promoted > rest")
+  assert.deepEqual(orderOf("weighted-pace", orderWith({ b: 20 }), false), ["b", "a", "c", "d"])
+})
+
+test("an active sticky model is discriminated from provider priority, flag-on parity holds, and sticky outranks a boost", async (t) => {
+  const at = 6_420 * MIN
+  t.mock.method(Date, "now", () => at)
+  const limited = (percent = 100) =>
+    providerSource(at, [{ name: "5h", usedPercent: percent, state: "rate-limited", resetsAt: at + 30 * MIN }], { availability: "limited" })
+  const ok = (extra: Partial<UsageSource> = {}) =>
+    providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }], extra)
+
+  // (a) in-order [other/m, go/glm-5]: sticky go beats in-order position without priority, loses to a priority provider.
+  const pair: ModelRef[] = [{ providerID: "other", modelID: "m" }, { providerID: "go", modelID: "glm-5" }]
+  for (const priority of [[], ["other"]]) {
+    for (const flag of [false, true]) {
+      let active = reading(at, { antigravity: limited(), go: ok() })
+      const h = await harness(parseConfig({
+        categories: { fast: { models: ["other/m", "go/glm-5"], pick: { by: "in-order" } } },
+        plans: { review: ["@fast"] },
+        agents: { reviewer: "review" },
+        usageSources: { other: "antigravity", go: "go" },
+        providerPriority: priority,
+        preferExpiringBankedResets: flag,
+      }), pair, { usage: active, read: () => active })
+      try {
+        h.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+        await h.prompt("s")
+        assert.deepEqual(h.sessions.s.model, { providerID: "go", id: "glm-5" }, "sticky seeded on go while other is limited")
+        active = reading(at, { antigravity: ok(), go: ok() })
+        await h.routing.refresh()
+        const diag = await h.routing.diagnoseSession("s")
+        const label = `priority=${priority.join(",") || "none"} flag=${flag}`
+        if (priority.length === 0) {
+          assert.equal(diag?.recommendation.selected?.providerID, "go", `${label}: sticky beats in-order position`)
+          assert.equal(diag?.recommendation.reasonCode, "category-sticky", label)
+        } else {
+          assert.equal(diag?.recommendation.selected?.providerID, "other", `${label}: provider priority beats sticky`)
+          assert.notEqual(diag?.recommendation.reasonCode, "category-sticky", label)
+        }
+      } finally {
+        await h.routing.dispose()
+      }
+    }
+  }
+
+  // (b) sticky + boost on every strategy: sticky stays first; flag-off lets priority win over sticky.
+  const trio: ModelRef[] = [
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "cursor", modelID: "composer-2" },
+  ]
+  const boostedCursor = (): UsageReadResult => reading(at, {
+    go: ok(), codex: ok(),
+    cursor: ok({ bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }] }),
+  })
+  for (const by of ["in-order", "reset-soonest", "pace", "weighted-pace"] as const) {
+    for (const flag of [false, true]) {
+      let active = reading(at, { go: ok(), codex: limited(), cursor: limited() })
+      const h = await harness(parseConfig({
+        categories: { fast: { models: ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"], pick: { by } } },
+        plans: { review: ["@fast"] },
+        agents: { reviewer: "review" },
+        usageSources: { go: "go", codex: "codex", cursor: "cursor" },
+        providerPriority: ["codex"],
+        preferExpiringBankedResets: flag,
+      }), trio, { usage: active, read: () => active })
+      try {
+        h.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+        await h.prompt("s")
+        assert.deepEqual(h.sessions.s.model, { providerID: "go", id: "glm-5" }, `${by}: sticky seeded on go`)
+        active = boostedCursor()
+        await h.routing.refresh()
+        const diag = await h.routing.diagnoseSession("s")
+        const label = `${by} flag=${flag}`
+        if (flag) {
+          assert.equal(diag?.recommendation.selected?.providerID, "go", `${label}: sticky stays first over the boosted cursor and priority codex`)
+          if (by !== "weighted-pace") assert.equal(diag?.recommendation.reasonCode, "category-sticky", label)
+        } else if (by !== "weighted-pace") {
+          assert.equal(diag?.recommendation.selected?.providerID, "codex", `${label}: flag-off priority beats sticky on hard strategies`)
+        }
+      } finally {
+        await h.routing.dispose()
+      }
+    }
+  }
+
+  // (c) a manual pin stays first even while another model is boosted (with and without an active sticky model).
+  const pinConfig = parseConfig({
+    categories: { fast: { models: ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { go: "go", codex: "codex", cursor: "cursor" },
+    providerPriority: ["go"],
+    preferExpiringBankedResets: true,
+  })
+  let pinUsage = reading(at, { go: ok(), codex: limited(), cursor: limited() })
+  const hPin = await harness(pinConfig, trio, { usage: pinUsage, read: () => pinUsage })
+  try {
+    hPin.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    await hPin.prompt("s")
+    pinUsage = boostedCursor()
+    await hPin.routing.refresh()
+    await hPin.routing.pin("reviewer", { providerID: "codex", modelID: "gpt-5.4" })
+    const pinned = await hPin.routing.diagnoseSession("s")
+    assert.equal(pinned?.recommendation.selected?.providerID, "codex", "the pin stays first over the boosted cursor, priority go, and sticky go")
+    assert.equal(pinned?.recommendation.reasonCode, "manual-pin")
+    await hPin.routing.unpin("reviewer")
+    const unpinned = await hPin.routing.diagnoseSession("s")
+    assert.equal(unpinned?.recommendation.selected?.providerID, "go", "after unpinning, sticky go stays first over the boost")
+  } finally {
+    await hPin.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets promotes lower-weight models on weighted strategies and breaks expiry ties by underlying order", async (t) => {
+  const at = 6_450 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "cursor", modelID: "composer-2" },
+  ]
+  const weightedUsage = reading(at, {
+    codex: providerSource(at, [{ name: "5h", usedPercent: 5, state: "ok", resetsAt: at + 180 * MIN }]),
+    go: providerSource(at, [{ name: "5h", usedPercent: 30, state: "ok", resetsAt: at + 180 * MIN }]),
+    cursor: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 95, state: "ok", resetsAt: at + 180 * MIN }]),
+      bankedResets: [{ kind: "model", model: "composer-2", count: 1, expiresAt: at + 15 * MIN }],
+    },
+  })
+
+  // Weighted-pace and weighted-priority: lower-weight expiring cursor is promoted ahead of
+  // higher-weight providerPriority-preferred codex, while non-boosted order matches flag-off.
+  const strategies = [
+    {
+      name: "weighted-pace",
+      pick: { by: "weighted-pace" as const },
+    },
+    {
+      name: "weighted-priority",
+      pick: {
+        by: "weighted-priority" as const,
+        weights: { "codex/gpt-5.4": 100, "go/glm-5": 10, "cursor/composer-2": 1 },
+      },
+    },
+    {
+      name: "window-protection",
+      pick: { by: "window-protection" as const },
+    },
+  ]
+  for (const { name, pick } of strategies) {
+    const base = {
+      categories: { fast: { models: ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"], pick } },
+      plans: { review: ["@fast"] },
+      agents: { reviewer: "review" },
+      usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+      providerPriority: ["codex"],
+    }
+    const hOff = await harness(parseConfig({ ...base, preferExpiringBankedResets: false }), models, { usage: weightedUsage })
+    const hOn = await harness(parseConfig({ ...base, preferExpiringBankedResets: true }), models, { usage: weightedUsage })
+    try {
+      // Find a deterministic session ID where flag-off ranks codex ahead of cursor so the hoist is non-trivial.
+      let sid = "s-0"
+      let offOrder: string[] = []
+      for (let i = 0; i < 30; i++) {
+        sid = `s-${i}`
+        hOff.sessions[sid] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+        const diag = await hOff.routing.diagnoseSession(sid)
+        offOrder = diag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`) ?? []
+        if (offOrder[0] === "codex/gpt-5.4") break
+      }
+      assert.equal(offOrder[0], "codex/gpt-5.4", `${name}: baseline has higher-weight providerPriority codex first`)
+      hOn.sessions[sid] = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+      const onDiag = await hOn.routing.diagnoseSession(sid)
+      const onOrder = onDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`) ?? []
+      assert.equal(onOrder[0], "cursor/composer-2", `${name}: expiring lower-weight cursor promoted first`)
+      assert.deepEqual(
+        onOrder.slice(1),
+        offOrder.filter((id) => id !== "cursor/composer-2"),
+        `${name}: non-boosted relative order equals flag-off`,
+      )
+    } finally {
+      await hOff.routing.dispose()
+      await hOn.routing.dispose()
+    }
+  }
+
+  // Two boosted models with providerPriority opposite to expiry order: expiry wins; ties preserve order.
+  const twoBoostConfig = parseConfig({
+    categories: { fast: { models: ["cursor/composer-2", "go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" } } },
+    plans: { review: ["@fast"] },
+    agents: { reviewer: "review" },
+    usageSources: { codex: "codex", go: "go", cursor: "cursor" },
+    providerPriority: ["codex", "go"],
+    preferExpiringBankedResets: true,
+  })
+  const oppositeExpiry = reading(at, {
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 30 * MIN }],
+    },
+    go: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "glm-5", count: 1, expiresAt: at + 10 * MIN }],
+    },
+    cursor: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+  })
+  const tiedExpiry = reading(at, {
+    codex: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "gpt-5.4", count: 1, expiresAt: at + 20 * MIN }],
+    },
+    go: {
+      ...providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+      bankedResets: [{ kind: "model", model: "glm-5", count: 1, expiresAt: at + 20 * MIN }],
+    },
+    cursor: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+  })
+  const hOpp = await harness(twoBoostConfig, models, { usage: oppositeExpiry })
+  const hTie = await harness(twoBoostConfig, models, { usage: tiedExpiry })
+  try {
+    hOpp.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const oppDiag = await hOpp.routing.diagnoseSession("s")
+    assert.deepEqual(
+      oppDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "codex/gpt-5.4", "cursor/composer-2"],
+      "soonest expiry beats higher providerPriority among two boosted models",
+    )
+
+    hTie.sessions.s = { agent: "reviewer", model: { providerID: "host", id: "host" } }
+    const tieDiag = await hTie.routing.diagnoseSession("s")
+    assert.deepEqual(
+      tieDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["codex/gpt-5.4", "go/glm-5", "cursor/composer-2"],
+      "equal expiry ties preserve underlying providerPriority order",
+    )
+  } finally {
+    await hOpp.routing.dispose()
+    await hTie.routing.dispose()
+  }
+})
+
+test("preferExpiringBankedResets scopes kind: general to own family on multi-family sources and fails closed on unknown multi-family sources", async (t) => {
+  const at = 6_500 * MIN
+  t.mock.method(Date, "now", () => at)
+  const models: ModelRef[] = [
+    { providerID: "go", modelID: "glm-5" },
+    { providerID: "google-agy-acp", modelID: "gemini-4-neon" },
+    { providerID: "google-agy-acp", modelID: "claude-opus-5-5" },
+    { providerID: "codex", modelID: "gpt-5.4" },
+    { providerID: "cursor", modelID: "alpha-1" },
+  ]
+  const usage = reading(at, {
+    go: providerSource(at, [{ name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN }]),
+    antigravity: {
+      ...providerSource(at, [
+        { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+        { name: "claude_gpt_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 15 * MIN }],
+    },
+    codex: {
+      ...providerSource(at, [
+        { name: "primary_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+        { name: "secondary_7d", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MIN },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 15 * MIN }],
+    },
+    cursor: {
+      ...providerSource(at, [
+        { name: "alpha_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MIN },
+        { name: "beta_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MIN },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 15 * MIN }],
+    },
+  })
+
+  const config = parseConfig({
+    categories: {
+      agyMixed: { models: ["go/glm-5", "google-agy-acp/claude-opus-5-5", "google-agy-acp/gemini-4-neon"], pick: { by: "in-order" } },
+      singleFam: { models: ["go/glm-5", "codex/gpt-5.4"], pick: { by: "in-order" } },
+      unknownMulti: { models: ["go/glm-5", "cursor/alpha-1"], pick: { by: "in-order" } },
+    },
+    plans: {
+      agy: ["@agyMixed"],
+      single: ["@singleFam"],
+      unknown: ["@unknownMulti"],
+    },
+    agents: { a: "agy", s: "single", u: "unknown" },
+    usageSources: { go: "go", "google-agy-acp": "antigravity", codex: "codex", cursor: "cursor" },
+    preferExpiringBankedResets: true,
+  })
+
+  const h = await harness(config, models, { usage })
+  try {
+    h.sessions.agy = { agent: "a", model: { providerID: "host", id: "host" } }
+    const agyDiag = await h.routing.diagnoseSession("agy")
+    assert.deepEqual(
+      agyDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["google-agy-acp/gemini-4-neon", "go/glm-5", "google-agy-acp/claude-opus-5-5"],
+      "antigravity general reset boosts own-family gemini model, not claude model on the same source",
+    )
+    assert.equal(agyDiag?.recommendation.selected?.modelID, "gemini-4-neon")
+
+    h.sessions.single = { agent: "s", model: { providerID: "host", id: "host" } }
+    const singleDiag = await h.routing.diagnoseSession("single")
+    assert.deepEqual(
+      singleDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["codex/gpt-5.4", "go/glm-5"],
+      "single-/no-family source general reset still boosts its models",
+    )
+
+    h.sessions.unknown = { agent: "u", model: { providerID: "host", id: "host" } }
+    const unknownDiag = await h.routing.diagnoseSession("unknown")
+    assert.deepEqual(
+      unknownDiag?.session.plan?.candidates.map((m) => `${m.providerID}/${m.modelID}`),
+      ["go/glm-5", "cursor/alpha-1"],
+      "unknown multi-family source fails closed on general reset",
+    )
+  } finally {
+    await h.routing.dispose()
+  }
 })

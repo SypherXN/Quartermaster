@@ -86,11 +86,21 @@ export type PlanEntry = ModelRef | PlanCategoryRef
 export type GoAllowanceTier = "go" | "go-plus" | "go-teams"
 
 /**
- * Decides a category's member order for one request. Strategy-unaware orders
- * omit `providerPriority` tie-breaking on tie-break categories, and sticky
- * orders run before `expandPlan` skips post-strategy reordering.
+ * Decides a category's member order for one request. The function applies
+ * `providerPriority` as a tie-breaker on tie-break strategies (`weighted-pace`,
+ * `weighted-priority`, `window-protection`) and leaves hard `providerPriority`
+ * reordering to `expandPlan`. An optional `promote` hook runs inside
+ * `expandPlan` after sticky hoisting and `providerPriority` so post-strategy
+ * promotions (such as expiring banked resets) apply consistently on every
+ * strategy without altering sticky/priority ordering when nothing is promoted.
+ * An implementation that reorders must return a new array; returning its input
+ * unchanged signals "nothing promoted" (the sticky wrapper in `selectAgentModel`
+ * relies on that to keep an active sticky model first only when a promotion
+ * actually happened).
  */
-export type PlanOrder = (category: CategoryDef, providerPriority?: readonly string[]) => readonly ModelRef[]
+export type PlanOrder = ((category: CategoryDef, providerPriority?: readonly string[]) => readonly ModelRef[]) & {
+  readonly promote?: (models: readonly ModelRef[]) => readonly ModelRef[]
+}
 
 export interface QuartermasterConfig {
   plans: Record<string, PlanEntry[]>
@@ -132,6 +142,14 @@ export interface QuartermasterConfig {
    * are never changed.
    */
   providerPriority: string[]
+  /**
+   * Opt-in (default false): prefer already-eligible models inside a category
+   * when an unambiguously applicable banked reset expires within
+   * `bankedResetExpiryHorizonMs`. Never alters eligibility or spends resets.
+   */
+  preferExpiringBankedResets: boolean
+  /** Horizon in milliseconds for `preferExpiringBankedResets` (default 24h). */
+  bankedResetExpiryHorizonMs: number
 }
 
 const DEFAULTS = {
@@ -139,6 +157,7 @@ const DEFAULTS = {
   localHealthTimeoutMs: 2_000,
   probeIntervalMs: 300_000,
   probeMaxBackoffMs: 1_800_000,
+  bankedResetExpiryHorizonMs: 24 * 60 * 60_000,
 }
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -308,10 +327,12 @@ export function expandPlan(
       const ordered = order(category, providerPriority)
       // Priority applies inside each category, after its pick strategy, so a
       // category never moves relative to its plan slot. Strategies that consume
-      // providerPriority as a tie-breaker must not be hard-reordered here.
-      members = category.pick?.by && TIE_BREAK_STRATEGIES.has(category.pick.by)
+      // providerPriority as a tie-breaker must not be hard-reordered here. Any
+      // optional post-priority promotion (e.g. expiring banked resets) runs last.
+      const prioritized = category.pick?.by && TIE_BREAK_STRATEGIES.has(category.pick.by)
         ? ordered
         : prioritizeProviders(ordered, providerPriority)
+      members = order.promote ? order.promote(prioritized) : prioritized
     } else {
       members = [entry]
     }
@@ -700,6 +721,7 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
     "plans", "categories", "agents", "workTypes", "usageSources", "quotaExemptModels", "exclusiveModels", "sharedRateLimits", "providerCooldownMs",
     "localHealthTimeoutMs", "localEndpoints", "budgets", "tokenRates", "modules", "probeRateLimits", "probeIntervalMs",
     "probeMaxBackoffMs", "fetchApiPrices", "ignoredProjectDirectories", "providerPriority", "planAllowances", "goAllowanceTier",
+    "preferExpiringBankedResets", "bankedResetExpiryHorizonMs",
   ])
   for (const key of Object.keys(options)) {
     if (!fields.has(key)) throw new Error(`options.${key}: unknown field`)
@@ -732,6 +754,8 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
     throw new Error("goAllowanceTier: expected one of go, go-plus, go-teams")
   }
   const fetchApiPrices = flag(options.fetchApiPrices, "fetchApiPrices", true)
+  const preferExpiringBankedResets = flag(options.preferExpiringBankedResets, "preferExpiringBankedResets", false)
+  const bankedResetExpiryHorizonMs = duration(options.bankedResetExpiryHorizonMs, "bankedResetExpiryHorizonMs", DEFAULTS.bankedResetExpiryHorizonMs)
 
   for (const [agent, plan] of Object.entries(agents)) {
     if (!Object.hasOwn(plans, plan)) throw new Error(`agents.${agent}: unknown plan "${plan}"`)
@@ -764,5 +788,7 @@ export function parseConfig(input: unknown = {}): QuartermasterConfig {
     fetchApiPrices,
     ignoredProjectDirectories: options.ignoredProjectDirectories === undefined ? [] : ignoredDirectories(options.ignoredProjectDirectories),
     providerPriority: options.providerPriority === undefined ? [] : providerPriorityList(options.providerPriority),
+    preferExpiringBankedResets,
+    bankedResetExpiryHorizonMs,
   }
 }

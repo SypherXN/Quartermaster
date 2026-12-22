@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test from "node:test"
-import { expandPlan, isIgnoredProjectDirectory, parseConfig } from "../src/config.ts"
+import { expandPlan, isIgnoredProjectDirectory, parseConfig, type CategoryDef, type ModelRef, type PlanOrder } from "../src/config.ts"
 
 test("ignored directories are validated, default empty, and preserve the typed paths", () => {
   assert.deepEqual(parseConfig({}).ignoredProjectDirectories, [])
@@ -270,6 +270,7 @@ test("allows no bindings and accepts custom durations", () => {
     probeRateLimits: [], probeIntervalMs: 300_000, probeMaxBackoffMs: 1_800_000,
     providerCooldownMs: 300_000, localHealthTimeoutMs: 2_000, localEndpoints: {}, fetchApiPrices: true,
     ignoredProjectDirectories: [], providerPriority: [], planAllowances: undefined, goAllowanceTier: undefined,
+    preferExpiringBankedResets: false, bankedResetExpiryHorizonMs: 86_400_000,
   })
   assert.equal(parseConfig({ providerCooldownMs: 30, localHealthTimeoutMs: 50 }).providerCooldownMs, 30)
 })
@@ -465,4 +466,57 @@ test("fetches first-party API prices by default and can be disabled", () => {
   assert.equal(parseConfig({ fetchApiPrices: false }).fetchApiPrices, false)
   assert.equal(parseConfig({ fetchApiPrices: true }).fetchApiPrices, true)
   assert.throws(() => parseConfig({ fetchApiPrices: "no" }), /fetchApiPrices: expected a boolean/)
+})
+
+test("expiring banked reset routing preference defaults off, validates horizon, and resets on adoption", () => {
+  assert.equal(parseConfig({}).preferExpiringBankedResets, false)
+  assert.equal(parseConfig({}).bankedResetExpiryHorizonMs, 86_400_000)
+  const enabled = parseConfig({ preferExpiringBankedResets: true, bankedResetExpiryHorizonMs: 3_600_000 })
+  assert.equal(enabled.preferExpiringBankedResets, true)
+  assert.equal(enabled.bankedResetExpiryHorizonMs, 3_600_000)
+  Object.assign(enabled, parseConfig({}))
+  assert.equal(enabled.preferExpiringBankedResets, false, "omitting the opt-in flag clears adopted config")
+  assert.equal(enabled.bankedResetExpiryHorizonMs, 86_400_000, "omitting the horizon resets to 24h")
+  for (const bad of ["yes", 1, null, {}]) {
+    assert.throws(() => parseConfig({ preferExpiringBankedResets: bad }), /preferExpiringBankedResets: expected a boolean/)
+  }
+  for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "3600", null]) {
+    assert.throws(() => parseConfig({ bankedResetExpiryHorizonMs: bad }), /bankedResetExpiryHorizonMs: expected a positive safe integer/)
+  }
+})
+
+test("expandPlan runs PlanOrder.promote after providerPriority and sticky hoist, keeping static expansion unchanged", () => {
+  const config = parseConfig({
+    categories: {
+      hard: { models: ["other/m", "codex/gpt-5.4", "go/glm-5", "cursor/composer-2"] },
+      weighted: { models: ["other/m", "codex/gpt-5.4", "go/glm-5", "cursor/composer-2"], pick: { by: "weighted-pace" } },
+    },
+    plans: { hard: ["@hard"], weighted: ["@weighted"] },
+    providerPriority: ["codex"],
+  })
+  const keys = (models: readonly ModelRef[]) => models.map((m) => `${m.providerID}/${m.modelID}`)
+  // Static expandPlan with no order keeps existing providerPriority behavior.
+  assert.deepEqual(keys(expandPlan(config.plans.hard, config.categories, undefined, config.providerPriority)), [
+    "codex/gpt-5.4", "other/m", "go/glm-5", "cursor/composer-2",
+  ])
+  // Sticky hoist inside order -> hard providerPriority -> promote yields boost > priority > sticky > rest.
+  const orderWithStickyAndPromote: PlanOrder = Object.assign(
+    (category: CategoryDef) => {
+      const idx = category.models.findIndex((m) => m.providerID === "go")
+      return idx <= 0 ? category.models : [category.models[idx], ...category.models.slice(0, idx), ...category.models.slice(idx + 1)]
+    },
+    {
+      promote: (models: readonly ModelRef[]) => {
+        const idx = models.findIndex((m) => m.providerID === "cursor")
+        return idx <= 0 ? models : [models[idx], ...models.slice(0, idx), ...models.slice(idx + 1)]
+      },
+    },
+  )
+  assert.deepEqual(keys(expandPlan(config.plans.hard, config.categories, orderWithStickyAndPromote, config.providerPriority)), [
+    "cursor/composer-2", "codex/gpt-5.4", "go/glm-5", "other/m",
+  ])
+  // Tie-break strategies skip hard providerPriority, so promote runs after sticky hoist only.
+  assert.deepEqual(keys(expandPlan(config.plans.weighted, config.categories, orderWithStickyAndPromote, config.providerPriority)), [
+    "cursor/composer-2", "go/glm-5", "other/m", "codex/gpt-5.4",
+  ])
 })

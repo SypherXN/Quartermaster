@@ -65,7 +65,7 @@ test("banked resets parse from availability sources and render as informational 
   assert.match(list[0].attributes.title, /^Expires .+\. The provider reports this reset as spendable\. Quartermaster does not spend it\.$/)
   assert.equal(list[1].attributes.title, "No expiry reported")
   assert.match(list[2].attributes.class, /expired/)
-  assert.match(text(claudeCard), /Banked resets · informational, not used for routing/)
+  assert.match(text(claudeCard), /Banked resets · display-only by default; used for routing only when enabled, never spent/)
 
   assert.match(text(cardFor(nodes, "codex")), /Banked resets · none banked/)
   assert.doesNotMatch(text(cardFor(nodes, "other")), /Banked resets/)

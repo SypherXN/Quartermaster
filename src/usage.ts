@@ -35,7 +35,7 @@ export interface UsageWindow {
 
 export type BankedResetKind = "session" | "weekly" | "model" | "general"
 
-/** Read-only inventory of banked quota resets. Never an input to routing. */
+/** Read-only inventory of banked quota resets. Never spent; used by routing only when `preferExpiringBankedResets` is enabled. */
 export interface BankedReset {
   kind: BankedResetKind
   model?: string

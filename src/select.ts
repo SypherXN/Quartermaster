@@ -1,4 +1,4 @@
-import { expandPlan, type ModelRef, type PlanOrder, type QuartermasterConfig } from "./config.ts"
+import { expandPlan, type CategoryDef, type ModelRef, type PlanOrder, type QuartermasterConfig } from "./config.ts"
 
 export type Availability = "available" | "limited" | "unknown"
 
@@ -112,6 +112,58 @@ function exactModelKey(model: ModelRef): string {
   return JSON.stringify([model.providerID, model.modelID, model.variant ?? null])
 }
 
+export function candidateSkipReason(
+  model: ModelRef,
+  registered: ReadonlySet<string>,
+  eligibility: ReadonlyMap<string, ModelEligibility>,
+  now: number,
+  busy?: (model: ModelRef) => boolean,
+): SkipReason | undefined {
+  const key = modelKey(model)
+  const status = eligibility.get(key)
+  return !registered.has(key)
+    ? "not-in-registry"
+    : status === undefined
+      ? "status-missing"
+      : status.localOffline
+        ? "local-offline"
+      : status.cooldownUntil !== undefined && now < status.cooldownUntil
+        ? "cooldown"
+        : status.staleAt !== undefined && now >= status.staleAt
+        ? "stale"
+        : status.status === "available"
+          ? busy?.(model) ? "exclusive-busy" : undefined
+          : status.status
+}
+
+export function isCandidateEligible(
+  model: ModelRef,
+  registered: ReadonlySet<string>,
+  eligibility: ReadonlyMap<string, ModelEligibility>,
+  now: number,
+  busy?: (model: ModelRef) => boolean,
+): boolean {
+  return candidateSkipReason(model, registered, eligibility, now, busy) === undefined
+}
+
+/**
+ * Wrap a post-priority promotion so an active sticky model stays first. A
+ * promotion that changes nothing returns its input untouched, preserving the
+ * sticky/priority order exactly; once it reorders, the sticky model is hoisted
+ * back in front of the promoted models.
+ */
+function stickyFirstPromote(
+  promote: NonNullable<PlanOrder["promote"]>,
+  activeKey: string,
+): NonNullable<PlanOrder["promote"]> {
+  return (models) => {
+    const promoted = promote(models)
+    if (promoted === models) return promoted
+    const index = promoted.findIndex((member) => exactModelKey(member) === activeKey)
+    return index <= 0 ? promoted : [promoted[index], ...promoted.slice(0, index), ...promoted.slice(index + 1)]
+  }
+}
+
 export function selectModel(
   plan: readonly ModelRef[] | undefined,
   registry: readonly ModelRef[],
@@ -125,21 +177,7 @@ export function selectModel(
   const skipped: SkippedCandidate[] = []
 
   for (const model of plan) {
-    const key = modelKey(model)
-    const status = eligibility.get(key)
-    const reason: SkipReason | undefined = !registered.has(key)
-      ? "not-in-registry"
-      : status === undefined
-        ? "status-missing"
-        : status.localOffline
-          ? "local-offline"
-        : status.cooldownUntil !== undefined && now < status.cooldownUntil
-          ? "cooldown"
-          : status.staleAt !== undefined && now >= status.staleAt
-          ? "stale"
-          : status.status === "available"
-            ? busy?.(model) ? "exclusive-busy" : undefined
-            : status.status
+    const reason = candidateSkipReason(model, registered, eligibility, now, busy)
 
     if (reason) {
       skipped.push({ model, reason: { code: reason } })
@@ -190,11 +228,14 @@ export function selectAgentModel(
   const baseOrder: PlanOrder = order ?? ((category) => category.models)
   const activeSticky = sticky && now - sticky.lastActiveAt < STICKY_IDLE_MS ? sticky.model : undefined
   const activeKey = activeSticky === undefined ? undefined : exactModelKey(activeSticky)
-  const stickyOrder: PlanOrder = activeKey === undefined ? baseOrder : (category, providerPriority) => {
-    const members = baseOrder(category, providerPriority)
-    const index = members.findIndex((member) => exactModelKey(member) === activeKey)
-    return index <= 0 ? members : [members[index], ...members.slice(0, index), ...members.slice(index + 1)]
-  }
+  const stickyOrder: PlanOrder = activeKey === undefined ? baseOrder : Object.assign(
+    (category: CategoryDef, providerPriority?: readonly string[]) => {
+      const members = baseOrder(category, providerPriority)
+      const index = members.findIndex((member) => exactModelKey(member) === activeKey)
+      return index <= 0 ? members : [members[index], ...members.slice(0, index), ...members.slice(index + 1)]
+    },
+    baseOrder.promote ? { promote: stickyFirstPromote(baseOrder.promote, activeKey) } : undefined,
+  )
   const plan = expandPlan(config.plans[planID], categories, stickyOrder, config.providerPriority ?? [])
 
   const candidates = pin

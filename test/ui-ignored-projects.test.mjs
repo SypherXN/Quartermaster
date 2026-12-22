@@ -165,8 +165,8 @@ test("settings renders the ignored directories editor, empty by default and with
   const settings = page.slice(page.indexOf('id="panel-settings"'), page.indexOf('id="budget-readings"'))
   assert.match(settings, /id="ignored-projects"/)
   assert.ok(settings.indexOf('id="ignored-projects"') > settings.indexOf('id="limits"'), "editor sits after the settings summary")
-  const fields = page.slice(page.indexOf('id="options-fields"'), page.indexOf("</fieldset>", page.indexOf('id="options-fields"')))
-  assert.match(fields, /id="ignored-projects"/, "editor locks with the draft fieldset")
+  const fields = page.slice(page.indexOf('id="settings-fields"'), page.indexOf("</fieldset>", page.indexOf('id="settings-fields"')))
+  assert.match(fields, /id="ignored-projects"/, "settings editor locks with the settings draft fieldset")
 
   const legacy = await pageHarness(baseOptions)
   legacy.load()
@@ -374,4 +374,123 @@ test("an empty usage sources editor applies no mappings", async () => {
   harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
   await pending
   assert.deepEqual(harness.body().options.usageSources, {})
+})
+
+test("banked reset routing controls render from draft, edit draft, and round-trip through Apply", async () => {
+  const find = (harness, id) => findNode(harness.nodes.get("#limits"), (entry) => entry.attributes?.id === id)
+
+  const defaults = await pageHarness(baseOptions)
+  defaults.load()
+  const preferDefault = find(defaults, "prefer-expiring-banked-resets")
+  const horizonDefault = find(defaults, "banked-reset-horizon")
+  const hint = find(defaults, "banked-reset-routing-hint")
+  assert.equal(preferDefault.type, "checkbox")
+  assert.equal(preferDefault.checked, false)
+  assert.equal(preferDefault.getAttribute("aria-describedby"), "banked-reset-routing-hint")
+  assert.equal(horizonDefault.type, "number")
+  assert.equal(horizonDefault.value, "86400000")
+  assert.equal(horizonDefault.getAttribute("aria-describedby"), "banked-reset-routing-hint")
+  assert.doesNotMatch(hint.textContent, /ahead of preferred providers \(providerPriority\)/)
+  assert.match(hint.textContent, /ahead of the strategy's normal order \(and ahead of preferred providers where they apply\)/)
+  assert.match(hint.textContent, /all routing strategies/)
+  assert.match(hint.textContent, /active one-hour sticky model stays first/)
+  assert.match(hint.textContent, /Off by default/)
+  assert.match(hint.textContent, /never spends/i)
+  assert.match(hint.textContent, /86400000 ms \/ 24h/)
+  const untouched = JSON.parse(runInContext("JSON.stringify(editedOptions())", defaults.context))
+  assert.equal(Object.hasOwn(untouched, "preferExpiringBankedResets"), false)
+  assert.equal(Object.hasOwn(untouched, "bankedResetExpiryHorizonMs"), false)
+
+  const loaded = await pageHarness({ ...baseOptions, preferExpiringBankedResets: true, bankedResetExpiryHorizonMs: 3600000 })
+  loaded.load()
+  let prefer = find(loaded, "prefer-expiring-banked-resets")
+  let horizon = find(loaded, "banked-reset-horizon")
+  assert.equal(prefer.checked, true)
+  assert.equal(horizon.value, "3600000")
+
+  prefer.checked = false
+  prefer.handlers.change()
+  horizon.value = "43200000"
+  horizon.handlers.input()
+  assert.deepEqual(loaded.requests(), [], "editing controls alone must not call the gateway")
+  assert.strictEqual(loaded.draft().preferExpiringBankedResets, false)
+  assert.strictEqual(loaded.draft().bankedResetExpiryHorizonMs, 43200000)
+
+  runInContext("renderBoard()", loaded.context)
+  assert.equal(find(loaded, "prefer-expiring-banked-resets").checked, false)
+  assert.equal(find(loaded, "banked-reset-horizon").value, "43200000")
+
+  let pending = loaded.click("#apply-options")
+  assert.strictEqual(loaded.body().options.preferExpiringBankedResets, false)
+  assert.strictEqual(loaded.body().options.bankedResetExpiryHorizonMs, 43200000)
+  loaded.respond({ ok: true, json: async () => ({ revision: 2, options: loaded.body().options, writable: true }) })
+  await pending
+
+  prefer = find(loaded, "prefer-expiring-banked-resets")
+  assert.equal(prefer.checked, false)
+  prefer.checked = true
+  prefer.handlers.change()
+  pending = loaded.click("#apply-options")
+  assert.strictEqual(loaded.body().options.preferExpiringBankedResets, true)
+  assert.strictEqual(loaded.body().options.bankedResetExpiryHorizonMs, 43200000)
+  loaded.respond({ ok: true, json: async () => ({ revision: 3, options: loaded.body().options, writable: true }) })
+  await pending
+  assert.equal(find(loaded, "prefer-expiring-banked-resets").checked, true)
+  assert.equal(find(loaded, "banked-reset-horizon").value, "43200000")
+})
+
+test("editedOptions rejects invalid bankedResetExpiryHorizonMs values and accepts a valid positive safe integer", async () => {
+  const harness = await pageHarness(baseOptions)
+  harness.load()
+  const horizon = () => findNode(harness.nodes.get("#limits"), (entry) => entry.attributes?.id === "banked-reset-horizon")
+
+  for (const bad of ["", "0", "-1000", "1.5", "abc", "9007199254740993"]) {
+    horizon().value = bad
+    horizon().handlers.input()
+    runInContext("renderBoard()", harness.context)
+    assert.equal(horizon().value, bad, `invalid input ${JSON.stringify(bad)} survives repaint`)
+    assert.equal(Object.hasOwn(harness.draft(), "bankedResetExpiryHorizonMs"), false, `invalid input ${JSON.stringify(bad)} leaves the draft unchanged`)
+    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+    harness.click("#apply-options")
+    assert.deepEqual(harness.requests(), [], `bad horizon ${JSON.stringify(bad)} blocks Apply`)
+    assert.match(harness.field("#options-status").textContent, /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+  }
+
+  runInContext("bankedHorizonDraftText=null", harness.context)
+  for (const expr of ["0", "-1", "1.5", "Number.NaN", "Infinity", "Number.MAX_SAFE_INTEGER + 1"]) {
+    runInContext(`draft.bankedResetExpiryHorizonMs = ${expr}`, harness.context)
+    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+  }
+
+  horizon().value = "7200000"
+  horizon().handlers.input()
+  assert.strictEqual(runInContext("editedOptions().bankedResetExpiryHorizonMs", harness.context), 7200000)
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.strictEqual(harness.body().options.bankedResetExpiryHorizonMs, 7200000)
+})
+
+test("clearing the horizon input fails editedOptions and Apply with the draft unchanged", async () => {
+  const harness = await pageHarness({ ...baseOptions, preferExpiringBankedResets: false, bankedResetExpiryHorizonMs: 3600000 })
+  harness.load()
+  const horizon = () => findNode(harness.nodes.get("#limits"), (entry) => entry.attributes?.id === "banked-reset-horizon")
+
+  horizon().value = ""
+  horizon().handlers.input()
+  runInContext("renderBoard()", harness.context)
+  assert.equal(horizon().value, "", "the cleared input survives repaint")
+  assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+  assert.deepEqual(harness.draft().bankedResetExpiryHorizonMs, 3600000, "the last valid draft value is unchanged")
+  harness.click("#apply-options")
+  assert.deepEqual(harness.requests(), [], "a cleared horizon blocks Apply before any request")
+  assert.match(harness.field("#options-status").textContent, /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+
+  horizon().value = "1800000"
+  horizon().handlers.input()
+  assert.strictEqual(harness.draft().bankedResetExpiryHorizonMs, 1800000)
+  const pending = harness.click("#apply-options")
+  harness.respond({ ok: true, json: async () => ({ revision: 2, options: harness.body().options, writable: true }) })
+  await pending
+  assert.strictEqual(harness.body().options.bankedResetExpiryHorizonMs, 1800000)
 })

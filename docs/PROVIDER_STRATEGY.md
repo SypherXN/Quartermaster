@@ -53,13 +53,50 @@ and among equals prefers the one that has already consumed more.
 otherwise leave unused. It also costs nothing: the clocks are read from the
 cached `opencode-usage` snapshot, so ordering never polls a provider.
 
-**Banked resets (display only).** `opencode-usage` may publish an optional
-`bankedResets` list per source (`kind`, optional `model`, `count`, `expiresAt`,
-optional `spendable`). Quartermaster parses it leniently (invalid entries are
-dropped, at most 20 kept), passes it to the dashboard, and never uses it for
-routing or eligibility. Absent means unsupported or not yet checked; `[]` means
-checked, none banked. A non-empty list whose entries are all invalid is treated as
-unknown (absent), not `[]`.
+**Banked resets (opt-in expiry preference; display-only by default).**
+`opencode-usage` may publish an optional `bankedResets` list per source
+(`kind`, optional `model`, `count`, `expiresAt`, optional `spendable`).
+Quartermaster parses it leniently (invalid entries are dropped, at most 20
+kept), passes it to the dashboard, and never spends a reset. Absent means
+unsupported or not yet checked; `[]` means checked, none banked. A non-empty
+list whose entries are all invalid is treated as unknown (absent), not `[]`.
+
+By default (`preferExpiringBankedResets: false`), `bankedResets` is never used
+for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
+
+- Inside each category, already-eligible models that have an unambiguously
+  applicable banked reset expiring within `(now, now + bankedResetExpiryHorizonMs]`
+  (default `86400000` ms / 24h) are promoted ahead of non-expiring candidates,
+  ordered by soonest `expiresAt` with ties preserving the underlying order.
+- Eligibility, cooldowns, blocking, exclusive reservations, manual pins, and
+  plan slot order are unchanged. Ineligible models are never promoted, and the
+  banked-reset preference never feeds group scores. With the flag on and no
+  model actually promoted, ordering is identical to default-off (including
+  sticky vs `providerPriority`). An active one-hour category-sticky model always
+  stays first: promotion never displaces it, and the promoted model only takes
+  the front once the sticky window lapses.
+- Only `kind: "model"` (with a non-empty `model` matching `modelID` or
+  `providerID/modelID`) and `kind: "general"` qualify. On multi-family usage
+  sources, `kind: "general"` is scoped to the provider's own model family
+  (`antigravity`'s own family is always `gemini` regardless of which windows the
+  snapshot currently reports, so it boosts `gemini` models on `google-agy-acp`,
+  not `claude`/`gpt` models riding the same source); single-family and no-family
+  sources (`codex`, `claude-agent`, `go`, `cursor`) apply `kind: "general"` to
+  all models on that source, while an unknown multi-family source (two or more
+  window families and no known own family) fails closed with no general boost.
+  Window-scoped kinds (`session`, `weekly`) are skipped because their
+  kind-to-window mapping is unverified. Entries with `count <= 0`,
+  `expiresAt: null`, past/non-finite `expiresAt`, or expiry beyond
+  `bankedResetExpiryHorizonMs`, as well as stale usage sources, quota-exempt
+  models, absent `bankedResets`, and `[]`, add no preference.
+- Promoted models rank ahead of the category strategy's normal order on **all**
+  strategies: on `weighted-pace`, `weighted-priority`, and `window-protection`
+  (where `providerPriority` is only a tie-break) they rank ahead of the
+  weighted/protected order; on `in-order`, `reset-soonest`, `pace`, and
+  categories with no explicit `pick` they rank ahead of `providerPriority`,
+  which still outranks the rest. The one exception is an active category-sticky
+  model, which stays first when a promotion happens: `sticky > promoted
+  (soonest expiry first) > rest in strategy/priority order`.
 
 **Where it is weak**, and worth knowing before you rely on it:
 

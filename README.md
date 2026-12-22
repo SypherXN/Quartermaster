@@ -194,7 +194,28 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   only that provider; remote providers are not health-probed.
 - **Durations:** positive integer milliseconds. `providerCooldownMs` defaults
   to 300000; `localHealthTimeoutMs` to 2000; `probeIntervalMs` to 300000;
-  `probeMaxBackoffMs` to 1800000.
+  `probeMaxBackoffMs` to 1800000; `bankedResetExpiryHorizonMs` to 86400000
+  (24 hours).
+- **Expiring banked resets:** `preferExpiringBankedResets` (default `false`)
+  opts in to preferring already-eligible models inside a category when an
+  unambiguously applicable banked reset (`kind: "model"` matching `modelID` or
+  `providerID/modelID`, or `kind: "general"` scoped to the provider's own model
+  family on multi-family sources — `antigravity`'s own family is always
+  `gemini` regardless of which windows the snapshot currently reports —
+  source-wide on single-/no-family sources, and fail-closed on unknown
+  multi-family sources) has `count > 0` and expires within
+  `bankedResetExpiryHorizonMs` on a fresh usage observation. Promoted models
+  rank ahead of the category strategy's normal order on all strategies: on
+  `weighted-pace`, `weighted-priority`, and `window-protection` (where
+  `providerPriority` is only a tie-break) they rank ahead of the
+  weighted/protected order; on `in-order`, `reset-soonest`, `pace`, and default
+  categories they rank ahead of `providerPriority`, which still outranks the
+  rest. An active one-hour category-sticky model stays first (it yields only
+  once the sticky window lapses), and with no model promoted the order matches
+  flag-off. Window-scoped kinds (`session`, `weekly`) are ignored because their
+  kind-to-window mapping is unverified. Eligibility, cooldowns, blocking, group
+  scores, pins, and plan slot order are unchanged, and Quartermaster never
+  spends a reset.
 - **Preferred providers:** `providerPriority` lists provider IDs, most preferred
   first (default `[]`). Inside `in-order`, `reset-soonest`, and `pace`
   categories it moves listed providers ahead of other models, whereas inside
@@ -287,7 +308,7 @@ Use `/qm-manual` when the host should control the session's model instead.
 
 ### Hide project directories from local usage reports
 
-In **Plans → Settings → Ignored project directories**, enter one absolute
+In **Settings → Ignored project directories**, enter one absolute
 directory per line, then **Apply changes**. The `ignoredProjectDirectories`
 option defaults to `[]`. Each entry matches that directory and its descendants,
 not similarly named siblings. Windows drive/UNC paths ignore case; POSIX paths

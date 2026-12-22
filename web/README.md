@@ -78,7 +78,7 @@ writer; it does not switch active session models.
 
 ## Live options editing
 
-Opening Plans or Providers & models through the local gateway loads the winning settings file.
+Opening Plans, Settings, or Providers & models through the local gateway loads the winning settings file.
 Opening Providers & models also reads the provider catalog, and the provider list stays visible when the window is narrow.
 Choose **Load plans** to read it again. Each plan is an ordered chain. The model id and
 the variant are separate fields, and earlier models are tried first. Filter plans by
@@ -89,9 +89,9 @@ the heading arrows move a category without a mouse. Dropping a plan on another
 plan moves it before that plan, and dropping one on a category heading puts it
 at the end of that category and assigns it there. Choosing a category in the
 filter shows that group. Categories do
-not change routing or the saved file. The page uses four tabs — Plans holds the chains, Agent bindings holds the agent bindings, Modules holds each module's own ordered chain with its module and per-model cooldowns. Modules use the same browser-only category panel as Plans: filter, collapsed headings, and a create row under New category. Those categories do not change the saved file, and Settings holds the cooldown floor and the configuration summary — and all panels stay in the page while you edit. Each agent binding is a text field that opens a dropdown of existing plan names. Typing filters that dropdown. A name that is not listed yet stays marked until that plan exists. Agents can be grouped with categories kept in this browser, separate from plan categories. Those headings start collapsed. Expand a heading to show the agents under it during the session, and both agents and category headings can be dragged by their `⋮⋮` handle to reorder; the heading arrows move a category without a mouse. Dropping an agent on another agent moves it before that agent, and dropping one on a category heading puts it at the end of that category and assigns it there. Choosing a category in the filter shows that group. Agent categories do not change routing or the saved file. Work-type bindings are not edited on this page; a loaded file still keeps them.
+not change routing or the saved file. Plans has three tabs: Plans for chains, Agent bindings for agent assignments, and Modules for each module's ordered chain and cooldowns. Modules use the same browser-only category panel as Plans: filter, collapsed headings, and a create row under New category. These categories do not change the saved file. Each agent binding is a text field that opens a dropdown of existing plan names. Typing filters that dropdown. A name that is not listed yet stays marked until that plan exists. Agents can be grouped with categories kept in this browser, separate from plan categories. Those headings start collapsed. Expand a heading to show the agents under it during the session, and both agents and category headings can be dragged by their `⋮⋮` handle to reorder; the heading arrows move a category without a mouse. Dropping an agent on another agent moves it before that agent, and dropping one on a category heading puts it at the end of that category and assigns it there. Choosing a category in the filter shows that group. Agent categories do not change routing or the saved file. Work-type bindings are not edited on this page; a loaded file still keeps them.
 
-Shared pools and recovery probes stay on Providers & models, below the catalog. They edit the same draft and are saved by Apply on Plans.
+The separate **Settings** page holds general workspace and routing options, including the cooldown floor. Plans and Settings share one draft; Apply changes or Cancel edits on either page acts on the whole draft. Shared pools and recovery probes stay on Providers & models, below the catalog, and edit that same draft.
 
 The provider list and the Browse provider menu are at the top of that page on every window width. After a catalog loads, the browser opens the first provider and remembers your selection across
 catalog refreshes. Choose a provider in the list or the menu, or choose

@@ -8,10 +8,10 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import { expandPlan, expandPlans, type ModelRef, type PlanOrder, type QuartermasterConfig } from "./config.ts"
 import {
   orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
-  orderCategoryByWeightedPriority,
+  orderCategoryByWeightedPriority, preferExpiringBankedResets,
 } from "./decision.ts"
 import {
-  buildQuotaEligibility, quotaClocks, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  buildQuotaEligibility, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
 } from "./eligibility.ts"
 import { classifyAssistantQuotaText, classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
 import { applyLocalHealth, LocalHealth } from "./local-health.ts"
@@ -22,7 +22,7 @@ import { explainSelection, type SelectionExplanation } from "./explain.ts"
 import { AgentPins } from "./pins.ts"
 import { RequestEvidenceHistory } from "./request-evidence.ts"
 import { adoptProjectQuartermasterOptions, readNativeConfiguration, type ConfigurationReader } from "./project-options.ts"
-import { modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
+import { isCandidateEligible, modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
 import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
 import { QuotaHistory, type QuotaCurrentCheckpoint, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
@@ -288,10 +288,23 @@ export async function registerAgentRouting(
   const planOrderFor = (
     context: { sessionID?: string; agentID?: string; planID?: string },
     now = Date.now(),
+    currentEligibility?: ReadonlyMap<string, ModelEligibility>,
+    busy?: (model: ModelRef) => boolean,
   ): PlanOrder => {
     const bucket = Math.floor(now / STICKY_IDLE_MS)
     const seed = [context.sessionID ?? "", context.agentID ?? "", context.planID ?? "", String(bucket)].join("|")
-    return (category, providerPriority = config.providerPriority) => {
+    // Fail-closed: only apply the opt-in expiring-banked-reset preference when
+    // enabled and evaluated against the caller's exact eligibility snapshot.
+    const registered = config.preferExpiringBankedResets && currentEligibility !== undefined
+      ? new Set(registry.map(modelKey))
+      : undefined
+    const expiringResetAt = registered !== undefined
+      ? quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now)
+      : undefined
+    const eligible = registered !== undefined && currentEligibility !== undefined
+      ? (model: ModelRef) => isCandidateEligible(model, registered, currentEligibility, now, busy)
+      : undefined
+    const order: PlanOrder = (category, providerPriority = config.providerPriority) => {
       // Weight = sqrt(headroom) × (1 + monthlyDeficit / 25): the softened split
       // plus a push toward a provider behind its monthly reserve line.
       const weight = weightedHeadroom(
@@ -314,35 +327,43 @@ export async function registerAgentRouting(
           return orderCategory(category, quotaClocks(config.usageSources, usage, now))
       }
     }
+    return expiringResetAt && eligible
+      ? Object.assign(order, {
+        promote: (models: readonly ModelRef[]) => preferExpiringBankedResets(models, expiringResetAt, eligible),
+      })
+      : order
   }
   const busyFor = (sessionID?: string) => (model: ModelRef) =>
     sessionID === undefined ? leases.taken(model) : leases.blocks(sessionID, model)
   const selectedFor = (agentID: string, sessionID?: string) => {
     const now = Date.now()
+    const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
+    const busy = busyFor(sessionID)
     return selectAgentModel(
       config,
       agentID,
       registry,
-      failures.apply(baseSnapshot(now), registry, now),
+      currentEligibility,
       now,
       pins.get(agentID),
-      busyFor(sessionID),
-      planOrderFor({ sessionID, agentID, planID: config.agents[agentID] }, now),
+      busy,
+      planOrderFor({ sessionID, agentID, planID: config.agents[agentID] }, now, currentEligibility, busy),
     )
   }
   const registration = Object.keys(config.agents).length > 0
       ? await ctx.agent.transform((editor) => {
         const now = Date.now()
+        const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
         applyAgentRouting(
           editor,
           config,
           registry,
-          failures.apply(baseSnapshot(now), registry, now),
+          currentEligibility,
           now,
           pins.snapshot(),
           budgetGate?.reasons(now),
           (agentID, selection, reasons) => console.warn("[quartermaster] token budget advisory", JSON.stringify({ agentID, selection, reasons })),
-          (agentID) => planOrderFor({ agentID, planID: config.agents[agentID] }, now),
+          (agentID) => planOrderFor({ agentID, planID: config.agents[agentID] }, now, currentEligibility),
         )
       })
     : undefined
@@ -674,15 +695,17 @@ export async function registerAgentRouting(
 
   const choose = (agentID: string, sessionID: string, current?: SessionModel) => {
     const now = Date.now()
+    const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
+    const busy = busyFor(sessionID)
     return selectAgentModel(
       config,
       agentID,
       registry,
-      failures.apply(baseSnapshot(now), registry, now),
+      currentEligibility,
       now,
       pins.get(agentID),
-      busyFor(sessionID),
-      planOrderFor({ sessionID, agentID, planID: config.agents[agentID] }, now),
+      busy,
+      planOrderFor({ sessionID, agentID, planID: config.agents[agentID] }, now, currentEligibility, busy),
       stickyFor(sessionID, agentID, current),
     )
   }
@@ -714,8 +737,10 @@ export async function registerAgentRouting(
     const bound = agentID !== undefined && Object.hasOwn(config.agents, agentID)
     const planID = bound ? config.agents[agentID] : undefined
     // One order for both the reported plan and the recommendation: same session,
-    // agent, plan and hour must produce the same evidence.
-    const order = planOrderFor({ sessionID, agentID, planID }, now)
+    // agent, plan, eligibility and hour must produce the same evidence.
+    const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
+    const peekBusy = (model: ModelRef) => leases.peekBlocks(sessionID, model)
+    const order = planOrderFor({ sessionID, agentID, planID }, now, currentEligibility, peekBusy)
     const entries = planID !== undefined && Object.hasOwn(config.plans, planID) ? config.plans[planID] : undefined
     const plan = entries === undefined ? undefined : expandPlan(entries, config.categories, order, config.providerPriority)
     const mode = !agentID ? "unknown" : !bound ? "unbound" : ownershipRead !== "ok" ? "unknown"
@@ -727,9 +752,9 @@ export async function registerAgentRouting(
     const recommendation = explainSelection(plan === undefined
       ? { status: "no-plan", reason: { code: "no-plan" }, skipped: [] }
       : selectAgentModel(
-        config, agentID ?? "", registry, failures.apply(baseSnapshot(now), registry, now), now,
+        config, agentID ?? "", registry, currentEligibility, now,
         agentID ? pins.get(agentID) : undefined,
-        (model) => leases.peekBlocks(sessionID, model),
+        peekBusy,
         order,
         sticky,
       ))
@@ -995,30 +1020,33 @@ export async function registerAgentRouting(
       const retryPin = pins.get(agentID)
       // One clock per selection: the category order and the eligibility/failure
       // state must describe the same refreshed snapshot.
-      const retryCandidates = (now: number) => {
+      const retryBusy = busyFor(event.sessionID)
+      const retryCandidates = (now: number, currentEligibility: ReadonlyMap<string, ModelEligibility>) => {
         if (!Object.hasOwn(config.agents, agentID)) return []
         const currentPlanID = config.agents[agentID] ?? ""
         const currentPlanEntries = config.plans[currentPlanID] ?? []
         if (!expandPlan(currentPlanEntries, config.categories).some((candidate) => candidate.providerID === current.providerID && candidate.modelID === current.id)) return []
         const ordered = expandPlan(currentPlanEntries, config.categories,
-          planOrderFor({ sessionID: event.sessionID, agentID, planID: currentPlanID }, now), config.providerPriority)
+          planOrderFor({ sessionID: event.sessionID, agentID, planID: currentPlanID }, now, currentEligibility, retryBusy), config.providerPriority)
         const retryPlan = ordered.filter((candidate) => !attempted.has(modelKey(candidate)))
         return retryPin && !attempted.has(modelKey(retryPin))
           ? [retryPin, ...retryPlan.filter((candidate) => modelKey(candidate) !== modelKey(retryPin))]
           : retryPlan
       }
       const now = Date.now()
+      const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
       let selection = selectModel(
-        retryCandidates(now),
+        retryCandidates(now, currentEligibility),
         registry,
-        failures.apply(baseSnapshot(now), registry, now),
+        currentEligibility,
         now,
-        busyFor(event.sessionID),
+        retryBusy,
       )
       if (selection.status === "no-eligible" && selection.skipped.length > 0 && selection.skipped.every(({ reason }) => reason.code === "not-in-registry")) {
         await refresh()
         const later = Date.now()
-        selection = selectModel(retryCandidates(later), registry, failures.apply(baseSnapshot(later), registry, later), later, busyFor(event.sessionID))
+        const laterEligibility = failures.apply(baseSnapshot(later), registry, later)
+        selection = selectModel(retryCandidates(later, laterEligibility), registry, laterEligibility, later, retryBusy)
       }
       if (selection.status !== "selected" || sameSessionModel(selection.model, current)) return
       const targetIsExclusive = exclusiveKeys.has(modelKey(selection.model))
@@ -1230,6 +1258,9 @@ export async function registerAgentRouting(
     await ensureProjectOptions()
     await refresh()
     const now = Date.now()
+    const currentRegistry = registry
+    const currentEligibility = failures.apply(baseSnapshot(now), currentRegistry, now)
+    const busy = busyFor(sessionID)
     // Name the plan the binding resolves to before ordering, so the seed stays
     // agent/plan identity rather than a per-call surprise.
     const planID = workType !== undefined && Object.hasOwn(config.workTypes, workType)
@@ -1237,7 +1268,7 @@ export async function registerAgentRouting(
       : config.agents[agentID]
     const resolution = resolvePlan(config, agentID, {
       workType,
-      order: planOrderFor({ sessionID, agentID, planID }, now),
+      order: planOrderFor({ sessionID, agentID, planID }, now, currentEligibility, busy),
     })
     if (resolution.status === "explicit-model") {
       return { status: "explicit-model", model: resolution.model, reasonCode: resolution.reason.code }
@@ -1250,11 +1281,9 @@ export async function registerAgentRouting(
         reason: resolution.reason.code === "unknown-work-type" ? "Unknown work type and no agent plan is configured." : "No model plan is configured for this agent.",
       }
     }
-    const currentRegistry = registry
-    const currentEligibility = failures.apply(baseSnapshot(now), currentRegistry, now)
     const pin = pins.get(agentID)
     const candidates = pin ? [pin, ...resolution.plan.filter((candidate) => modelKey(candidate) !== modelKey(pin))] : resolution.plan
-    let selection = selectModel(candidates, currentRegistry, currentEligibility, now, busyFor(sessionID))
+    let selection = selectModel(candidates, currentRegistry, currentEligibility, now, busy)
     if (selection.status === "selected" && pin && modelKey(selection.model) === modelKey(pin)) selection = { ...selection, reason: { code: "manual-pin" } }
     return { ...explainSelection(selection), plan: { id: resolution.planID, source: resolution.source, reasonCode: resolution.reason.code } }
   }
@@ -1266,14 +1295,16 @@ export async function registerAgentRouting(
     await ensureProjectOptions()
     await refresh()
     const now = Date.now()
+    const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
+    const busy = (model: ModelRef) => leases.taken(model)
     const selection = selectNamedPlan(
       config,
       planID,
       registry,
-      failures.apply(baseSnapshot(now), registry, now),
+      currentEligibility,
       now,
-      (model) => leases.taken(model),
-      planOrderFor({ planID }, now),
+      busy,
+      planOrderFor({ planID }, now, currentEligibility, busy),
     )
     if (selection.status === "no-plan") {
       return {

@@ -309,3 +309,36 @@ function strongest(weights: readonly (number | undefined)[]): number | undefined
   }
   return best
 }
+
+/**
+ * Promote already-eligible models that have an unambiguously applicable banked
+ * reset expiring soon to the front of an already-ordered category.
+ *
+ * Callers must pass an `eligible` check so ineligible candidates are never
+ * boosted and the banked-reset preference never feeds strategy group scores.
+ * Promoted candidates sort by soonest expiry; ties and non-promoted candidates
+ * preserve `models`'s order.
+ */
+export function preferExpiringBankedResets(
+  models: readonly ModelRef[],
+  expiringResetAt: (model: ModelRef) => number | undefined,
+  eligible: (model: ModelRef) => boolean,
+): readonly ModelRef[] {
+  const boosted: Array<{ model: ModelRef; expiresAt: number; index: number }> = []
+  const rest: ModelRef[] = []
+  models.forEach((model, index) => {
+    if (!eligible(model)) {
+      rest.push(model)
+      return
+    }
+    const expiresAt = expiringResetAt(model)
+    if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+      boosted.push({ model, expiresAt, index })
+    } else {
+      rest.push(model)
+    }
+  })
+  if (boosted.length === 0) return models
+  boosted.sort((left, right) => left.expiresAt - right.expiresAt || left.index - right.index)
+  return [...boosted.map((entry) => entry.model), ...rest]
+}

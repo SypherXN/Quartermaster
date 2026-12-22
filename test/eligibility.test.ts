@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { ModelRef } from "../src/config.ts"
 import {
-  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit,
+  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit,
   quotaPaces, quotaProtectedPaces,
 } from "../src/eligibility.ts"
 import { QuotaEstimates } from "../src/quota-estimates.ts"
@@ -965,4 +965,156 @@ test("Antigravity Gemini windows block just short of full and have no headroom t
   for (const model of otherModels) {
     assert.equal(otherEligibility.get(modelKey(model))?.status, "available", `${model.providerID} at 99.9%`)
   }
+})
+
+test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-horizon, fresh banked resets", () => {
+  const at = 1_000 * MINUTE
+  const horizon = 24 * 60 * MINUTE
+  const sources = { "opencode-go": "go", openai: "codex" }
+  const goOne: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const goTwo: ModelRef = { providerID: "opencode-go", modelID: "paid-two" }
+  const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
+  const baseWindow: UsageWindow = { name: "5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }
+
+  const read = readingAt(at, {
+    go: {
+      ...freshSourceAt(at, [baseWindow]),
+      bankedResets: [
+        // Unverified window-scoped kinds must be ignored even when expiring soon.
+        { kind: "session", count: 2, expiresAt: at + 5 * MINUTE },
+        { kind: "weekly", count: 2, expiresAt: at + 5 * MINUTE },
+        // Invalid/non-qualifying edge cases.
+        { kind: "model", model: "paid-one", count: 0, expiresAt: at + 10 * MINUTE },
+        { kind: "model", model: "paid-one", count: 1, expiresAt: null },
+        { kind: "model", model: "paid-one", count: 1, expiresAt: at },
+        { kind: "model", model: "paid-one", count: 1, expiresAt: at - MINUTE },
+        { kind: "model", model: "paid-one", count: 1, expiresAt: at + horizon + 1 },
+        { kind: "model", model: "   ", count: 1, expiresAt: at + 10 * MINUTE },
+        { kind: "model", count: 1, expiresAt: at + 10 * MINUTE },
+        // Valid model-scoped matches: both bare modelID and providerID/modelID, soonest wins.
+        { kind: "model", model: "paid-one", count: 1, expiresAt: at + 120 * MINUTE },
+        { kind: "model", model: "opencode-go/paid-one", count: 1, expiresAt: at + 30 * MINUTE },
+        // Exact horizon boundary qualifies.
+        { kind: "model", model: "paid-two", count: 1, expiresAt: at + horizon },
+      ],
+    },
+    codex: {
+      ...freshSourceAt(at, [baseWindow]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 45 * MINUTE }],
+    },
+  })
+
+  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  assert.equal(lookup(goOne), at + 30 * MINUTE, "picks soonest qualifying model-scoped expiry")
+  assert.equal(lookup(goTwo), at + horizon, "exact horizon boundary qualifies")
+  assert.equal(lookup(codexModel), at + 45 * MINUTE, "source-wide general reset qualifies")
+
+  // Quota-exempt model never receives a banked reset boost.
+  assert.equal(quotaExpiringBankedReset(sources, ["opencode-go/paid-one"], read, horizon, at)(goOne), undefined)
+
+  // Absent (unknown) and [] (none) yield undefined.
+  const emptyRead = readingAt(at, {
+    go: freshSourceAt(at, [baseWindow]),
+    codex: { ...freshSourceAt(at, [baseWindow]), bankedResets: [] },
+  })
+  const emptyLookup = quotaExpiringBankedReset(sources, [], emptyRead, horizon, at)
+  assert.equal(emptyLookup(goOne), undefined)
+  assert.equal(emptyLookup(codexModel), undefined)
+
+  // Aged/stale source and non-positive horizon yield undefined.
+  assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(goOne), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], read, 0, at)(goOne), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], read, Number.NaN, at)(goOne), undefined)
+})
+
+test("quotaExpiringBankedReset scopes general resets to the provider's own family on multi-family sources", () => {
+  const at = 1_000 * MINUTE
+  const horizon = 24 * 60 * MINUTE
+  const sources = {
+    "google-agy-acp": "antigravity",
+    openai: "codex",
+    "opencode-go": "go",
+    cursor: "cursor",
+  }
+  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-4-neon-high" }
+  const claude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-opus-5-5" }
+  const agyGpt: ModelRef = { providerID: "google-agy-acp", modelID: "gpt-5.4" }
+  const unmatched: ModelRef = { providerID: "google-agy-acp", modelID: "llama-4-maverick" }
+  const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
+  const goModel: ModelRef = { providerID: "opencode-go", modelID: "paid-one" }
+  const cursorAlpha: ModelRef = { providerID: "cursor", modelID: "alpha-1" }
+  const cursorBeta: ModelRef = { providerID: "cursor", modelID: "beta-1" }
+
+  const read = readingAt(at, {
+    antigravity: {
+      ...freshSourceAt(at, [
+        { name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "gemini_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+        { name: "claude_gpt_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "claude_gpt_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 20 * MINUTE }],
+    },
+    // No-family source (primary/secondary tier labels are not families) keeps source-wide general scope.
+    codex: {
+      ...freshSourceAt(at, [
+        { name: "primary_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "secondary_7d", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 30 * MINUTE }],
+    },
+    // Single-family source keeps source-wide general scope.
+    go: {
+      ...freshSourceAt(at, [{ name: "glm_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE }]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 40 * MINUTE }],
+    },
+    // Unknown multi-family source (2+ families, no known own family) fails closed.
+    cursor: {
+      ...freshSourceAt(at, [
+        { name: "alpha_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "beta_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 15 * MINUTE }],
+    },
+  })
+
+  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  assert.equal(lookup(gemini), at + 20 * MINUTE, "antigravity general reset applies to own gemini family")
+  assert.equal(lookup(claude), undefined, "antigravity general reset does not apply to claude models")
+  assert.equal(lookup(agyGpt), undefined, "antigravity general reset does not apply to gpt models")
+  assert.equal(lookup(unmatched), undefined, "antigravity general reset does not apply to unmatched models")
+  assert.equal(lookup(codexModel), at + 30 * MINUTE, "no-family source keeps source-wide general reset")
+  assert.equal(lookup(goModel), at + 40 * MINUTE, "single-family source keeps source-wide general reset")
+  assert.equal(lookup(cursorAlpha), undefined, "unknown multi-family source fails closed for alpha")
+  assert.equal(lookup(cursorBeta), undefined, "unknown multi-family source fails closed for beta")
+
+  // Partial snapshot on antigravity still scopes general resets to gemini, while explicit kind: "model" stays unchanged.
+  const partialAndModel = readingAt(at, {
+    antigravity: {
+      ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]),
+      bankedResets: [
+        { kind: "general", count: 1, expiresAt: at + 20 * MINUTE },
+        { kind: "model", model: "claude-opus-5-5", count: 1, expiresAt: at + 25 * MINUTE },
+      ],
+    },
+  })
+  const partialLookup = quotaExpiringBankedReset(sources, [], partialAndModel, horizon, at)
+  assert.equal(partialLookup(gemini), at + 20 * MINUTE)
+  assert.equal(partialLookup(claude), at + 25 * MINUTE, "explicit model-scoped reset still matches claude on antigravity")
+  assert.equal(partialLookup(agyGpt), undefined, "partial snapshot on antigravity still does not generalize to gpt")
+
+  // Even when antigravity reports only claude_gpt_* windows, its own family is still gemini.
+  const claudeGptOnly = readingAt(at, {
+    antigravity: {
+      ...freshSourceAt(at, [
+        { name: "claude_gpt_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE },
+        { name: "claude_gpt_weekly", usedPercent: 10, state: "ok", resetsAt: at + 7 * 24 * 60 * MINUTE },
+      ]),
+      bankedResets: [{ kind: "general", count: 1, expiresAt: at + 20 * MINUTE }],
+    },
+  })
+  const claudeOnlyLookup = quotaExpiringBankedReset(sources, [], claudeGptOnly, horizon, at)
+  assert.equal(claudeOnlyLookup(gemini), at + 20 * MINUTE, "claude_gpt-only antigravity snapshot still scopes general reset to gemini")
+  assert.equal(claudeOnlyLookup(claude), undefined, "claude_gpt-only antigravity snapshot never boosts claude via general reset")
+  assert.equal(claudeOnlyLookup(agyGpt), undefined, "claude_gpt-only antigravity snapshot never boosts gpt via general reset")
 })

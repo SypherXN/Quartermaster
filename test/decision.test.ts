@@ -3,7 +3,7 @@ import test from "node:test"
 import type { CategoryDef, ModelRef } from "../src/config.ts"
 import {
   orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
-  orderCategoryByWeightedPriority, prioritizeProviders, priorityWeight,
+  orderCategoryByWeightedPriority, preferExpiringBankedResets, prioritizeProviders, priorityWeight,
 } from "../src/decision.ts"
 
 const model = (providerID: string, modelID: string): ModelRef => ({ providerID, modelID })
@@ -384,5 +384,34 @@ test("weighted-pace and weighted-priority use providerPriority as a tie-breaker 
       .map((entry) => `${entry.providerID}/${entry.modelID}`),
     ["a/gemini-4-neon", "b/x", "a/llama-3"],
     "tied weighted-priority groups rank individual candidates by providerPriority without promoting unranked siblings",
+  )
+})
+
+test("preferExpiringBankedResets promotes only eligible expiring models in soonest-expiry order", () => {
+  const models = [model("a", "one"), model("a", "two"), model("b", "three"), model("c", "four")]
+  assert.equal(
+    preferExpiringBankedResets(models, () => undefined, () => true),
+    models,
+    "returns the original list untouched when no candidate qualifies",
+  )
+
+  const expiries = new Map<string, number>([
+    ["a/two", now + 60 * minute],
+    ["b/three", now + 20 * minute],
+    ["c/four", now + 60 * minute],
+  ])
+  const lookup = (entry: ModelRef) => expiries.get(`${entry.providerID}/${entry.modelID}`)
+  assert.deepEqual(
+    preferExpiringBankedResets(models, lookup, () => true).map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["b/three", "a/two", "c/four", "a/one"],
+    "soonest expiry wins and equal expiries preserve underlying order",
+  )
+
+  // Ineligible candidate is never promoted even when lookup has an expiry for it.
+  assert.deepEqual(
+    preferExpiringBankedResets(models, lookup, (entry) => entry.modelID !== "three")
+      .map((entry) => `${entry.providerID}/${entry.modelID}`),
+    ["a/two", "c/four", "a/one", "b/three"],
+    "ineligible candidate stays unpromoted in its original relative position",
   )
 })
