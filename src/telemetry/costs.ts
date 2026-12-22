@@ -56,8 +56,9 @@ export function estimateComponentCosts(
   records: readonly TokenTelemetryRecord[],
   rates: readonly TokenRateConfig[] = [],
   prices?: PriceTable,
+  groupKey?: (record: TokenTelemetryRecord) => string,
 ) {
-  return componentCosts(records, rates, prices, true)
+  return componentCosts(records, rates, prices, true, groupKey)
 }
 
 // `honorUnknownCache` zeroes a cache rate flagged unknown, as the totals do.
@@ -67,6 +68,7 @@ function componentCosts(
   rates: readonly TokenRateConfig[],
   prices: PriceTable | undefined,
   honorUnknownCache: boolean,
+  groupKey?: (record: TokenTelemetryRecord) => string,
 ) {
   const byKey = new Map(rates.map((rate) => [
     JSON.stringify([rate.providerID, rate.modelID, rate.variant ?? null]), rate,
@@ -75,7 +77,9 @@ function componentCosts(
   const mixed = new Set<string>()
   for (const record of records) {
     if (!record.providerID || !record.modelID) continue
-    const key = `${record.providerID}/${record.modelID}`
+    const modelKey = `${record.providerID}/${record.modelID}`
+    // The price is the model's; groupKey only chooses which row the sum lands in.
+    const key = groupKey?.(record) ?? modelKey
     if (mixed.has(key)) continue
     const summary = groups.get(key) ?? {
       currency: "USD", input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, pricedRecords: 0, unpricedRecords: 0,
@@ -88,7 +92,7 @@ function componentCosts(
       continue
     }
     const rate = byKey.get(JSON.stringify([record.providerID, record.modelID, record.variant ?? null]))
-    const catalog = rate ? undefined : selectPrice(prices?.get(key), counts.input + counts.cacheRead)
+    const catalog = rate ? undefined : selectPrice(prices?.get(modelKey), counts.input + counts.cacheRead)
     const terms = rate ?? catalog
     if (!terms) {
       summary.unpricedRecords += 1

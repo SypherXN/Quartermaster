@@ -8,10 +8,11 @@ import type { TokenLedger, TokenLifetime, TokenRollup, TokenRollupSlice } from "
 import type { PluginAttributionClaim, PluginAttributionLedger } from "./attribution.ts"
 import type { CompactionLedger, CompactionRecord } from "./compaction.ts"
 import { directUsageApiCost, type DirectUsageLedger, type DirectUsageLifetime, type DirectUsageRecord, type DirectUsageRollup, type DirectUsageRollupSlice } from "./direct-usage.ts"
-import type { TurnLedger, TurnRecord } from "./turns.ts"
+import type { TurnCompletion, TurnLedger, TurnRecord } from "./turns.ts"
 import type { WindowLedger, WindowRecord } from "./window.ts"
 import type { TokenTelemetryRecord, FrozenApiCost } from "./types.ts"
 import { sessionKey } from "./session-key.ts"
+import { CLAUDE_FAMILIES } from "./models-dev.ts"
 import { addPerformance, summarizePerformance, type ModelPerformance, type PerformanceHistogram } from "./performance.ts"
 
 export const REPORT_MAX_PAGE_SIZE = 100
@@ -290,6 +291,56 @@ export interface UsageBreakdownItem {
   cacheHitRate: number | null
 }
 
+export interface ServedModelUsage {
+  providerID: string
+  /** The selected id (an alias for claude-agent). */
+  modelID: string
+  /** The concrete model that answered; null = not recorded. */
+  servedModel: string | null
+  records: number
+  observedTokens: number
+  unknownTokenRecords: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite: number
+  reasoning: number
+  firstSeenAt: number | null
+  lastSeenAt: number | null
+  apiCostUSD: number | null
+  pricedRecords: number
+  /** Retained records priced from the selected id's row, not the served model's. */
+  aliasFallbackRecords: number
+  /** Of `records`, how many had no recorded version and are only assumed to be `servedModel`. */
+  assumedVersionRecords: number
+}
+
+export interface ServedModelReport {
+  items: ServedModelUsage[]
+  /** Retained raw records only, by UTC day (epoch ms at 00:00). */
+  days: Array<{ day: number; providerID: string; modelID: string; servedModel: string | null; records: number; observedTokens: number; assumedVersionRecords: number }>
+}
+
+// One model row of the "By model" table, split by the concrete model that
+// answered. Same metrics as the alias-level UsageDimension row it partitions.
+export interface ModelVersionUsage extends UsageDimension {
+  dimension: "model"
+  providerID: string | null
+  modelID: string | null
+  /** Concrete model reported for these steps; null when none was recorded. */
+  servedModel: string | null
+  // True when the provider resolves its model ids (claude-agent aliases), so
+  // servedModel null means unknown. False: the row is the plain model.
+  servedModelTracked: boolean
+  /** Of `records`, how many had no recorded version and are only assumed to be `servedModel`. */
+  assumedVersionRecords: number
+}
+
+export interface ModelVersionReport {
+  total: number
+  items: ModelVersionUsage[]
+}
+
 export interface QuartermasterReport {
   apiVersion: 1
   status: "ok"
@@ -333,6 +384,9 @@ export interface QuartermasterReport {
     items: ProjectUsageDimension[]
   }
   dimensions: { total: number; offset: number; limit: number; nextOffset: number | null; items: UsageDimension[] }
+  // Additive split of the model rows by served model; `dimensions` keeps the
+  // alias-level rows every existing consumer reads.
+  modelVersions?: ModelVersionReport
   pluginAttribution: {
     attribution: "self-reported-unverified"
     verified: false
@@ -406,6 +460,8 @@ export interface QuartermasterReport {
   costs: ReturnType<typeof estimateTokenCosts>
   // Frozen-at-recording API equivalent with older cumulative totals.
   apiEquivalent?: ApiEquivalentCosts
+  /** Present once claude-agent usage exists. */
+  servedModels?: ServedModelReport
   errors: {
     attribution: "session-project"
     unattributedExcluded: true
@@ -518,6 +574,15 @@ function finalizeApiCost(target: ApiCostAggregate): ApiComponentCost | null {
   return target.cost
 }
 
+// A split row keeps its unpriced steps even when none were priced, so the
+// version rows' coverage adds up to the alias row's.
+function finalizeModelVersionApiCost(target: ApiCostAggregate | undefined): ApiComponentCost | null {
+  if (!target || (!target.cost && target.legacy === 0)) return null
+  const cost = target.cost ?? emptyApiCost()
+  cost.unpricedRecords += target.legacy
+  return cost
+}
+
 // Combine raw aggregates before either is finalized, so legacy coverage is
 // folded into unpricedRecords exactly once.
 function combineApiCost(target: ApiCostAggregate, source: ApiCostAggregate): void {
@@ -555,7 +620,69 @@ const emptyModelTurnCost = (): ModelTurnCost => ({
   mixedModelTurns: 0,
 })
 
+const modelVersionKey = (providerID: string | null, modelID: string | null, servedModel: string | null): string =>
+  JSON.stringify([providerID, modelID, servedModel])
+
+// claude-agent alias ids (opus, sonnet, haiku, fable) are resolved by the
+// provider; an explicit id already names its concrete model.
+const CLAUDE_ALIAS_IDS: ReadonlySet<string> = new Set(CLAUDE_FAMILIES.map((family) => family.toLowerCase()))
+
+// Provisional: claude-agent alias usage from before versions were recorded is
+// reported as the previous version of that alias. Report-time only, so removing
+// this restores "unknown"; stored rows are never rewritten.
+const ASSUMED_VERSION_CUTOFF = 1_797_954_508_753
+const ASSUMED_VERSIONS: ReadonlyMap<string, string> = new Map([
+  ["sonnet", "claude-sonnet-5-5"],
+  ["opus", "claude-opus-5-5"],
+  ["haiku", "claude-haiku-5-5"],
+])
+
+// `completedAt` is undefined for archived history, which has no time and counts as old.
+function reportedVersion(
+  providerID: string | null,
+  modelID: string | null,
+  recorded: string | null | undefined,
+  completedAt?: number,
+): { servedModel: string | null; assumed: boolean } {
+  const guess = !recorded && providerID === "claude-agent" && modelID !== null &&
+    (completedAt === undefined || completedAt < ASSUMED_VERSION_CUTOFF) ? ASSUMED_VERSIONS.get(modelID) : undefined
+  return guess === undefined ? { servedModel: recorded ?? null, assumed: false } : { servedModel: guess, assumed: true }
+}
+
+const recordVersionKey = (record: TokenTelemetryRecord): string => modelVersionKey(record.providerID, record.modelID,
+  reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt).servedModel)
+
+// Archived lifetime rows and legacy rollup slices.
+const sliceVersionKey = (slice: { providerID: string | null; modelID: string | null; servedModel?: string }): string =>
+  modelVersionKey(slice.providerID, slice.modelID, reportedVersion(slice.providerID, slice.modelID, slice.servedModel).servedModel)
+
+const modelVersionKeyOfModel = (model: string, recorded: string | null, completedAt: number): string | undefined => {
+  const cut = model.indexOf("/")
+  if (cut <= 0 || cut === model.length - 1) return undefined
+  const providerID = model.slice(0, cut)
+  const modelID = model.slice(cut + 1)
+  return modelVersionKey(providerID, modelID, reportedVersion(providerID, modelID, recorded, completedAt).servedModel)
+}
+
 function summarizeModelTurnCosts(turns: readonly TurnRecord[], query: ReportQuery): Map<string, ModelTurnCost> {
+  return summarizeTurnCosts(turns, query, (completion) => completion.models)
+}
+
+function summarizeModelVersionTurnCosts(turns: readonly TurnRecord[], query: ReportQuery): Map<string, ModelTurnCost> {
+  return summarizeTurnCosts(turns, query, (completion) => {
+    const keys = completion.versions !== undefined
+      ? completion.versions.map((item) => modelVersionKeyOfModel(item.model, item.servedModel, completion.completedAt))
+      : completion.models.map((model) => modelVersionKeyOfModel(model, null, completion.completedAt))
+    // An assumed version can equal a recorded one; that is one version, not a mix.
+    return [...new Set(keys.filter((key): key is string => key !== undefined))]
+  })
+}
+
+function summarizeTurnCosts(
+  turns: readonly TurnRecord[],
+  query: ReportQuery,
+  keysOf: (completion: TurnCompletion) => string[],
+): Map<string, ModelTurnCost> {
   interface TurnCostAggregate {
     pricedTurns: number
     unpricedTurns: number
@@ -577,12 +704,13 @@ function summarizeModelTurnCosts(turns: readonly TurnRecord[], query: ReportQuer
     if (turn.parentSessionID !== null) continue
     const completion = turn.completion
     if (!completion || !inRange(completion.completedAt, query)) continue
-    if (completion.models.length > 1 || completion.hasUnknownModel) {
-      for (const model of completion.models) groupOf(model).mixedModelTurns += 1
+    const keys = keysOf(completion)
+    if (keys.length > 1 || completion.hasUnknownModel) {
+      for (const model of keys) groupOf(model).mixedModelTurns += 1
       continue
     }
-    if (completion.models.length !== 1) continue
-    const group = groupOf(completion.models[0])
+    if (keys.length !== 1) continue
+    const group = groupOf(keys[0])
     const cost = completion.apiCostUSD
     if (completion.fullyPriced &&
       typeof cost === "number" && Number.isFinite(cost) && cost >= 0 &&
@@ -1545,7 +1673,7 @@ function summarizeSessions(
       item.modelID = row.modelID
     }
     const ids = messages.get(root) ?? new Set<string>()
-    ids.add(`archived:${row.hostSessionID}:${row.providerID ?? ""}:${row.modelID ?? ""}:${row.variant ?? ""}`)
+    ids.add(`archived:${row.hostSessionID}:${row.providerID ?? ""}:${row.modelID ?? ""}:${row.variant ?? ""}:${row.servedModel ?? ""}`)
     messages.set(root, ids)
     usage.set(root, item)
   }
@@ -1886,6 +2014,84 @@ export interface ProjectView {
   fallback: { id: string; name: string } | null
 }
 
+function summarizeServedModels(
+  tokens: readonly TokenTelemetryRecord[],
+  rollups: readonly TokenRollup[],
+): ServedModelReport | undefined {
+  const items = new Map<string, ServedModelUsage>()
+  const days = new Map<string, ServedModelReport["days"][number]>()
+  const itemOf = (providerID: string, modelID: string, servedModel: string | null) => {
+    const key = JSON.stringify([providerID, modelID, servedModel])
+    const item = items.get(key) ?? {
+      providerID, modelID, servedModel, records: 0, observedTokens: 0, unknownTokenRecords: 0,
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0,
+      firstSeenAt: null, lastSeenAt: null, apiCostUSD: null, pricedRecords: 0, aliasFallbackRecords: 0,
+      assumedVersionRecords: 0,
+    }
+    items.set(key, item)
+    return item
+  }
+  const addCost = (item: ServedModelUsage, cost: FrozenApiCost | undefined) => {
+    if (!cost?.pricedRecords) return
+    item.pricedRecords += cost.pricedRecords
+    item.apiCostUSD = (item.apiCostUSD ?? 0) + cost.total
+  }
+  for (const record of tokens) {
+    const { providerID, modelID } = record
+    if (providerID !== "claude-agent" || !modelID) continue
+    const { servedModel, assumed } = reportedVersion(providerID, modelID, record.servedModel, record.completedAt)
+    const item = itemOf(providerID, modelID, servedModel)
+    if (assumed) item.assumedVersionRecords += 1
+    const value = tokenValue(record)
+    const sub = breakdownSubCounts(record)
+    item.records += 1
+    if (value === undefined) item.unknownTokenRecords += 1
+    else item.observedTokens += value
+    item.input += sub.input
+    item.output += sub.output
+    item.cacheRead += sub.cacheRead
+    item.cacheWrite += sub.cacheWrite
+    item.reasoning += sub.reasoning
+    item.firstSeenAt = Math.min(item.firstSeenAt ?? record.completedAt, record.completedAt)
+    item.lastSeenAt = Math.max(item.lastSeenAt ?? record.completedAt, record.completedAt)
+    addCost(item, frozenApiCost(record))
+    if (record.apiPrice?.basis === "alias-fallback") item.aliasFallbackRecords += 1
+    const day = Math.floor(record.completedAt / 86_400_000) * 86_400_000
+    const key = JSON.stringify([day, providerID, modelID, servedModel])
+    const bucket = days.get(key) ?? { day, providerID, modelID, servedModel, records: 0, observedTokens: 0, assumedVersionRecords: 0 }
+    bucket.records += 1
+    if (assumed) bucket.assumedVersionRecords += 1
+    bucket.observedTokens += value ?? 0
+    days.set(key, bucket)
+  }
+  // Archived rows have totals but no day.
+  for (const rollup of rollups) {
+    for (const slice of rollup.slices as Array<TokenRollupSlice & { apiCost?: FrozenApiCost }>) {
+      const { providerID, modelID } = slice
+      if (providerID !== "claude-agent" || !modelID) continue
+      const { servedModel, assumed } = reportedVersion(providerID, modelID, slice.servedModel)
+      const item = itemOf(providerID, modelID, servedModel)
+      if (assumed) item.assumedVersionRecords += slice.records
+      item.records += slice.records
+      item.observedTokens += slice.observedTokens
+      item.unknownTokenRecords += slice.unknownTokenRecords
+      item.input += slice.input
+      item.output += slice.output
+      item.cacheRead += slice.cacheRead
+      item.cacheWrite += slice.cacheWrite
+      item.reasoning += slice.reasoning
+      addCost(item, slice.apiCost)
+    }
+  }
+  if (items.size === 0) return undefined
+  const order = (a: { modelID: string; servedModel: string | null }, b: { modelID: string; servedModel: string | null }) =>
+    a.modelID.localeCompare(b.modelID) || (a.servedModel ?? "").localeCompare(b.servedModel ?? "")
+  return {
+    items: [...items.values()].sort(order),
+    days: [...days.values()].sort((a, b) => a.day - b.day || order(a, b)),
+  }
+}
+
 export async function buildQuartermasterReport(
   deps: {
     projectID: string
@@ -2010,7 +2216,9 @@ export async function buildQuartermasterReport(
   const direct = directUsageRows.records.filter((record) => inRange(record.reportedAt, query) && !excluded(record.projectID))
   const compaction = allCompaction.filter((record) => inRange(record.completedAt, query) && !excluded(record.projectID))
   const dimensions = new Map<string, UsageDimension>()
+  const modelVersions = new Map<string, ModelVersionUsage>()
   const modelPerformance = new Map<string, PerformanceHistogram>()
+  const modelVersionPerformance = new Map<string, PerformanceHistogram>()
   const providerApi = new Map<string, ApiCostAggregate>()
   let observedTokens = 0
   let unknownTokenRecords = 0
@@ -2034,6 +2242,34 @@ export async function buildQuartermasterReport(
     modelPerformance.set(key, total)
     // A timed model can differ from the accounting model after a replay.
     place("model", key)
+  }
+  // A null provider or model is the unattributed row, as in `dimensions`.
+  const placeModelVersion = (providerID: string | null, modelID: string | null, servedModel: string | null): ModelVersionUsage => {
+    const named = providerID !== null && modelID !== null
+    const id = named ? providerID : null
+    const model = named ? modelID : null
+    const key = modelVersionKey(id, model, named ? servedModel : null)
+    const existing = modelVersions.get(key)
+    if (existing) return existing
+    const item: ModelVersionUsage = {
+      ...blankDimension("model", named ? `${id}/${model}` : null),
+      dimension: "model",
+      providerID: id,
+      modelID: model,
+      servedModel: named ? servedModel : null,
+      servedModelTracked: (named && servedModel !== null) ||
+        (id === "claude-agent" && model !== null && CLAUDE_ALIAS_IDS.has(model)),
+      assumedVersionRecords: 0,
+    }
+    modelVersions.set(key, item)
+    return item
+  }
+  const addModelVersionPerformance = (providerID: string, modelID: string, servedModel: string | null, histogram: PerformanceHistogram) => {
+    const key = modelVersionKey(providerID, modelID, servedModel)
+    const total = modelVersionPerformance.get(key) ?? { version: 1 as const }
+    addPerformance(total, histogram)
+    modelVersionPerformance.set(key, total)
+    placeModelVersion(providerID, modelID, servedModel)
   }
   let processed = 0
   // Project ids change when the host re-registers a directory, so usage is
@@ -2102,11 +2338,29 @@ export async function buildQuartermasterReport(
     else providerCost.legacy += 1
     providerApi.set(providerKey, providerCost)
     for (const [dimension, target] of targets) absorbDimension(place(dimension, target), (total) => absorbRecord(total, record))
+    const version = reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt)
+    const versionRow = placeModelVersion(record.providerID, record.modelID, version.servedModel)
+    if (version.assumed) versionRow.assumedVersionRecords += 1
+    absorbDimension(versionRow, (total) => absorbRecord(total, record))
     const timing = record.performance
-    if (timing) addModelPerformance(timing.providerID, timing.modelID, timing.histogram)
+    if (timing) {
+      addModelPerformance(timing.providerID, timing.modelID, timing.histogram)
+      // A timed model that differs from the accounting model has no recorded
+      // served model of its own, matching how the ledger folds it. Timing-only
+      // samples are never assumed, so they carry no assumed-version marker.
+      const sameModel = timing.providerID === record.providerID && timing.modelID === record.modelID &&
+        timing.variant === record.variant
+      addModelVersionPerformance(timing.providerID, timing.modelID, sameModel ? version.servedModel : null, timing.histogram)
+    }
   }
   for (const row of lifetime) {
-    if (row.performance && row.providerID && row.modelID) addModelPerformance(row.providerID, row.modelID, row.performance)
+    if (row.performance && row.providerID && row.modelID) {
+      addModelPerformance(row.providerID, row.modelID, row.performance)
+      // A row with no records only carries timing: its version is never assumed.
+      const servedModel = row.records === 0 ? row.servedModel ?? null
+        : reportedVersion(row.providerID, row.modelID, row.servedModel).servedModel
+      addModelVersionPerformance(row.providerID, row.modelID, servedModel, row.performance)
+    }
   }
   const archivedSlices = hostSlices(rollups)
   const archivedSplit = blankTotal()
@@ -2121,6 +2375,10 @@ export async function buildQuartermasterReport(
     addSliceApiCost(providerCost, slice)
     providerApi.set(providerKey, providerCost)
     for (const [dimension, target] of targets) absorbDimension(place(dimension, target), (total) => absorbSlice(total, slice))
+    const version = reportedVersion(slice.providerID, slice.modelID, slice.servedModel)
+    const versionRow = placeModelVersion(slice.providerID, slice.modelID, version.servedModel)
+    if (version.assumed) versionRow.assumedVersionRecords += slice.records
+    absorbDimension(versionRow, (total) => absorbSlice(total, slice))
   }
   inputTokens = addNumbers(inputTokens, archivedSplit.input)
   outputTokens = addNumbers(outputTokens, archivedSplit.output)
@@ -2132,6 +2390,7 @@ export async function buildQuartermasterReport(
   const legacyUnsplit = Math.max(0, archivedRecords - archivedSplit.records)
   const cacheQualityComplete = unknownCacheRecords === 0 && legacyUnsplit === 0
   const componentCosts = estimateComponentCosts(tokens, deps.tokenRates, prices)
+  const modelVersionCosts = estimateComponentCosts(tokens, deps.tokenRates, prices, recordVersionKey)
   const recorded = estimateRecordedApiCosts(tokens)
   const apiComponentCosts = new Map(recorded.components)
   const legacyByModel = new Map<string, number>()
@@ -2140,6 +2399,19 @@ export async function buildQuartermasterReport(
       const key = `${record.providerID}/${record.modelID}`
       legacyByModel.set(key, (legacyByModel.get(key) ?? 0) + 1)
     }
+  }
+  const splitApi = new Map<string, ApiCostAggregate>()
+  const splitApiOf = (key: string) => {
+    const item = splitApi.get(key) ?? blankApiCostAggregate()
+    splitApi.set(key, item)
+    return item
+  }
+  for (const record of tokens) {
+    if (!record.providerID || !record.modelID) continue
+    const key = recordVersionKey(record)
+    const frozen = frozenApiCost(record)
+    if (frozen) addKnownApiCost(splitApiOf(key), frozen)
+    else splitApiOf(key).legacy += 1
   }
   const archived = {
     usd: 0, pricedRecords: 0, unpricedRecords: 0, partialRecords: 0,
@@ -2156,6 +2428,7 @@ export async function buildQuartermasterReport(
       if (row.providerID && row.modelID) {
         const key = `${row.providerID}/${row.modelID}`
         legacyByModel.set(key, (legacyByModel.get(key) ?? 0) + unknown)
+        splitApiOf(sliceVersionKey(row)).legacy += unknown
       }
       if (row.apiRecords === undefined) {
         archived.unpricedTokens = addNumber(archived.unpricedTokens, row.observedTokens)
@@ -2188,6 +2461,7 @@ export async function buildQuartermasterReport(
         total.cacheUnpricedRecords += row.apiCost.cacheUnpricedRecords
         total.partialRecords += row.apiCost.partialRecords
         apiComponentCosts.set(key, total)
+        addKnownApiCost(splitApiOf(sliceVersionKey(row)), row.apiCost)
       }
     }
     for (const rollup of legacyRollups) {
@@ -2201,6 +2475,7 @@ export async function buildQuartermasterReport(
         if (!slice.providerID || !slice.modelID) continue
         const key = `${slice.providerID}/${slice.modelID}`
         legacyByModel.set(key, (legacyByModel.get(key) ?? 0) + slice.records)
+        splitApiOf(sliceVersionKey(slice)).legacy += slice.records
       }
     }
   }
@@ -2260,6 +2535,7 @@ export async function buildQuartermasterReport(
     legacyUnknownRecords,
   } : undefined
   const modelTurnCosts = summarizeModelTurnCosts(turns, query)
+  const modelVersionTurnCosts = summarizeModelVersionTurnCosts(turns, query)
   for (const item of dimensions.values()) {
     item.cacheHitRate = hitRate(item)
     // Component costs for a model row, so the page can price each part of the split.
@@ -2273,6 +2549,22 @@ export async function buildQuartermasterReport(
       item.apiCosts = finalizeApiCost(providerApi.get(item.value ?? "\u0000") ?? blankApiCostAggregate())
     }
   }
+  // One recorded version makes every row of that model a version split, so the
+  // unrecorded remainder reads as unknown rather than as the model's total.
+  const trackedValues = new Set([...modelVersions.values()].filter((item) => item.servedModelTracked).map((item) => item.value))
+  for (const [key, item] of modelVersions) {
+    item.servedModelTracked = item.value !== null && trackedValues.has(item.value)
+    item.cacheHitRate = hitRate(item)
+    if (!item.providerID || !item.modelID) continue
+    item.performance = summarizePerformance(modelVersionPerformance.get(key))
+    item.costs = modelVersionCosts.get(key) ?? null
+    item.apiCosts = finalizeModelVersionApiCost(splitApi.get(key))
+    item.turnCost = modelVersionTurnCosts.get(key) ?? emptyModelTurnCost()
+  }
+  const modelVersionItems = [...modelVersions.values()].sort((a, b) =>
+    b.observedTokens - a.observedTokens || (a.value ?? "").localeCompare(b.value ?? "") ||
+    (a.servedModel ?? "\uffff").localeCompare(b.servedModel ?? "\uffff"),
+  )
   const items = [...dimensions.values()].sort((a, b) =>
     a.dimension.localeCompare(b.dimension) || (a.value ?? "").localeCompare(b.value ?? ""),
   )
@@ -2307,6 +2599,7 @@ export async function buildQuartermasterReport(
       apiCosts: finalizeApiCost(apiCost),
     }))
     .sort((a, b) => b.observedTokens - a.observedTokens)
+  const servedModels = summarizeServedModels(tokens, rollups)
   return {
     apiVersion: 1,
     status: "ok",
@@ -2341,6 +2634,7 @@ export async function buildQuartermasterReport(
       nextOffset: query.offset + page.length < items.length ? query.offset + page.length : null,
       items: page,
     },
+    modelVersions: { total: modelVersionItems.length, items: modelVersionItems },
     pluginAttribution: summarizePluginUsage(deps.projectID, tokens, allClaims, query, rollups),
     compaction: summarizeCompaction(compaction, query, catalog),
     directUsage: summarizeDirectUsage(direct, directRollups, query),
@@ -2349,6 +2643,7 @@ export async function buildQuartermasterReport(
     budgets: evaluateTokenBudgets(deps.budgets, allTokens, now, deps.projectID, { rates: deps.tokenRates, prices }),
     costs: estimateTokenCosts(tokens, deps.tokenRates, prices, { fallbackPrices: catalog?.quotaPrices }),
     ...(apiEquivalent === undefined ? {} : { apiEquivalent }),
+    ...(servedModels === undefined ? {} : { servedModels }),
     errors: summarizeErrors(errors),
     breakdown: summarizeUsageBreakdown(deps.projectID, tokens, allClaims, rollups),
     archived: {

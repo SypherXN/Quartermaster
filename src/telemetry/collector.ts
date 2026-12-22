@@ -1,6 +1,7 @@
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { CompactionLedger, projectCompactionEvent } from "./compaction.ts"
 import { TokenLedger } from "./ledger.ts"
+import { servedModelFor, SERVED_MODEL_PROVIDER } from "./served-model.ts"
 import { StepModelClaims } from "./step-model.ts"
 import { projectTokenEvents } from "./types.ts"
 import type { TokenTelemetryRecord } from "./types.ts"
@@ -52,10 +53,13 @@ export async function consumeTokenEvents(
 ): Promise<void> {
   const turns = new TurnEventMatcher()
   const turnTracker = turnLedger ? new TurnExecutionTracker() : undefined
+  // Dispatch time of each open step: the served model must be observed after it.
+  const dispatched = new Map<string, number>()
   try {
     for await (const event of events) {
       if (signal.aborted) return
       claims.observe(event)
+      noteDispatch(dispatched, event)
       const turn = turns.observe(event)
       if (turn && turnLedger) {
         // The session record names the project, parent and agent as of delivery.
@@ -182,6 +186,13 @@ export async function consumeTokenEvents(
         continue
       }
       if (claim.performance) record.performance = claim.performance
+      const stepKey = JSON.stringify([record.hostSessionID, record.hostMessageID])
+      const from = dispatched.get(stepKey)
+      dispatched.delete(stepKey)
+      if (from !== undefined && record.providerID === SERVED_MODEL_PROVIDER && record.modelID) {
+        const served = servedModelFor(record.hostSessionID, record.modelID, from, record.completedAt)
+        if (served) record.servedModel = served
+      }
       try {
         await ledger.ingest(record)
       } catch {
@@ -213,4 +224,16 @@ export async function consumeTokenEvents(
   } catch {
     if (!signal.aborted) console.warn("[quartermaster] token event stream stopped")
   }
+}
+
+function noteDispatch(dispatched: Map<string, number>, event: unknown): void {
+  const item = event as { type?: unknown; created?: unknown; data?: { sessionID?: unknown; assistantMessageID?: unknown; started?: unknown } } | null
+  if (item?.type !== "session.step.started" || !item.data) return
+  const at = typeof item.data.started === "number" ? item.data.started : item.created
+  if (typeof at !== "number") return
+  const key = JSON.stringify([item.data.sessionID, item.data.assistantMessageID])
+  // A redelivered start must not move the window.
+  if (dispatched.get(key) === at) return
+  dispatched.set(key, at)
+  if (dispatched.size > 2_000) dispatched.delete(dispatched.keys().next().value!)
 }

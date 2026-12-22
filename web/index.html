@@ -231,6 +231,24 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .ledger .num{text-align:right;font-family:var(--mono)}
 .ledger th.num{text-align:right}
 .ledger .cell-sub{display:block;margin-top:2px;font-size:11px;color:var(--muted);white-space:nowrap}
+.served-alias+.served-alias{margin-top:28px;padding-top:24px;border-top:1px solid var(--line)}
+.served-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+.served-head h3{margin:0;font:700 16px/1.4 var(--mono);overflow-wrap:anywhere}
+.served-path{margin:6px 0 0;font:13px/1.6 var(--mono);overflow-wrap:anywhere}
+.served-alias .hint{margin:4px 0 12px}
+.served-chart{display:flex;align-items:flex-end;gap:1px;height:96px;border-bottom:1px solid var(--line)}
+.served-day{flex:1 1 0;min-width:0;max-width:28px;height:100%;display:flex;flex-direction:column-reverse}
+.served-day:hover{background:var(--accent-soft)}
+.served-part{flex:none;min-height:2px;border-top:1px solid var(--surface)}
+.served-axis{display:flex;justify-content:space-between;gap:12px;margin:5px 0 14px;font:11px var(--mono);color:var(--muted)}
+.served-swatch{display:inline-block;width:10px;height:10px;margin-right:8px}
+.served-0{background:#4e6240}.served-1{background:#b08a35}.served-2{background:#3f6680}.served-3{background:#a04a28}.served-4{background:#75507a}
+.served-unknown{background:repeating-linear-gradient(135deg,#8d937f 0 2px,#e7e5d6 2px 5px)}
+.served-assumed{background-image:repeating-linear-gradient(135deg,transparent 0 3px,var(--surface) 3px 4px)}
+.served-alias .badge{margin-left:8px}
+.served-daily{margin-top:12px;font-size:12px}
+.served-daily>summary{width:fit-content;padding:4px 0;font-weight:700}
+.served-daily .ledger-wrap{max-height:320px;overflow:auto}
 .project-row{cursor:pointer}
 .project-row:hover td{background:rgba(0,0,0,.025)}
 .project-row .caret{display:inline-block;width:14px;color:var(--muted)}
@@ -511,6 +529,7 @@ details.plan[open]>summary{margin-bottom:18px}
   <div id="models-stats" class="stats"></div>
   <details open class="panel section-gap" aria-labelledby="models-cost-heading"><summary class="panel-head"><h2 id="models-cost-heading">Cost quality</h2><span class="description">What the estimate priced, and what it could not</span><span class="badge neutral">Estimate, not a bill</span></summary><div id="models-cost"></div></details>
   <details open class="panel section-gap" aria-labelledby="models-table-heading"><summary class="panel-head"><h2 id="models-table-heading">By model</h2><span class="description">Observed tokens for the selected range in this project</span><span class="badge neutral">Telemetry</span></summary><div id="models-table"></div></details>
+  <details open hidden id="models-served-panel" class="panel section-gap" aria-labelledby="models-served-heading"><summary class="panel-head"><h2 id="models-served-heading">Models behind each alias</h2><span class="description">Which Claude model answered, and when that changed</span><span class="badge neutral">Telemetry</span></summary><div id="models-served"></div></details>
   <details open class="panel section-gap" aria-labelledby="models-compaction-heading"><summary class="panel-head"><h2 id="models-compaction-heading">Compaction by model</h2><span class="description">The summarizer's own tokens, beside the model that ran it</span><span class="badge neutral">Not in session total</span></summary><div id="models-compaction"></div></details>
   <div id="models-attention" class="note section-gap">Refresh the workspace to read the ledger.</div>
   </div>
@@ -701,15 +720,32 @@ function paintOverview(){
   mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
   paintProjectLabel()
   paintOverviewBanked()
-   paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsCompaction();paintPlugins()
+   paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsServed();paintModelsCompaction();paintPlugins()
  }
     // Model rows carry value "provider/model"; agents and plugins are already folded in.
   function modelDimensions(){return (currentReport?.dimensions?.items||[]).filter(item=>item.dimension==='model')}
-  const modelLabel=item=>item.value||'Unknown model'
+  // By model rows: split by the version that answered when the report has that split, else the
+  // alias-level rows of older reports. Everything else keeps reading modelDimensions().
+  function modelRows(){const items=currentReport?.modelVersions?.items;return Array.isArray(items)?items.filter(item=>item&&typeof item==='object'):modelDimensions()}
+  const versionTracked=item=>item.servedModelTracked===true
+  const modelLabel=item=>!item.value?'Unknown model':versionTracked(item)?`${item.value} · ${item.servedModel||'Unknown'}`:item.value
+  // Version rows repeat the alias in value, so they need the version in their key too.
+  const modelRowKey=item=>versionTracked(item)?JSON.stringify([item.value,item.servedModel??null]):String(item.value)
+  // Older Claude usage recorded no version; the report assumes one and counts those
+  // steps. Every place that names such a version says so. Older reports omit the count.
+  const ASSUMED_TITLE='These steps did not record which version answered. They are shown under an assumed version.'
+  function assumedSteps(item){
+    const value=item?.assumedVersionRecords
+    return item?.servedModel&&Number.isSafeInteger(value)&&value>0&&known(item.records)?Math.min(value,item.records):0
+  }
+  const allAssumed=item=>assumedSteps(item)>0&&assumedSteps(item)>=item.records
+  const assumedText=item=>!assumedSteps(item)?'':allAssumed(item)?'version assumed':`version assumed for ${number(assumedSteps(item))} of ${number(item.records)} steps`
+  const assumedNode=item=>assumedSteps(item)?h('span',{class:'cell-sub',title:ASSUMED_TITLE,text:assumedText(item)}):null
+  const versionBasis=assumed=>assumed?'Older steps that did not record a version are shown under an assumed version and marked as assumed. Unknown holds the other steps with no recorded version, such as Fable, and later gaps until they are older than 90 days.':'Unknown holds steps that did not record a version.'
   const timingOnly=item=>item.records===0&&(item.performance?.outputTokensPerSecondSamples>0||item.performance?.observedTtftSamples>0)
   function paintModels(){
     const report=currentReport
-    const all=[...modelDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0))
+    const all=[...modelRows()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0))
     // A row with no value is a step that never named a model; it cannot be
     // attributed to one, so keep it out of the table and report it separately.
     const rows=all.filter(item=>typeof item.value==='string'&&item.value)
@@ -717,21 +753,26 @@ function paintOverview(){
     const total=all.reduce((sum,item)=>sum+(item.observedTokens||0),0)
     const unknown=total-rows.reduce((sum,item)=>sum+(item.observedTokens||0),0)
     const usageRows=rows.filter(item=>!timingOnly(item))
+    const split=rows.some(versionTracked)
+    const named=usageRows.filter(item=>versionTracked(item)&&item.servedModel)
+    const recorded=new Set(named.filter(item=>!allAssumed(item)).map(item=>item.servedModel))
+    const guessed=new Set(named.map(item=>item.servedModel).filter(name=>!recorded.has(name))).size
+    const versions=[recorded.size?`${number(recorded.size)} recorded`:'',guessed?`${number(guessed)} assumed`:''].filter(Boolean).join(', ')
     const top=usageRows[0]
     const share=item=>total>0&&item.observedTokens?Math.round(item.observedTokens/total*100):null
     mount('#models-stats',
-      stat('Models in use',usageRows.length?number(usageRows.length):'—','Distinct provider/model combinations',true),
+      stat('Models in use',usageRows.length?number(new Set(usageRows.map(item=>item.value)).size):'—',`Distinct provider/model combinations${versions?` · Claude versions: ${versions}`:''}`,true),
       stat('Observed tokens',report?number(total):'—',`All token classes · ${RANGES[activeRange].label}`),
-      stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'))
+      stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens${assumedSteps(top)?` · ${assumedText(top)}`:''}`:'Share unknown'))
     if(!rows.length){mount('#models-table',empty('No model data yet.','Refresh the workspace to read the ledger.'));return}
-     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Avg API / turn','num',TURN_COST_TITLE],['Median effective output tok/s','num'],['Median time to first output','num']]
+     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Avg API / turn','num',split?`${TURN_COST_TITLE} ${TURN_COST_VERSION_NOTE}`:TURN_COST_TITLE],['Median effective output tok/s','num'],['Median time to first output','num']]
     const body=rows.flatMap(item=>{
-      const key=String(item.value), name=modelLabel(item), open=expandedModels.has(key)
+      const key=modelRowKey(item), name=modelLabel(item), open=expandedModels.has(key)
       const perf=item.performance, turn=turnCostCell(item)
       const metric=(value,count,unit)=>known(value)&&value>=0&&known(count)&&count>0?`${value.toLocaleString(undefined,{maximumFractionDigits:2})} ${unit}`:'—'
       const toggle=()=>{if(expandedModels.has(key))expandedModels.delete(key);else expandedModels.add(key);paintModels()}
       const line=h('tr',{class:'project-row'+(open?' row-open':''),tabindex:'0',role:'button','aria-expanded':String(open),onclick:toggle,onkeydown:event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();toggle()}}},
-        h('td',{class:'mono',title:name},h('span',{class:'caret','aria-hidden':'true',text:open?'▾':'▸'}),h('span',{text:name}),...(timingOnly(item)?[h('span',{class:'badge neutral',text:'timing only'})]:[])),
+        h('td',{class:'mono',title:name},h('span',{class:'caret','aria-hidden':'true',text:open?'▾':'▸'}),h('span',{text:name}),...(timingOnly(item)?[h('span',{class:'badge neutral',text:'timing only'})]:[]),assumedNode(item)),
         h('td',{class:'num',text:number(item.records)}),
         h('td',{class:'num',text:number(item.observedTokens)}),
         h('td',{class:'num',text:share(item)===null?'—':`${share(item)}%`}),
@@ -757,7 +798,7 @@ function paintOverview(){
       notes.push('Amounts are known subtotals that exclude missing rates (including missing cache rates), so 0.00 does not mean free.')
       notes.push('Reasoning is billed as output by providers but no rate states it, so it carries no line.')
       const detail=h('div',{class:'project-detail'},
-        h('p',{class:'hint',text:`${number(item.records)} steps · ${number(item.observedTokens)} observed tokens${unknownCache>0?` · ${number(unknownCache)} steps with unknown cache`:''}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${number(item.hostCostMissing)} steps unpriced`:''}. Observed tokens are what the host reported for the step; the parts below are the counters the ledger recorded, priced at the configured or catalog rate.`}),
+        h('p',{class:'hint',text:`${number(item.records)} steps · ${number(item.observedTokens)} observed tokens${unknownCache>0?` · ${number(unknownCache)} steps with unknown cache`:''}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${number(item.hostCostMissing)} steps unpriced`:''}. Observed tokens are what the host reported for the step; the parts below are the counters the ledger recorded, priced at the configured or catalog rate.${versionTracked(item)?` Here that is the rate for ${item.value}, not for the version that answered. API equiv. uses the price recorded with each step, so the two can differ.`:''}${assumedSteps(item)?` The version is assumed for ${allAssumed(item)?'every step here':`${number(assumedSteps(item))} of ${number(item.records)} steps`}, because no version was recorded.`:''}`}),
         h('table',{class:'ledger'},
           h('thead',{},h('tr',{},h('th',{scope:'col',text:'Component'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of split'}),h('th',{scope:'col',class:'num',text:'Known subtotal'}))),
           h('tbody',{},
@@ -771,11 +812,11 @@ function paintOverview(){
        return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),...(turnCostOf(item)?[h('p',{class:'hint',text:`Avg API / turn · ${turn.title}`})]:[])))]
     })
     mount('#models-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
-       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first. Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost. Avg API / turn is the observed average over completed turns that used only this model, at the same frozen API prices, with the min–max range below; it is not billed and not based on step counts.`}),
+       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first.${split?' A Claude model such as sonnet has one row per version that answered. '+versionBasis(rows.some(assumedSteps)):''} Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost. Avg API / turn is the observed average over completed turns that used only this model, at the same frozen API prices, with the min–max range below; it is not billed and not based on step counts.${split?` ${TURN_COST_VERSION_NOTE}`:''}`}),
       h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,text:label,...(title?{title}:{})})))),
       h('tbody',{},...body))))
     const attention=document.querySelector('#models-attention')
-    if(attention)attention.textContent=`Showing ${number(rows.length)} of ${number(all.length)} provider/model combinations across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknown>0?` ${number(unknown)} tokens have no recorded model and are not listed.`:''} Rows are recorded per step, so one session can appear under several models. ${coverageNote()}`
+    if(attention)attention.textContent=`Showing ${number(rows.length)} of ${number(all.length)} ${split?'model and version rows':'provider/model combinations'} across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknown>0?` ${number(unknown)} tokens have no recorded model and are not listed.`:''} Rows are recorded per step, so one session can appear under several models. ${coverageNote()}`
   }
  // Same summarizer numbers as the raw compaction rows, rolled up without the effort
   // variant: the compaction ledger keys rows by variant, the model table does not.
@@ -829,6 +870,99 @@ function paintOverview(){
         h('tbody',{},...unpricedModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{text:why(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?`${number(item.tokens)}${known(item.unknownTokenRecords)&&item.unknownTokenRecords>0?` · ${number(item.unknownTokenRecords)} steps with unknown tokens`:''}`:'—'})))))))
     }
     mount('#models-cost',...blocks)
+  }
+  // Which concrete model answered each claude-agent alias. A null servedModel was never
+  // recorded or assumed, so it stays "Unknown" and never takes part in the order of models.
+  const SERVED_COLORS=5, SERVED_MAX_DAYS=91, SERVED_DAY_MS=86400000
+  const openServedDays=new Set()
+  function servedAliases(raw){
+    const count=value=>known(value)&&value>0?value:0
+    const clean=list=>(Array.isArray(list)?list:[]).filter(item=>item&&typeof item==='object'&&typeof item.modelID==='string'&&item.modelID).map(item=>({...item,providerID:typeof item.providerID==='string'?item.providerID:'',servedModel:typeof item.servedModel==='string'&&item.servedModel?item.servedModel:null,records:count(item.records),observedTokens:count(item.observedTokens)}))
+    const keyOf=item=>JSON.stringify([item.providerID,item.modelID])
+    const groups=new Map()
+    for(const item of clean(raw?.items)){
+      const key=keyOf(item), group=groups.get(key)??{key,providerID:item.providerID,modelID:item.modelID,items:[],days:[]}
+      group.items.push(item);groups.set(key,group)
+    }
+    for(const day of clean(raw?.days))if(known(day.day)&&!Number.isNaN(new Date(day.day).getTime()))groups.get(keyOf(day))?.days.push(day)
+    for(const group of groups.values()){
+      group.total=group.items.reduce((sum,item)=>sum+item.observedTokens,0)
+      // Daily rows cover dated steps only. Any surplus is older usage whose dates were not
+      // kept, so that model was in use before its first dated step.
+      for(const item of group.items)item.older=item.records>group.days.filter(day=>day.servedModel===item.servedModel).reduce((sum,day)=>sum+day.records,0)
+      const rank=item=>item.older||!known(item.firstSeenAt)?0:item.firstSeenAt
+      group.named=group.items.filter(item=>item.servedModel).sort((a,b)=>rank(a)-rank(b)||(a.lastSeenAt??0)-(b.lastSeenAt??0)||a.servedModel.localeCompare(b.servedModel))
+      group.unknown=group.items.find(item=>!item.servedModel)??null
+      // With two or more undated starts, nothing says which model came first.
+      group.ordered=group.named.filter(item=>rank(item)===0).length<2
+      group.latest=group.named.filter(item=>known(item.lastSeenAt)).sort((a,b)=>b.lastSeenAt-a.lastSeenAt)[0]??null
+    }
+    return [...groups.values()].sort((a,b)=>b.total-a.total||a.modelID.localeCompare(b.modelID))
+  }
+  function paintModelsServed(){
+    const groups=servedAliases(currentReport?.servedModels)
+    const panel=document.querySelector('#models-served-panel');if(panel)panel.hidden=!groups.length
+    if(!groups.length){mount('#models-served');return}
+    const steps=value=>`${number(value)} step${value===1?'':'s'}`
+    const dayText=at=>new Date(at).toLocaleDateString(undefined,{timeZone:'UTC',year:'numeric',month:'short',day:'numeric'})
+    const seen=(at,older)=>known(at)&&at>0?`${older?'Before ':''}${new Date(at).toLocaleString()}`:'Date not kept'
+    const cost=value=>!known(value)?'—':value>0&&value<0.01?'<0.01 USD':`${value.toFixed(2)} USD`
+    // One time span for every alias, so their charts line up.
+    const allDays=groups.flatMap(group=>group.days.map(day=>day.day))
+    const lastDay=allDays.reduce((max,day)=>Math.max(max,day),-Infinity)
+    const firstDay=Math.max(allDays.reduce((min,day)=>Math.min(min,day),Infinity),lastDay-(SERVED_MAX_DAYS-1)*SERVED_DAY_MS)
+    const blocks=groups.map(group=>{
+      const {named,unknown,latest}=group
+      const name=served=>served??'Unknown'
+      const color=served=>served===null?'served-unknown':`served-${named.findIndex(item=>item.servedModel===served)%SERVED_COLORS}`
+      const position=served=>served===null?-1:named.findIndex(item=>item.servedModel===served)
+      const mark=item=>allAssumed(item)?' (assumed)':assumedSteps(item)?' (partly assumed)':''
+      const path=named.map(item=>item.servedModel+mark(item)).join(group.ordered?' → ':' · ')
+      const note=!named.length?'No step in this range recorded which model answered. New steps are labeled when the provider reports it.':
+        named.length===1?(allAssumed(named[0])?'No step in this range recorded which model answered, so an assumed version is shown.':assumedSteps(named[0])?'The only model for this alias in this range. Some steps are assumed.':'The only model recorded for this alias in this range.'):
+        `${group.ordered?'In order of first use.':'Order of first use is not known.'}${latest?` Latest: ${latest.servedModel}${mark(latest)}, ${known(latest.firstSeenAt)?`first seen ${latest.older?'before ':''}${new Date(latest.firstSeenAt).toLocaleDateString()}`:'first seen date not kept'}.`:''}`
+      const head=[h('div',{class:'served-head'},h('h3',{text:group.modelID}),h('span',{class:'mono muted',text:group.providerID})),
+        named.length?h('p',{class:'served-path',text:path}):null,h('p',{class:'hint',text:note})]
+      const byDay=new Map()
+      for(const day of group.days)if(day.day>=firstDay)byDay.set(day.day,[...(byDay.get(day.day)??[]),day])
+      for(const parts of byDay.values())parts.sort((a,b)=>position(a.servedModel)-position(b.servedModel))
+      const dayTotal=parts=>parts.reduce((sum,part)=>sum+part.observedTokens,0)
+      const max=Math.max(0,...[...byDay.values()].map(dayTotal))
+      const chart=[]
+      // An alias with only unknown usage has nothing to compare, so it gets no chart.
+      if(named.length&&byDay.size){
+        const columns=[]
+        for(let at=firstDay;at<=lastDay;at+=SERVED_DAY_MS){
+          const parts=byDay.get(at)??[]
+          columns.push(h('div',{class:'served-day',title:`${dayText(at)} (UTC)\n${parts.length?parts.map(part=>`${name(part.servedModel)}: ${number(part.observedTokens)} tokens, ${steps(part.records)}${assumedSteps(part)?`, ${assumedText(part)}`:''}`).join('\n'):'No usage'}`},
+            ...parts.map(part=>h('div',{class:`served-part ${color(part.servedModel)}${allAssumed(part)?' served-assumed':''}`,style:`height:${max>0?part.observedTokens/max*100:0}%`}))))
+        }
+        chart.push(h('div',{class:'served-chart',role:'img','aria-label':`Observed tokens per day for ${group.modelID}, split by the model that answered. The same figures are in the daily table below.`},...columns),
+          h('div',{class:'served-axis'},h('span',{text:dayText(firstDay)}),lastDay>firstDay?h('span',{text:dayText(lastDay)}):null))
+      }
+      const sub=text=>h('span',{class:'cell-sub',text})
+      const rows=[...named].reverse().concat(unknown?[unknown]:[]).map(item=>h('tr',{},
+        h('td',{class:'mono'},h('span',{class:`served-swatch ${color(item.servedModel)}${allAssumed(item)?' served-assumed':''}`,'aria-hidden':'true'}),h('span',{text:name(item.servedModel)}),item===latest&&named.length>1?h('span',{class:'badge',text:'Latest'}):null,assumedNode(item)),
+        h('td',{text:seen(item.firstSeenAt,item.older)}),
+        h('td',{text:seen(item.lastSeenAt,false)}),
+        h('td',{class:'num',text:number(item.records)}),
+        h('td',{class:'num'},h('span',{text:number(item.observedTokens)}),known(item.unknownTokenRecords)&&item.unknownTokenRecords>0?sub(`${steps(item.unknownTokenRecords)} without a count`):null),
+        h('td',{class:'num',text:group.total>0?`${Math.round(item.observedTokens/group.total*100)}%`:'—'}),
+        h('td',{class:'num'},h('span',{text:cost(item.apiCostUSD)}),
+          known(item.apiCostUSD)&&known(item.pricedRecords)&&item.pricedRecords<item.records?sub(`${number(item.pricedRecords)} of ${steps(item.records)} priced`):null,
+          known(item.aliasFallbackRecords)&&item.aliasFallbackRecords>0?sub(`${steps(item.aliasFallbackRecords)} at alias rate`):null)))
+      const columns=[['Model that answered',''],['First seen',''],['Last seen',''],['Steps','num'],['Tokens','num'],['Share of alias','num'],['API equiv.','num']]
+      const header=list=>h('thead',{},h('tr',{},...list.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label}))))
+      const table=h('div',{class:'ledger-wrap'},h('table',{class:'ledger','aria-label':`Models that answered ${group.modelID}`},header(columns),h('tbody',{},...rows)))
+      const daily=chart.length?h('details',{class:'served-daily',...(openServedDays.has(group.key)?{open:''}:{}),ontoggle:event=>{if(event.currentTarget.open)openServedDays.add(group.key);else openServedDays.delete(group.key)}},
+        h('summary',{text:'Daily figures'}),
+        h('div',{class:'ledger-wrap',tabindex:'0',role:'region','aria-label':`Daily figures for ${group.modelID}`},h('table',{class:'ledger'},header([['Day (UTC)',''],['Model that answered',''],['Steps','num'],['Tokens','num']]),
+          h('tbody',{},...[...byDay].sort((a,b)=>b[0]-a[0]).flatMap(([at,parts])=>parts.map(part=>h('tr',{},h('td',{text:dayText(at)}),h('td',{class:'mono'},h('span',{text:name(part.servedModel)}),assumedNode(part)),h('td',{class:'num',text:number(part.records)}),h('td',{class:'num',text:number(part.observedTokens)})))))))):null
+      return h('section',{class:'served-alias'},...head,...chart,table,daily)
+    })
+    const assumed=groups.some(group=>group.items.some(assumedSteps))
+    const fallback=groups.some(group=>group.items.some(item=>known(item.aliasFallbackRecords)&&item.aliasFallbackRecords>0))
+    mount('#models-served',...blocks,h('p',{class:'chart-foot',text:`Usage over ${RANGES[activeRange].label}. ${versionBasis(assumed)}${assumed?' In the chart, colored stripes are assumed and gray stripes are Unknown.':''} Daily figures cover the last 90 days at most and use UTC days. API equivalent is an estimate, not a bill.${fallback?' Steps at the alias rate were priced with the alias\'s own price, because the model that answered was not recorded or had no price.':''}`}))
   }
   function paintModelsCompaction(){
     const usage=currentReport?.compaction
@@ -1337,6 +1471,7 @@ function apiCostText(item){
 // the backend shape; anything else renders as unavailable, never as 0 USD.
 const TURN_COST_BASIS='observed-completed-turns-frozen-api-price'
 const TURN_COST_TITLE='Average API-equivalent cost per completed turn, from observed turns that used only this model, priced at the API price frozen on each step. Not billed, not the host cost, and not based on step counts. Turns without a price are left out of the average; turns that used several models are counted separately and left out.'
+const TURN_COST_VERSION_NOTE='For a model split by version, each row averages only turns that stayed on that row. A turn that used several versions, or had both known and Unknown steps, counts as mixed on each row it touched, so version rows do not add up to the whole model.'
 function turnCostOf(item){
   const tc=item?.turnCost
   if(!tc||typeof tc!=='object'||tc.basis!==TURN_COST_BASIS)return undefined
@@ -1351,7 +1486,8 @@ function turnCostOf(item){
 const turnUsd=value=>value>0&&value<0.01?'<0.01':value.toFixed(2)
 function turnCostCell(item){
   const tc=turnCostOf(item)
-  if(!tc)return {text:'—',sub:'',title:`${TURN_COST_TITLE} Not reported for this model.`}
+  const tracked=item?.servedModelTracked===true, basis=tracked?`${TURN_COST_TITLE} ${TURN_COST_VERSION_NOTE}`:TURN_COST_TITLE
+  if(!tc)return {text:'—',sub:'',title:`${basis} Not reported for this model.`}
   const subs=[], notes=[]
   if(tc.pricedTurns>0){
     if(tc.pricedTurns>1)subs.push(`${turnUsd(tc.minUsd)}–${turnUsd(tc.maxUsd)}`)
@@ -1359,9 +1495,10 @@ function turnCostCell(item){
   }
   subs.push(tc.unpricedTurns>0?`${number(tc.pricedTurns)} of ${number(tc.turns)} priced`:`${number(tc.turns)} turn${tc.turns===1?'':'s'}`)
   if(tc.unpricedTurns>0)notes.push(`${number(tc.unpricedTurns)} turn${tc.unpricedTurns===1?'':'s'} had no recorded API price and ${tc.unpricedTurns===1?'is':'are'} left out.`)
-  if(tc.mixedModelTurns>0){subs.push(`+${number(tc.mixedModelTurns)} mixed`);notes.push(`${number(tc.mixedModelTurns)} more completed turn${tc.mixedModelTurns===1?'':'s'} also used other models and ${tc.mixedModelTurns===1?'is':'are'} not in these figures.`)}
-  if(tc.turns===0)notes.push('No completed single-model turns in this range.')
-  return {text:tc.pricedTurns>0?`${turnUsd(tc.avgUsd)} USD`:'—',sub:subs.join(' · '),title:[TURN_COST_TITLE,...notes].join(' ')}
+  if(tc.mixedModelTurns>0){subs.push(`+${number(tc.mixedModelTurns)} mixed`);notes.push(`${number(tc.mixedModelTurns)} more completed turn${tc.mixedModelTurns===1?'':'s'} also used other models${tracked?' or versions, or had both known and Unknown steps,':''} and ${tc.mixedModelTurns===1?'is':'are'} not in these figures.`)}
+  if(assumedSteps(item))notes.push('Some versions here are assumed, so these turns may include assumed ones.')
+  if(tc.turns===0)notes.push(`No completed single-${tracked?'version':'model'} turns in this range.`)
+  return {text:tc.pricedTurns>0?`${turnUsd(tc.avgUsd)} USD`:'—',sub:subs.join(' · '),title:[basis,...notes].join(' ')}
 }
 function apiCostCoverage(item){
   const api=apiCostOf(item)

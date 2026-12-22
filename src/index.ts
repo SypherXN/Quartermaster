@@ -13,7 +13,8 @@ import { ProviderErrorLedger, startProviderErrorCollector } from "./telemetry/er
 import { TokenLedger } from "./telemetry/ledger.ts"
 import { TokenBudgetGate } from "./telemetry/budget-gate.ts"
 import type { TokenBudgetPricing } from "./telemetry/budgets.ts"
-import { readCatalogSnapshot, readPriceTable, readQuotaPriceTable } from "./telemetry/prices.ts"
+import { readCatalogSnapshot, readPriceTable, readQuotaPriceTable, readServedModelPrice } from "./telemetry/prices.ts"
+import { registerServedModelObserver } from "./telemetry/served-model.ts"
 import { PluginAttributionLedger } from "./telemetry/attribution.ts"
 import { CompactionLedger } from "./telemetry/compaction.ts"
 import { DirectUsageLedger } from "./telemetry/direct-usage.ts"
@@ -245,6 +246,12 @@ export default Plugin.define({
       const ledger = new TokenLedger(ctx.storage, {
         onRemove: (records) => quotaValues.removeTokenRecords(records),
         apiPrice: quotaPriceFor,
+        servedPrice: (servedModel) => readServedModelPrice(
+          ctx.model.list.bind(ctx.model) as CatalogModelList,
+          servedModel,
+          Date.now,
+          { fetchApiPrices: config.fetchApiPrices, wait: false, fetch: globalThis.fetch },
+        ),
       })
       const errorLedger = new ProviderErrorLedger(ctx.storage)
       const attributionLedger = new PluginAttributionLedger(ctx.storage)
@@ -296,6 +303,19 @@ export default Plugin.define({
             return { ...snapshot, quotaPrices }
           },
         }, ctx.location.directory, undefined, modules)
+        let servedModels: Awaited<ReturnType<typeof registerServedModelObserver>>
+        try {
+          servedModels = await registerServedModelObserver(ctx)
+        } catch {
+          console.warn("[quartermaster] served model observer unavailable")
+        }
+        const disposeServedModels = async () => {
+          try {
+            await servedModels?.dispose()
+          } catch {
+            console.warn("[quartermaster] served model observer dispose failed")
+          }
+        }
         const collector = startTokenCollector(ctx, ledger, async () => {
           if (!budgetGate) return
           const changed = await budgetGate.refresh(
@@ -312,10 +332,12 @@ export default Plugin.define({
         } catch (error) {
           await collector.dispose()
           await rpc.dispose()
+          await disposeServedModels()
           throw error
         }
         const shutdown = async () => {
           try {
+            await disposeServedModels()
             await errorCollector?.dispose()
           } finally {
             try {

@@ -15,6 +15,9 @@ export interface ApiPriceSnapshot {
   recordedAt: number
   source: "catalog" | "unavailable"
   prices: CatalogPrice[]
+  // claude-agent only: whether the table is the served model's own, or the
+  // selected alias's used because the served one was unknown or unpriced.
+  basis?: "served-model" | "alias-fallback"
 }
 
 export interface FrozenApiCost {
@@ -55,6 +58,9 @@ export interface TokenTelemetryRecord {
   providerID: string | null
   modelID: string | null
   variant: string | null
+  // Concrete model that answered, observed on the response. Absent = unknown;
+  // never inferred from the selected id and never backfilled.
+  servedModel?: string
   completedAt: number
   counts: TokenCounts | null
   usageStatus: "reported" | "missing"

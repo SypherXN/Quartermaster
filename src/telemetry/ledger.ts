@@ -4,6 +4,7 @@ import type { Schema } from "effect"
 import type { TokenTelemetryRecord, ApiPriceSnapshot, FrozenApiCost } from "./types.ts"
 import type { CatalogPrice } from "./prices.ts"
 import { frozenApiCost } from "./costs.ts"
+import { asServedModel } from "./served-model.ts"
 import { addPerformance, asPerformanceHistogram, type PerformanceHistogram } from "./performance.ts"
 
 const PREFIX = "quartermaster:telemetry:v1:"
@@ -28,6 +29,8 @@ export interface TokenRollupSlice {
   providerID: string | null
   modelID: string | null
   variant: string | null
+  // Part of the row's identity when known; absent on unknown and older rows.
+  servedModel?: string
   records: number
   observedTokens: number
   unknownTokenRecords: number
@@ -73,18 +76,20 @@ export interface TokenLifetime extends TokenRollupSlice {
   lastFoldedAt?: number
 }
 
-const sliceIdentity = (item: Pick<TokenRollupSlice, "agentID" | "providerID" | "modelID" | "variant">) =>
-  [item.agentID, item.providerID, item.modelID, item.variant]
+type SliceIdentity = Pick<TokenRollupSlice, "agentID" | "providerID" | "modelID" | "variant" | "servedModel">
+const sliceIdentity = (item: SliceIdentity) => [item.agentID, item.providerID, item.modelID, item.variant]
 
 const lifetimeKey = (
   projectID: string | null,
-  item: Pick<TokenRollupSlice, "agentID" | "providerID" | "modelID" | "variant"> &
+  item: SliceIdentity &
     Partial<Pick<TokenLifetime, "hostSessionID" | "parentSessionID">>,
 ) => `${LIFETIME_PREFIX}${encodeURIComponent(JSON.stringify([
   projectID,
   ...sliceIdentity(item),
   item.hostSessionID ?? null,
   item.parentSessionID ?? null,
+  // Appended only when known, so rows written before this field keep their key.
+  ...(item.servedModel === undefined ? [] : [item.servedModel]),
 ]))}`
 
 // A raw step names its agent hostAgentID; a stored slice names it agentID.
@@ -93,6 +98,7 @@ const identityOf = (record: TokenTelemetryRecord) => ({
   providerID: record.providerID,
   modelID: record.modelID,
   variant: record.variant,
+  ...(record.servedModel === undefined ? {} : { servedModel: record.servedModel }),
 })
 
 const countable = (item: unknown): item is number => typeof item === "number" && Number.isSafeInteger(item) && item >= 0
@@ -132,7 +138,9 @@ export function asApiPrice(value: unknown): ApiPriceSnapshot | undefined {
       ...(item.cacheWriteKnown === undefined ? {} : { cacheWriteKnown: item.cacheWriteKnown }),
     })
   }
-  return { recordedAt, source, prices }
+  const basis = snapshot.basis
+  if (basis !== undefined && basis !== "served-model" && basis !== "alias-fallback") return undefined
+  return { recordedAt, source, prices, ...(basis === undefined ? {} : { basis }) }
 }
 
 export function asFrozenCost(value: unknown): FrozenApiCost | undefined {
@@ -196,7 +204,9 @@ function asSlice(value: unknown): TokenRollupSlice | undefined {
     !countable(slice.unknownCacheRecords) || !countable(slice.hostCostMissing) ||
     typeof slice.hostCostUSD !== "number" || !Number.isFinite(slice.hostCostUSD) || slice.hostCostUSD < 0
   ) return undefined
+  if (slice.servedModel !== undefined && asServedModel(slice.servedModel) !== slice.servedModel) return undefined
   return {
+    ...(slice.servedModel === undefined ? {} : { servedModel: slice.servedModel }),
     agentID: slice.agentID!,
     providerID: slice.providerID!,
     modelID: slice.modelID!,
@@ -283,6 +293,7 @@ function emptySlice(record: TokenTelemetryRecord): TokenRollupSlice {
     providerID: record.providerID,
     modelID: record.modelID,
     variant: record.variant,
+    ...(record.servedModel === undefined ? {} : { servedModel: record.servedModel }),
     records: 0,
     observedTokens: 0,
     unknownTokenRecords: 0,
@@ -395,6 +406,8 @@ export interface TokenLedgerOptions {
   onRemove?: (records: readonly TokenTelemetryRecord[]) => void
   /** Resolve a model's API price table once, before the first durable write. */
   apiPrice?: (providerID: string, modelID: string) => Promise<readonly CatalogPrice[] | null | undefined>
+  /** Price table of the concrete model that served a claude-agent alias. */
+  servedPrice?: (servedModel: string) => Promise<readonly CatalogPrice[] | null | undefined>
 }
 
 export interface TokenLedgerQuery {
@@ -455,6 +468,7 @@ function asRecord(value: unknown): TokenTelemetryRecord | undefined {
     providerID: record.providerID!,
     modelID: record.modelID!,
     variant: record.variant!,
+    ...(asServedModel(record.servedModel) === undefined ? {} : { servedModel: asServedModel(record.servedModel) }),
     completedAt: record.completedAt,
     counts: counts === null ? null : {
       input: counts.input,
@@ -631,6 +645,7 @@ export class TokenLedger {
   private readonly maxLifetimeSessionRows: number
   private readonly onRemove?: (records: readonly TokenTelemetryRecord[]) => void
   private readonly apiPrice?: TokenLedgerOptions["apiPrice"]
+  private readonly servedPrice?: TokenLedgerOptions["servedPrice"]
 
   constructor(storage: StorageDomain, options: TokenLedgerOptions = {}) {
     this.storage = storage
@@ -642,6 +657,7 @@ export class TokenLedger {
     this.maxLifetimeSessionRows = Math.max(0, Math.floor(options.maxLifetimeSessionRows ?? TOKEN_LEDGER_MAX_LIFETIME_SESSIONS))
     this.onRemove = options.onRemove
     this.apiPrice = options.apiPrice
+    this.servedPrice = options.servedPrice
   }
 
   /**
@@ -668,6 +684,7 @@ export class TokenLedger {
       const existingValue = await this.storage.get(key)
       let apiPrice: ApiPriceSnapshot | undefined
       let performance: TokenTelemetryRecord["performance"]
+      let servedModel = record.servedModel
       if (existingValue !== undefined) {
         const existing = asRecord(existingValue)
         if (!existing) throw new Error("Malformed token record")
@@ -679,13 +696,15 @@ export class TokenLedger {
           existing.modelID !== record.modelID || existing.variant !== record.variant
         apiPrice = correctedModel ? (supplied ?? await this.captureApiPrice(record)) : existing.apiPrice
         performance = existing.performance
+        if (!correctedModel) servedModel = existing.servedModel
       } else {
         apiPrice = supplied ?? await this.captureApiPrice(record)
         performance = record.performance
       }
-      const { apiPrice: _incoming, performance: _timing, ...plain } = record
+      const { apiPrice: _incoming, performance: _timing, servedModel: _served, ...plain } = record
       await this.storage.set(key, {
         ...plain,
+        ...(servedModel === undefined ? {} : { servedModel }),
         ...(apiPrice === undefined ? {} : { apiPrice }),
         ...(performance === undefined ? {} : { performance }),
       } as unknown as Schema.Json)
@@ -894,9 +913,16 @@ export class TokenLedger {
     if (!record.providerID || !record.modelID) {
       return asApiPrice({ recordedAt, source: "catalog", prices: [] })
     }
+    // Only claude-agent resolves its own model ids, so only its rows carry a basis.
+    const labelled = this.servedPrice !== undefined && record.providerID === "claude-agent"
     try {
+      if (labelled && record.servedModel) {
+        const own = await this.servedPrice!(record.servedModel)
+        if (own?.length) return asApiPrice({ recordedAt, source: "catalog", prices: [...own], basis: "served-model" })
+      }
       const prices = await this.apiPrice(record.providerID, record.modelID)
-      const snapshot = asApiPrice({ recordedAt, source: "catalog", prices: prices ? [...prices] : [] })
+      const snapshot = asApiPrice({ recordedAt, source: "catalog", prices: prices ? [...prices] : [],
+        ...(labelled && prices?.length ? { basis: "alias-fallback" } : {}) })
       return snapshot ?? asApiPrice({ recordedAt, source: "unavailable", prices: [] })
     } catch {
       return asApiPrice({ recordedAt, source: "unavailable", prices: [] })
@@ -1000,7 +1026,7 @@ export class TokenLedger {
         offset += 1
       }
       const targets = new Map<string, TokenLifetime>()
-      const targetFor = async (record: TokenTelemetryRecord, model: Pick<TokenRollupSlice, "providerID" | "modelID" | "variant">): Promise<TokenLifetime> => {
+      const targetFor = async (record: TokenTelemetryRecord, model: Pick<TokenRollupSlice, "providerID" | "modelID" | "variant" | "servedModel">): Promise<TokenLifetime> => {
         const session = {
           hostSessionID: record.hostSessionID.length > 0 ? record.hostSessionID : null,
           parentSessionID: record.parentSessionID,
@@ -1010,7 +1036,8 @@ export class TokenLedger {
         if (pending) return pending
         const stored = await this.storage.get(key)
         const row = stored === undefined
-          ? { projectID: record.hostProjectID, ...session, ...emptySlice(record), ...model }
+          // The served model comes from the identity alone, not the record.
+          ? { projectID: record.hostProjectID, ...session, ...emptySlice({ ...record, servedModel: undefined }), ...model }
           : asLifetime(stored)
         if (!row || lifetimeKey(row.projectID, row) !== key) throw new Error("Malformed token lifetime row")
         targets.set(key, row)
@@ -1025,7 +1052,10 @@ export class TokenLedger {
         const performance = record.performance
         if (performance) {
           const { histogram, ...model } = performance
-          const timing = await targetFor(record, model)
+          // A different timed model did not serve these tokens: no servedModel.
+          const sameModel = model.providerID === record.providerID && model.modelID === record.modelID &&
+            model.variant === record.variant
+          const timing = sameModel ? row : await targetFor(record, model)
           addPerformance(timing.performance ??= { version: 1 }, histogram)
           timing.lastFoldedAt = Math.max(timing.lastFoldedAt ?? 0, foldedAt)
         }
@@ -1167,6 +1197,7 @@ export class TokenLedger {
           providerID: source.providerID,
           modelID: source.modelID,
           variant: source.variant,
+          servedModel: source.servedModel,
           hostSessionID: null,
           parentSessionID: null,
         })
@@ -1182,6 +1213,7 @@ export class TokenLedger {
             providerID: source.providerID,
             modelID: source.modelID,
             variant: source.variant,
+            ...(source.servedModel === undefined ? {} : { servedModel: source.servedModel }),
             records: 0,
             observedTokens: 0,
             unknownTokenRecords: 0,

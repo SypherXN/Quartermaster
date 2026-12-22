@@ -207,7 +207,7 @@ export function quotaPricesFromModels(
         rows = family.ambiguous ? undefined : family.prices ?? undefined
       } else {
         if (typeof model.name !== "string" || model.name.length === 0) continue
-        rows = apiPrices?.anthropicByName.get(`Claude ${model.name}`)
+        rows = apiPrices?.anthropicByName.get(model.name.startsWith("Claude ") ? model.name : `Claude ${model.name}`)
       }
     }
     if (rows === undefined || rows === null || !hasPositivePrice(rows)) continue
@@ -321,4 +321,32 @@ export async function readQuotaPriceTable(
     apiPrices = undefined
   }
   return quotaPricesFromModels(snapshot.models, apiPrices)
+}
+
+/**
+ * The price table of one concrete Claude model, by its exact id: the fetched
+ * Anthropic list price, else the host catalog's own row. No alias or family
+ * matching, so an unlisted model is undefined and the caller falls back.
+ */
+export async function readServedModelPrice(
+  list: () => Promise<{ data?: readonly CatalogModelLike[] } | readonly CatalogModelLike[]>,
+  modelID: string,
+  now: () => number = Date.now,
+  options: QuotaPriceOptions = {},
+): Promise<readonly CatalogPrice[] | undefined> {
+  const snapshot = await readCatalogSnapshot(list, now)
+  if (options.fetchApiPrices !== false && options.fetch !== undefined) {
+    try {
+      const api = options.wait === false
+        ? peekModelsDevPrices({ fetch: options.fetch, now })
+        : await readModelsDevPrices({ fetch: options.fetch, now })
+      const rows = api?.anthropic?.get(modelID)
+      if (hasPositivePrice(rows ?? undefined)) return rows!
+    } catch {
+      // The host catalog below still applies.
+    }
+  }
+  return [`anthropic/${modelID}`, `opencode/${modelID}`]
+    .map((key) => snapshot.prices.get(key))
+    .find(hasPositivePrice)
 }

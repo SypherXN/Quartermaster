@@ -434,6 +434,95 @@ test("Models table shows observed avg API cost per completed turn with range, co
   assert.match(text, /observed average over completed turns that used only this model.*not billed and not based on step counts/)
 })
 
+test("Models table splits a Claude alias by the version that answered", async () => {
+  const h = await dimsHarness()
+  const turnCost = { basis: "observed-completed-turns-frozen-api-price", turns: 0, avgUsd: null, minUsd: null, maxUsd: null,
+    pricedTurns: 0, unpricedTurns: 0, mixedModelTurns: 1 }
+  const row = (value, servedModel, servedModelTracked, observedTokens, over = {}) =>
+    ({ dimension: "model", value, servedModel, servedModelTracked, records: 1, observedTokens, turnCost, ...over })
+  const sonnet = "claude-agent/sonnet"
+  const report = {
+    dimensions: { items: [
+      { dimension: "provider", value: "claude-agent", records: 3, observedTokens: 900 },
+      { dimension: "model", value: sonnet, records: 3, observedTokens: 900 },
+      { dimension: "model", value: "openai/gpt", records: 1, observedTokens: 60 },
+    ] },
+    modelVersions: { total: 6, items: [
+      row(sonnet, "claude-sonnet-5-6", true, 500),
+      row(sonnet, "claude-sonnet-5", true, 300, { apiCosts: componentCost({ pricedRecords: 0, unpricedRecords: 1, partialRecords: 0 }) }),
+      row(sonnet, null, true, 100),
+      row("openai/gpt", null, false, 60),
+      row(null, null, false, 40),
+      row("claude-agent/opus", null, true, 0, { records: 0, performance: { observedTtftSamples: 1, medianObservedTtftMs: 5 } }),
+    ] },
+  }
+  const paint = (data) => h.eval(`currentReport = ${JSON.stringify(data)}; paintModels(); paintProviders()`)
+  const tableRows = () => collect(h.nodes.get("#models-table")).filter(n => n.attributes?.class?.startsWith("project-row"))
+  const labels = () => tableRows().map(n => textOf(n.children[0]))
+  paint(report)
+  assert.deepEqual(labels(), [`▸ ${sonnet} · claude-sonnet-5-6`, `▸ ${sonnet} · claude-sonnet-5`, `▸ ${sonnet} · Unknown`,
+    "▸ openai/gpt", "▸ claude-agent/opus · Unknown timing only"])
+  assert.deepEqual(tableRows().slice(0, 4).map(n => textOf(n.children[3])), ["50%", "30%", "10%", "6%"])
+  assert.equal(textOf(tableRows()[1].children[6]), "—", "an unpriced version is not shown as 0.00")
+  assert.match(h.text("#models-stats"), /Models in use 2 Distinct provider\/model combinations · Claude versions: 2 recorded/)
+  assert.match(h.text("#models-attention"), /Showing 5 of 6 model and version rows across 1,?000 observed tokens.* 40 tokens have no recorded model/)
+  assert.match(h.text("#models-table"), /one row per version that answered.*Unknown holds steps that did not record a version\..*had both known and Unknown steps, counts as mixed.*version rows do not add up to the whole model/)
+  assert.match(tableRows()[0].children[7].attributes.title, /counts as mixed on each.*also used other models or versions, or had both known and Unknown steps, and is not in these figures.*single-version turns/)
+  assert.doesNotMatch(tableRows()[3].children[7].attributes.title, /version/)
+
+  // Rows that share an alias expand on their own.
+  tableRows()[1].handlers.click()
+  assert.deepEqual(tableRows().map(n => n.attributes["aria-expanded"]), ["false", "true", "false", "false", "false"])
+  const rateNote = /rate for claude-agent\/sonnet, not for the version that answered\. API equiv\. uses the price recorded with each step, so the two can differ/
+  assert.match(h.text("#models-table"), rateNote)
+  tableRows()[1].handlers.click()
+  tableRows()[3].handlers.click()
+  assert.match(h.text("#models-table"), /priced at the configured or catalog rate\./)
+  assert.doesNotMatch(h.text("#models-table"), /not for the version that answered/, "a plain model row needs no rate note")
+  tableRows()[3].handlers.click()
+  tableRows()[1].handlers.click()
+  tableRows()[2].handlers.click()
+  assert.deepEqual(tableRows().map(n => n.attributes["aria-expanded"]), ["false", "true", "true", "false", "false"])
+
+  // Provider details stay at alias level.
+  h.eval('expandedProviders.add("claude-agent"); paintProviders()')
+  assert.match(h.text("#providers-table"), /claude-agent\/sonnet/)
+  assert.doesNotMatch(h.text("#providers-table"), /claude-sonnet-5/)
+
+  // A report without the split keeps the alias rows and wording.
+  paint({ dimensions: report.dimensions })
+  assert.deepEqual(labels(), [`▸ ${sonnet}`, "▸ openai/gpt"])
+  assert.match(h.text("#models-attention"), /2 of 2 provider\/model combinations/)
+  assert.doesNotMatch(h.text("#models-table") + h.text("#models-stats"), /version/i)
+  paint({ dimensions: report.dimensions, modelVersions: { total: 0, items: [] } })
+  assert.match(h.text("#models-table"), /No model data yet/)
+})
+
+test("Models table marks assumed versions fully, partly or not at all", async () => {
+  const h = await dimsHarness()
+  const turnCost = { basis: "observed-completed-turns-frozen-api-price", turns: 0, avgUsd: null, minUsd: null, maxUsd: null,
+    pricedTurns: 0, unpricedTurns: 0, mixedModelTurns: 0 }
+  const row = (alias, servedModel, observedTokens, assumedVersionRecords) => ({ dimension: "model", value: `claude-agent/${alias}`,
+    servedModel, servedModelTracked: true, records: 10, observedTokens, turnCost, assumedVersionRecords })
+  const items = [row("sonnet", "claude-sonnet-5-5", 500, 10), row("haiku", "claude-haiku-5-5", 300, 4),
+    row("sonnet", "claude-sonnet-5-6", 100, 0), row("fable", null, 60, 0), row("opus", "claude-opus-5-6", 40)]
+  h.eval(`currentReport = ${JSON.stringify({ modelVersions: { items } })}; paintModels()`)
+  const tableRows = () => collect(h.nodes.get("#models-table")).filter(n => n.attributes?.class?.startsWith("project-row"))
+  assert.deepEqual(tableRows().map(n => textOf(n.children[0])), [
+    "▸ claude-agent/sonnet · claude-sonnet-5-5 version assumed",
+    "▸ claude-agent/haiku · claude-haiku-5-5 version assumed for 4 of 10 steps",
+    "▸ claude-agent/sonnet · claude-sonnet-5-6", "▸ claude-agent/fable · Unknown", "▸ claude-agent/opus · claude-opus-5-6"])
+  assert.match(h.text("#models-stats"), /Claude versions: 3 recorded, 1 assumed/)
+  assert.match(h.text("#models-stats"), /50% of observed tokens · version assumed/)
+  assert.match(h.text("#models-table"), /shown under an assumed version and marked as assumed.*Fable, and later gaps until they are older than 90 days/)
+  assert.match(tableRows()[0].children[7].attributes.title, /may include assumed ones/)
+  assert.doesNotMatch(tableRows()[2].children[7].attributes.title, /assumed/)
+  tableRows()[0].handlers.click()
+  tableRows()[1].handlers.click()
+  assert.match(h.text("#models-table"), /version is assumed for every step here, because no version was recorded/)
+  assert.match(h.text("#models-table"), /version is assumed for 4 of 10 steps/)
+})
+
 test("USD budget display distinguishes a known lower bound from unknown spend", async () => {
   const h = await dimsHarness()
   const renderBudget = (budget) => {

@@ -112,6 +112,112 @@ snapshot. The collector does not claim stronger cross-instance serialization.
 The ledger is internal plugin storage; project reports are exposed only through
 the plugin's V2 RPC.
 
+## Served model behind a claude-agent alias
+
+`claude-agent/sonnet` (and `opus`, `haiku`, …) is resolved by Claude Code, and
+step events name only the alias. The host's provider does report the concrete
+model on every response, as the AI SDK `response-metadata.modelId`, but drops it
+before any plugin event. Quartermaster wraps the language model through the
+`aisdk` `language` hook and reads that one field; the stream is passed through
+unchanged, no extra request is made and no content is read. This depends on two
+host request headers, `x-opencode-session-id` and
+`x-opencode-claude-agent-kind` (only `primary` calls are observed).
+
+A step stores `servedModel` only when exactly one model was observed for its
+session and alias between the step's dispatch and its terminal event. Otherwise
+the field is absent, meaning unknown. It is never derived from the catalog,
+never backfilled, and a replay keeps the first durable value. Compaction calls
+are not observed. A model object the host cached before the plugin loaded is not
+wrapped until the OpenCode service restarts.
+
+The frozen `apiPrice` of a claude-agent step records its `basis`:
+`served-model` (the served id's own exact price: fetched Anthropic list price,
+else the `anthropic/` or `opencode/` catalog row) or `alias-fallback` (the
+selected id's price, used when the served id is unknown or unpriced). Token
+budgets, configured token rates and quota value estimates still price by the
+selected id.
+
+`servedModel` is part of a lifetime row's identity when present, so the split
+survives raw-record retention. Downgrading is lossy: an older Quartermaster
+build hides lifetime rows that carry `servedModel` (their keys no longer match),
+and rejects a pending fold or compaction journal that contains one. The report adds `servedModels` once claude-agent
+usage exists: `items` (one per alias and served model, `null` = unknown, with
+token counts, `apiCostUSD`, first/last seen and `aliasFallbackRecords`) and
+`days` (UTC day buckets from retained raw records only). Archived rows count in
+`items` only for an unfiltered report, without first/last seen times.
+
+### Assumed versions for older usage (provisional)
+
+So that usage from before versions were recorded is not all unknown,
+`report.modelVersions` (including per-version `turnCost`) and
+`report.servedModels` (`items` and `days`) report a claude-agent alias with no
+recorded version as an assumed version: `sonnet` as `claude-sonnet-5-5`,
+`opus` as `claude-opus-5-5`, `haiku` as `claude-haiku-5-5`. This is a guess.
+`fable`, explicit model ids and other providers are never assumed.
+
+It applies only to records and turns completed before 1797954508753, the first
+recorded version; later ones without a version stay unknown. Archived lifetime
+rows and legacy daily rollup slices have no record time and are treated as old.
+A lifetime row merges its records' counts, so a later unknown-version record
+that ages out of the raw window (90 days) is assumed too.
+
+Each affected row carries `assumedVersionRecords`: how many of its `records` are
+assumed (0 when all were recorded). Nothing stored is rewritten and pricing,
+alias-level `dimensions`, budgets, quota and routing are unaffected, so removing
+the rule restores "unknown".
+
+### By-model split (`report.modelVersions`)
+
+`dimensions` keeps its alias-level `provider/model` rows unchanged for every
+existing consumer (providers detail, projects, agents, plans, budgets, quota
+estimates, the offline snapshot). The additive top-level `modelVersions` block
+(`{ total, items }`, unpaginated) carries the same model rows split by the
+concrete model that answered, for the By model table. Each item extends the
+model `UsageDimension` shape (`dimension: "model"`, `value` is still
+`provider/model`, null for unattributed steps) with:
+
+- `providerID`, `modelID`: the selected ids; `modelID` is the alias for
+  claude-agent (`sonnet`, `opus`, `haiku`, `fable`).
+- `servedModel`: the concrete model for these steps: the recorded one, or the
+  assumed one on an assumed row (see above), or `null`.
+- `servedModelTracked`: true for claude-agent alias rows, and for every row of
+  any other `value` (such as a claude-agent explicit id) that has at least one
+  row with a recorded version. On a tracked row `servedModel: null` means the
+  version is unknown, not that the row is the model's total. On an untracked row
+  the row is the plain model and `servedModel` is not applicable. Rows are sorted
+  by observed tokens, then `value`, then `servedModel`.
+
+Every metric is computed per split row from that row's own records and turns:
+counts, observed tokens, cache hit rate, host cost, `costs` (configured/catalog
+rates), `apiCosts` (frozen per-step prices), `performance` histograms, and
+`turnCost`. The split rows of one alias add up to its `dimensions` row for every
+additive metric (counts, tokens, host cost, costs, apiCosts coverage). A row
+with no priced step keeps its `apiCosts` coverage with `pricedRecords: 0`
+instead of hiding its unpriced steps, so the unpriced counts add up too.
+Unknown version is its own row; records whose observation failed stay there,
+except older ones reported as an assumed version (see above). Models with no recorded version other than
+the claude-agent aliases have `servedModelTracked: false`, so they are not
+"unknown".
+
+`turnCost` per version uses the turn ledger's `completion.versions` (written
+when at least one step of the turn had a recorded served model, as distinct
+`{ model, servedModel }` pairs). A turn counts as mixed when it used several
+versions or had a step with no recorded version alongside a recorded one. It is
+then `mixedModelTurns` on each of those rows (including the unknown-version
+row), exactly like a mixed-model turn, so
+version `turns` need not add up to the alias-level `turnCost` (which still
+groups by alias only). Turn records written before this field, and turns with no
+observed served model, fall back to the unknown-version row. The assumed-version rule applies first (by the turn's completion time), so an assumed and a recorded instance of one version are not mixed. `performance`
+samples follow the step's timing model; a timed model that differs from the
+accounting model (a replay revision) counts on the unknown-version row, matching
+how lifetime rows are folded. Timing is never assumed: those samples carry no
+`assumedVersionRecords` marker, and a timing-only row (no records) is never
+assumed either. Archived lifetime rows keep their `servedModel`;
+legacy daily rollup slices have none and land on the unknown row, unless the
+assumed-version rule above applies. A `since`/
+`until` report uses only retained rows; lifetime rows appear only when
+unfiltered. The offline report cache does not include `modelVersions`.
+
 ## Observed model performance
 
 Timing uses only live step evidence in the locked 2.0.23 schema. The dispatch
@@ -464,8 +570,8 @@ extra day during active use. Report timestamp filters still apply normally.
 History is all-time only. A `since`/`until` report reads retained rows and
 leaves lifetime rows out, so a 24-hour, 7-day or 30-day view is exactly that
 range. An unfiltered report adds lifetime rows to the headline, provider and
-model dimensions, agent totals, plan matches, the breakdown, and its `archived`
-block, which is what makes the all-time cache hit rate cover the full history.
+model dimensions (and the `modelVersions` split), agent totals, plan matches,
+the breakdown, and its `archived` block, which is what makes the all-time cache hit rate cover the full history.
 Daily rollups written before lifetime rows existed are still read and counted
 the same way on an unfiltered report; nothing writes new ones, so a record
 lands in a lifetime row or a legacy daily count, never both.

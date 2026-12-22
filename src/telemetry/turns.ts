@@ -14,10 +14,22 @@ const MAX_RECORDS_PER_PROJECT = 10_000
 const PAGE_SIZE = 1_000
 const MATCHER_CAP = 2_000
 
+// One model that ran a step, with the concrete model the provider reported for
+// it. Absent servedModel history stays null (unknown), never inferred.
+export interface TurnModelVersion {
+  // "providerID/modelID" as in `models`; for claude-agent this is the alias.
+  model: string
+  servedModel: string | null
+}
+
 export interface TurnCompletion {
   completedAt: number
   // Sorted distinct "providerID/modelID" keys observed across the turn's steps.
   models: string[]
+  // Distinct model and served-model pairs, sorted. Present only when at least
+  // one step recorded a served model; older records and turns without one
+  // leave it absent, and their split usage stays unknown.
+  versions?: TurnModelVersion[]
   // Count of distinct terminal steps recorded in this turn.
   steps: number
   // True iff every step had a known model and a complete frozen API price.
@@ -76,9 +88,31 @@ function asCompletion(value: unknown): TurnCompletion | undefined {
     return undefined
   }
   models.sort()
+  let versions: TurnModelVersion[] | undefined
+  if (value.versions !== undefined) {
+    if (!Array.isArray(value.versions) || value.versions.length === 0 || value.versions.length > steps) return undefined
+    const pairs = new Set<string>()
+    versions = []
+    for (const item of value.versions) {
+      if (!isObject(item)) return undefined
+      const name = text(item.model)
+      const slash = name ? name.indexOf("/") : -1
+      if (!name || slash <= 0 || slash === name.length - 1) return undefined
+      const served = item.servedModel
+      if (served !== null && (typeof served !== "string" || served.length === 0 || served.length > 128 || /[\u0000-\u001f\u007f]/.test(served))) return undefined
+      const pair = JSON.stringify([name, served])
+      if (pairs.has(pair)) return undefined
+      pairs.add(pair)
+      versions.push({ model: name, servedModel: served })
+    }
+    const versionModels = new Set(versions.map((item) => item.model))
+    if (versionModels.size !== models.length || models.some((model) => !versionModels.has(model))) return undefined
+    versions.sort((a, b) => a.model.localeCompare(b.model) || (a.servedModel ?? "").localeCompare(b.servedModel ?? ""))
+  }
   return {
     completedAt,
     models,
+    ...(versions === undefined ? {} : { versions }),
     steps,
     fullyPriced,
     apiCostUSD: fullyPriced ? (apiCostUSD as number) : null,
@@ -304,6 +338,7 @@ export interface CompletedTurn {
 
 interface ObservedTurnStep {
   model: string | null
+  servedModel: string | null
   fullyPriced: boolean
   costUSD: number | null
 }
@@ -421,6 +456,8 @@ export class TurnExecutionTracker {
         const completedAt = event.created
         if (typeof completedAt !== "number" || !Number.isSafeInteger(completedAt) || completedAt < 0) return undefined
         const modelSet = new Set<string>()
+        const versionSet = new Map<string, TurnModelVersion>()
+        let hasServedModel = false
         let hasUnknownModel = false
         let fullyPriced = true
         let totalUSD = 0
@@ -430,6 +467,8 @@ export class TurnExecutionTracker {
             fullyPriced = false
           } else {
             modelSet.add(step.model)
+            if (step.servedModel !== null) hasServedModel = true
+            versionSet.set(JSON.stringify([step.model, step.servedModel]), { model: step.model, servedModel: step.servedModel })
           }
           if (!step.fullyPriced || step.costUSD === null || !Number.isFinite(totalUSD + step.costUSD)) {
             fullyPriced = false
@@ -439,12 +478,18 @@ export class TurnExecutionTracker {
         }
         const models = [...modelSet].sort()
         if (hasUnknownModel || models.length === 0) fullyPriced = false
+        // Only a recorded served model needs the version list; without one the
+        // split falls back to models with an unknown served model.
+        const versions = hasServedModel
+          ? [...versionSet.values()].sort((a, b) => a.model.localeCompare(b.model) || (a.servedModel ?? "").localeCompare(b.servedModel ?? ""))
+          : undefined
         return {
           sessionID,
           inboxID: current.inboxID,
           completion: {
             completedAt,
             models,
+            ...(versions === undefined ? {} : { versions }),
             steps: current.steps.size,
             fullyPriced,
             apiCostUSD: fullyPriced ? totalUSD : null,
@@ -482,6 +527,7 @@ export class TurnExecutionTracker {
       frozen.total >= 0
     current.steps.set(record.hostEventID, {
       model,
+      servedModel: record.servedModel ?? null,
       fullyPriced,
       costUSD: fullyPriced ? frozen.total : null,
     })
