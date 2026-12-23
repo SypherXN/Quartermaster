@@ -147,7 +147,10 @@ const modelOf = (kind: BankedResetKind, value: unknown): string | undefined => {
   return model || undefined
 }
 const keyFor = (sourceID: string) => `${PREFIX}${encodeURIComponent(sourceID)}`
-const entryKey = (entry: InventoryEntry) => JSON.stringify([entry.kind, entry.model ?? null, entry.expiresAt])
+// A reset's expiry is metadata, not its identity: opencode-usage can learn or
+// lose a Codex expiry between polls, and a correction must not read as a reset
+// being used and earned again.
+const entryKey = (entry: InventoryEntry) => JSON.stringify([entry.kind, entry.model ?? null])
 
 const compareEntries = (a: InventoryEntry, b: InventoryEntry) =>
   a.kind.localeCompare(b.kind) ||
@@ -158,7 +161,8 @@ const compareEvents = (a: BankedResetEvent, b: BankedResetEvent) =>
   compareEntries(a, b) || a.type.localeCompare(b.type)
 
 // Lenient like usage.ts: malformed entries are dropped; duplicate keys combine
-// their counts; at most BANKED_RESETS_MAX distinct entries are retained.
+// their counts and keep the soonest known expiry; at most BANKED_RESETS_MAX
+// distinct entries are retained.
 function normalizeResets(value: readonly BankedReset[]): InventoryEntry[] {
   const byKey = new Map<string, InventoryEntry>()
   for (const raw of value) {
@@ -182,6 +186,8 @@ function normalizeResets(value: readonly BankedReset[]): InventoryEntry[] {
     } else {
       const total = existing.count + count
       if (Number.isSafeInteger(total)) existing.count = total
+      if (existing.expiresAt === null) existing.expiresAt = expiresAt
+      else if (expiresAt !== null && expiresAt < existing.expiresAt) existing.expiresAt = expiresAt
     }
   }
   return [...byKey.values()].sort(compareEntries)
@@ -345,6 +351,35 @@ function asEvent(value: unknown): BankedResetEvent | undefined {
   }
 }
 
+// Older builds keyed inventory by expiry, so a Codex expiry flicker (null <-> date)
+// was stored as an earned/used pair for the same reset at the same observation.
+// Those pairs cancel out; drop them on read so stale history repairs itself.
+function dropExpiryFlickerPairs(events: readonly BankedResetEvent[]): BankedResetEvent[] {
+  const groups = new Map<string, { earned: number[]; used: number[] }>()
+  for (let index = 0; index < events.length; index++) {
+    const event = events[index]
+    if (event.type !== "earned" && event.type !== "used") continue
+    const key = JSON.stringify([event.observedAt, event.kind, event.model ?? null, event.count])
+    const group = groups.get(key) ?? { earned: [], used: [] }
+    if (event.type === "earned") group.earned.push(index)
+    else group.used.push(index)
+    groups.set(key, group)
+  }
+  const drop = new Set<number>()
+  for (const group of groups.values()) {
+    const used = [...group.used]
+    for (const earnedIndex of group.earned) {
+      const earned = events[earnedIndex]
+      const match = used.findIndex((usedIndex) => (events[usedIndex].expiresAt === null) !== (earned.expiresAt === null))
+      if (match < 0) continue
+      drop.add(earnedIndex)
+      drop.add(used[match])
+      used.splice(match, 1)
+    }
+  }
+  return events.filter((_, index) => !drop.has(index))
+}
+
 function asState(value: unknown, sourceID: string): StoredState | undefined {
   if (!isRecord(value) || value.version !== 1 || value.sourceID !== sourceID) return undefined
   if (!whole(value.checkedAt) || !Array.isArray(value.inventory) || !Array.isArray(value.events)) return undefined
@@ -357,10 +392,10 @@ function asState(value: unknown, sourceID: string): StoredState | undefined {
     if (!entry) { damaged = true; break }
     inventory.push(entry)
   }
-  const events = value.events.flatMap((item) => {
+  const events = dropExpiryFlickerPairs(value.events.flatMap((item) => {
     const event = asEvent(item)
     return event ? [event] : []
-  })
+  }))
   const lastWindows = asStoredWindows(value.lastWindows)
   const pendingDrops = asPendingDrops(value.pendingDrops)
   // Older records lack lastObservedAt: the latest known clock is the change or
@@ -425,9 +460,6 @@ function windowValuesFor(
   return undefined
 }
 
-const kindModelKey = (entry: Pick<InventoryEntry, "kind" | "model">) =>
-  `${entry.kind}\n${entry.model ?? ""}`
-
 function eventFor(
   entry: InventoryEntry,
   type: BankedResetEventType,
@@ -458,13 +490,11 @@ function diffInventory(
   const before = new Map(previous.map((entry) => [entryKey(entry), entry]))
   const after = new Map(current.map((entry) => [entryKey(entry), entry]))
   const earnedEvents: BankedResetEvent[] = []
-  const earnedKindModels = new Set<string>()
   for (const entry of current) {
     const prior = before.get(entryKey(entry))
     const delta = entry.count - (prior?.count ?? 0)
     if (delta > 0) {
       earnedEvents.push(eventFor(entry, "earned", delta, observedAt))
-      earnedKindModels.add(kindModelKey(entry))
     }
   }
 
@@ -483,11 +513,7 @@ function diffInventory(
       expiredEvents.push(eventFor(entry, "expired", lost, observedAt))
       continue
     }
-    // Re-keyed entry (e.g. Codex expiresAt null -> date) in the same observation: omit figure.
-    const rekeyed = earnedKindModels.has(kindModelKey(entry))
-    const match = rekeyed
-      ? undefined
-      : windowValuesFor(entry, sourceID, priorWindows, pendingDrops, observedAt, currentWindows)
+    const match = windowValuesFor(entry, sourceID, priorWindows, pendingDrops, observedAt, currentWindows)
     usedCandidates.push({ entry, lost, match })
   }
 

@@ -712,22 +712,27 @@ test("stale/windowless removal clears prior reading so a second removal cannot r
   assert.equal("windowValues" in events[1], false)
 })
 
-test("re-keyed Codex entry, null resetsAt, and conflicting used events in one observation omit figures", async () => {
+test("expiry corrections are metadata, not earned/used events; null resetsAt and conflicting used events omit figures", async () => {
   const start = 80_000_000
   const expiresAt = start + DAY
   const futureReset = start + 3 * DAY
 
-  // Codex re-key: expiresAt null -> date in same observation.
+  // Codex expiry learning (null -> date) or losing the date must not read as a reset change.
   {
     let now = start
     const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
     await ledger.record(snapshotWith("codex", now, [weekly(1, null)], [win("secondary_7d", 90, futureReset)]))
     now += 60_000
     await ledger.record(snapshotWith("codex", now, [weekly(1, expiresAt)], [win("secondary_7d", 0, futureReset)]))
-    const events = (await ledger.history("codex"))?.events ?? []
-    const used = events.find((event) => event.type === "used")
-    assert.ok(used)
-    assert.equal("windowValues" in used, false, "re-keyed entry gets no figure")
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(1, null)], [win("secondary_7d", 0, futureReset)]))
+    const history = await ledger.history("codex")
+    assert.deepEqual(history?.events, [], "expiry changes alone emit nothing")
+    assert.deepEqual(history?.totals, { earned: 0, used: 0, expired: 0 })
+    // A real count change with a changed expiry still reports the loss.
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(2, expiresAt)], [win("secondary_7d", 0, futureReset)]))
+    assert.deepEqual((await ledger.history("codex"))?.events.map(meaning), [`earned:weekly:1@${expiresAt}`])
   }
 
   // Null resetsAt: cannot rule out natural rollover.
@@ -756,6 +761,28 @@ test("re-keyed Codex entry, null resetsAt, and conflicting used events in one ob
     assert.equal("windowValues" in events[0], false)
     assert.equal("windowValues" in events[1], false)
   }
+})
+
+test("stored expiry-flicker earned/used pairs are dropped on read", async () => {
+  const storage = new MemoryStorage()
+  const observedAt = 2_000
+  const expiresAt = 5_000
+  storage.values.set("quartermaster:banked-reset:v1:codex", {
+    version: 1,
+    sourceID: "codex",
+    checkedAt: observedAt,
+    lastObservedAt: observedAt,
+    inventory: [{ kind: "general", count: 1, expiresAt }],
+    events: [
+      { observedAt, type: "earned", kind: "general", count: 1, expiresAt },
+      { observedAt, type: "used", kind: "general", count: 1, expiresAt: null },
+      { observedAt: 3_000, type: "earned", kind: "weekly", count: 1, expiresAt },
+    ],
+  })
+  const ledger = new BankedResetLedger(storage, () => 10_000)
+  const history = await ledger.history("codex")
+  assert.deepEqual(history?.events.map(meaning), [`earned:weekly:1@${expiresAt}`])
+  assert.deepEqual(history?.totals, { earned: 1, used: 0, expired: 0 })
 })
 
 test("concurrent writes from two ledger instances keep the removal event", async () => {
