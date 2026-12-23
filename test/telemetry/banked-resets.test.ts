@@ -692,6 +692,18 @@ test("Claude model reset maps only to 7d_overage_included; familyless non-Claude
   assert.equal("windowValues" in codexEvent, false, "familyless non-Claude model reset fails closed")
 })
 
+test("Claude model reset records the passive path's overage window name", async () => {
+  let now = 65_000_000
+  const futureReset = now + 7 * DAY
+  const reset: BankedReset = { kind: "model", model: "Opus", count: 1, expiresAt: now + DAY }
+  const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+  await ledger.record(snapshotWith("claude-agent", now, [reset], [win("seven_day_overage_included", 85, futureReset)]))
+  now += 60_000
+  await ledger.record(snapshotWith("claude-agent", now, [], [win("seven_day_overage_included", 0, futureReset)]))
+  const [event] = (await ledger.history("claude-agent"))?.events ?? []
+  assert.deepEqual(event.windowValues, [{ name: "seven_day_overage_included", usedPercent: 85, dropped: true }])
+})
+
 test("stale/windowless removal clears prior reading so a second removal cannot reuse it", async () => {
   let now = 70_000_000
   const expiresAt = now + DAY
@@ -789,6 +801,48 @@ test("a drop seen on an expiry-only change is still recorded for the later remov
     assert.deepEqual(events[0].windowValues, [{ name: "secondary_7d", usedPercent: 90, dropped: true }])
     assert.equal(events[0].windowValuesAt, start)
   }
+})
+
+test("grouped resets that expire one at a time are expired, not used", async () => {
+  const first = 90_000_000
+  const later = first + DAY
+  const ledger = new BankedResetLedger(new MemoryStorage(), () => later + DAY)
+  await ledger.record(usageAt(first - DAY, [weekly(1, first), weekly(2, later)]))
+  // The first date passes and one of the later pair is spent in the same gap.
+  await ledger.record(usageAt(first, [weekly(1, later)]))
+  assert.deepEqual((await ledger.history("codex"))?.events.map(meaning), [
+    `expired:weekly:1@${first}`,
+    `used:weekly:1@${later}`,
+  ])
+
+  const same = new BankedResetLedger(new MemoryStorage(), () => later)
+  await same.record(usageAt(first - DAY, [weekly(2, first)]))
+  await same.record(usageAt(first, [weekly(1, later)]))
+  assert.deepEqual((await same.history("codex"))?.events.map(meaning), [`expired:weekly:1@${first}`])
+
+  const spent = new BankedResetLedger(new MemoryStorage(), () => later)
+  await spent.record(usageAt(first - DAY, [weekly(2, first)]))
+  await spent.record(usageAt(first - 60_000, [weekly(1, first)]))
+  assert.deepEqual((await spent.history("codex"))?.events.map(meaning), [`used:weekly:1@${first}`], "the date is still listed")
+})
+
+test("an earned reset does not discard a pending pre-removal reading", async () => {
+  const start = 95_000_000
+  const expiresAt = start + DAY
+  const futureReset = start + 7 * DAY
+  let now = start
+  const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+  const read = async (count: number, percent: number) => {
+    await ledger.record(snapshotWith("codex", now, [weekly(count, expiresAt)], [win("secondary_7d", percent, futureReset)]))
+    now += 60_000
+  }
+  await read(1, 90)
+  await read(1, 0)
+  await read(2, 0)
+  await read(1, 1)
+  const used = (await ledger.history("codex"))?.events.find((event) => event.type === "used")
+  assert.deepEqual(used?.windowValues, [{ name: "secondary_7d", usedPercent: 90, dropped: true }])
+  assert.equal(used?.windowValuesAt, start)
 })
 
 test("stored expiry-flicker earned/used pairs are dropped on read", async () => {

@@ -35,8 +35,25 @@ export function windowFamily(name: string): string | undefined {
   return !family || family === "primary" || family === "secondary" ? undefined : family
 }
 
+// Claude's per-model weekly windows put the model after the cadence, so they are
+// not `<family>_<cadence>` names. They bind only that model; they are not quota
+// families, which would split the provider's priority group and banked resets.
+const CLAUDE_MODEL_WINDOW = /^7d_(opus|sonnet)$/i
+
+/** The model a Claude per-model weekly window is limited to. */
+export function claudeWindowModel(name: string): string | undefined {
+  return CLAUDE_MODEL_WINDOW.exec(name)?.[1].toLowerCase()
+}
+
+/** The models whose spend a window meters: its family, or a Claude per-model window's model. */
+export function windowModelScope(name: string): string | undefined {
+  return windowFamily(name) ?? claudeWindowModel(name)
+}
+
 /** Weekly and monthly allowances, including the `7d` and `30d` spellings. */
 export function isLongWindow(name: string): boolean {
+  if (claudeWindowModel(name) !== undefined) return true
+  if (/^(7d|seven_day)_overage_included$/i.test(name)) return true
   const cadence = parseWindowName(name)?.cadence
   return cadence === "weekly" || cadence === "monthly" || cadence === "7d" || cadence === "30d"
 }
@@ -144,21 +161,20 @@ export class QuotaEstimates {
     for (const [rawSourceID, source] of Object.entries(usage.snapshot.sources)) {
       if (!source) continue
       const sourceID = rawSourceID as UsageSourceID
-      if (source.checkedAt === null) {
-        // No observation is not evidence that the account or its windows vanished.
-        for (const key of this.series.keys()) if (key.startsWith(`${sourceID}::`)) seen.add(key)
-        continue
-      }
-      if (!source.authenticated || source.error !== null) {
+      if (source.checkedAt !== null && !source.authenticated) {
         changed = this.dropSource(sourceID) || changed
         continue
       }
       const at = freshObservationAt(source, now)
+      // A missing, failed or stale observation cannot remove a window.
+      if (at === undefined) {
+        for (const key of this.series.keys()) if (key.startsWith(`${sourceID}::`)) seen.add(key)
+        continue
+      }
       for (const window of source.windows) {
         const key = keyFor(sourceID, window.name)
         seen.add(key)
         if (
-          at === undefined ||
           typeof window.usedPercent !== "number" ||
           !Number.isFinite(window.usedPercent) ||
           window.usedPercent < 0 ||

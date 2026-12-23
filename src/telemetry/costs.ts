@@ -38,6 +38,15 @@ function hostReportedCost(records: readonly TokenTelemetryRecord[]): HostReporte
   return { currency: "USD", amount: reported > 0 ? amount : null, records: reported, missingRecords }
 }
 
+type Counts = NonNullable<TokenTelemetryRecord["counts"]>
+
+// The host stores `output` without reasoning and bills both at the output rate.
+const billedOutput = (counts: Counts): number =>
+  counts.output + (Number.isFinite(counts.reasoning) && counts.reasoning > 0 ? counts.reasoning : 0)
+
+// The host picks a price tier by the whole prompt, cached or not.
+const promptTokens = (counts: Counts): number => counts.input + counts.cacheRead + counts.cacheWrite
+
 export interface ComponentCost {
   currency: string
   input: number
@@ -80,7 +89,7 @@ export function estimateComponentCosts(
       continue
     }
     const rate = byKey.size ? byKey.get(JSON.stringify([record.providerID, record.modelID, record.variant ?? null])) : undefined
-    const catalog = rate ? undefined : selectPrice(prices?.get(modelKey), counts.input + counts.cacheRead)
+    const catalog = rate ? undefined : selectPrice(prices?.get(modelKey), promptTokens(counts))
     const terms = rate ?? catalog
     if (!terms) {
       summary.unpricedRecords += 1
@@ -91,7 +100,7 @@ export function estimateComponentCosts(
     const cacheReadRate = rate || catalog!.cacheReadKnown === false ? 0 : catalog!.cacheRead
     const cacheWriteRate = rate || catalog!.cacheWriteKnown === false ? 0 : catalog!.cacheWrite
     const input = counts.input * inputRate / 1_000_000
-    const output = counts.output * outputRate / 1_000_000
+    const output = billedOutput(counts) * outputRate / 1_000_000
     const cacheRead = counts.cacheRead * cacheReadRate / 1_000_000
     const cacheWrite = counts.cacheWrite * cacheWriteRate / 1_000_000
     const total = input + output + cacheRead + cacheWrite
@@ -121,8 +130,7 @@ export function estimateComponentCosts(
 }
 
 // Config rates are exact and win; otherwise the model catalog prices the record.
-// Reasoning is billed as output by providers but the catalog never states it, so
-// it stays out of the amount and is reported as a token count only.
+// Reasoning is charged at the output rate. Token totals here stay input + output.
 export function estimateTokenCosts(
   records: readonly TokenTelemetryRecord[],
   rates: readonly TokenRateConfig[] = [],
@@ -188,16 +196,16 @@ export function estimateTokenCosts(
     const rate = identity ? byKey.get(identity) : undefined
     const catalog = rate || !record.providerID || !record.modelID
       ? undefined
-      : selectPrice(prices?.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
+      : selectPrice(prices?.get(`${record.providerID}/${record.modelID}`), promptTokens(counts))
     const terms = rate ?? catalog
     if (!terms) {
       // No direct price: an API-equivalent estimate is kept apart from the plan
       // cost so it is never summed into the catalog/config amounts.
       const fallback = fallbackPrices && record.providerID && record.modelID
-        ? selectPrice(fallbackPrices.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
+        ? selectPrice(fallbackPrices.get(`${record.providerID}/${record.modelID}`), promptTokens(counts))
         : undefined
       if (fallback) {
-        const amount = (counts.input * fallback.input + counts.output * fallback.output +
+        const amount = (counts.input * fallback.input + billedOutput(counts) * fallback.output +
           counts.cacheRead * (fallback.cacheReadKnown === false ? 0 : fallback.cacheRead) +
           counts.cacheWrite * (fallback.cacheWriteKnown === false ? 0 : fallback.cacheWrite)) / 1_000_000
         if (Number.isFinite(amount) && Number.isFinite(fallbackAmount + amount) &&
@@ -224,7 +232,7 @@ export function estimateTokenCosts(
     const cacheWriteRate = catalog?.cacheWriteKnown === false ? 0 : catalog?.cacheWrite ?? 0
     const inputRate = rate ? rate.inputPerMillion : catalog!.input
     const outputRate = rate ? rate.outputPerMillion : catalog!.output
-    const amountUSD = (counts.input * inputRate + counts.output * outputRate +
+    const amountUSD = (counts.input * inputRate + billedOutput(counts) * outputRate +
       counts.cacheRead * cacheReadRate + counts.cacheWrite * cacheWriteRate) / 1_000_000
     const currency = rate?.currency ?? "USD"
     const summary = byCurrency.get(currency) ?? {
@@ -377,9 +385,6 @@ export interface FrozenApiCost extends ApiComponentCost {
   unknownTokenRecords?: number
 }
 
-const positivePrice = (row: CatalogPrice): boolean =>
-  row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0
-
 function hasUnpricedCache(counts: NonNullable<TokenTelemetryRecord["counts"]>, price?: CatalogPrice): boolean {
   return (counts.cacheRead > 0 && (price === undefined || price.cacheReadKnown === false)) ||
     (counts.cacheWrite > 0 && (price === undefined || price.cacheWriteKnown === false))
@@ -408,16 +413,16 @@ export function frozenApiCost(record: TokenTelemetryRecord): Readonly<FrozenApiC
   if (known) return known
   const identified = Boolean(record.providerID && record.modelID)
   const counts = record.counts
-  // All-zero rows are subscription metadata, not a $0 API price.
-  const rows = identified ? snapshot.prices.filter(positivePrice) : undefined
-  const price = counts && rows?.length ? selectPrice(rows, counts.input + counts.cacheRead) : undefined
+  // Computed on read from the stored rates and counts, so retained rows follow
+  // the current rules; folded lifetime totals cannot be recomputed.
+  const price = identified && counts ? selectPrice(snapshot.prices, promptTokens(counts)) : undefined
   const cost = blankApiComponent()
   let priced = false
   if (price && counts && Number.isSafeInteger(counts.input) && counts.input >= 0 &&
     Number.isSafeInteger(counts.output) && counts.output >= 0) {
     // Recorded rates are used as stored: an unknown cache rate is not zeroed.
     const input = counts.input * price.input / 1_000_000
-    const output = counts.output * price.output / 1_000_000
+    const output = billedOutput(counts) * price.output / 1_000_000
     const cacheRead = counts.cacheRead * price.cacheRead / 1_000_000
     const cacheWrite = counts.cacheWrite * price.cacheWrite / 1_000_000
     const total = input + output + cacheRead + cacheWrite

@@ -31,6 +31,7 @@ export interface ReportQuery {
 
 export interface ModelTurnCost {
   basis: "observed-completed-turns-frozen-api-price"
+  scope: "root-steps-only"
   // Confirmed single-model completed root turns (parentSessionID === null) attributed to
   // this model (pricedTurns + unpricedTurns). Child-session turns are excluded, and a
   // root turn's cost does not include spawned subagent sessions.
@@ -62,10 +63,13 @@ export interface UsageDimension {
   unknownCacheRecords: number
   hostCostUSD: number | null
   hostCostMissing: number
-  // cacheRead / (cacheRead + cacheWrite). Null when cache is unknown or zero.
+  // cacheRead / (input + cacheRead + cacheWrite). Null when cache is unknown or
+  // there are no prompt tokens.
   cacheHitRate: number | null
   // Per-component cost for a model row; null when nothing could be priced.
   costs: ComponentCost | null
+  // Archived rows are not repriced at current rates; frozen amounts are in apiCosts.
+  archivedExcludedRecords?: number
   // Frozen API cost for this provider; null when no record was priceable.
   apiCosts?: ApiComponentCost | null
   // Named host model rows only; no evidence is null with zero samples.
@@ -151,6 +155,7 @@ export interface AgentUsageDimension {
   hostCostMissing: number
   cacheHitRate: number | null
   sessions: number
+  archivedUnlinkedRecords?: number
   // User prompts ("turns") across the sessions attributed to this agent.
   prompts: number
   // Observed tokens completed since prompt counting began, so the UI can divide
@@ -215,6 +220,7 @@ export interface ProjectUsageDimension {
   observedTokens: number
   unknownTokenRecords: number
   sessions: number
+  archivedUnlinkedRecords?: number
   lastObservedAt: number | null
   // Top models by observed tokens, so a project row can name what did the work.
   models: ProjectModelUsage[]
@@ -229,13 +235,16 @@ export interface SessionUsageDimension {
   projectID: string | null
   // Agent that spent the most tokens in this root. Null when no step named one.
   agentID: string | null
+  // Any agent with usage in this root, not just the dominant one.
+  agentIDs: string[]
   sessions: number
-  // User prompts ("turns") across this root and its child sessions.
+  // Delivered prompts on the root; child dispatches are not user turns here.
   prompts: number
-  // Observed tokens completed since prompt counting began, for this root and its
-  // children. observedTokens stays the full total.
+  // Root-only tokens in the prompt cohort. observedTokens stays the tree total.
   trackedTokens: number
+  // Retained message ids only; archivedRecords have no message identity.
   messages: number
+  archivedRecords: number
   records: number
   observedTokens: number
   unknownTokenRecords: number
@@ -245,6 +254,7 @@ export interface SessionUsageDimension {
   cacheWrite: number
   reasoning: number
   lastObservedAt: number | null
+  lastContextObservedAt: number | null
   lastInputTokens: number | null
   contextLimit: number | null
   contextPercent: number | null
@@ -253,14 +263,15 @@ export interface SessionUsageDimension {
   // Host USD rolled in with this root, including child steps. Not a catalog estimate.
   hostCostUSD: number | null
   hostCostMissing: number
-  // cacheRead / (cacheRead + cacheWrite). Null when this root has no cache
-  // tokens or any step left a cache count unknown. Not added to observedTokens.
+  // cacheRead / (input + cacheRead + cacheWrite). Null when this root has no
+  // prompt tokens or any step left a cache count unknown.
   cacheHitRate: number | null
   // Cache-write tokens on the first write after a host compaction in that same
   // session, and every other cache write. Tied to compaction only because that
   // session's compaction event came first. No other cause is named.
   cacheWriteAfterCompaction: number
   cacheWriteOther: number
+  cacheWriteUnclassified: number
   cacheQualityComplete: boolean
   // Share of this root's observed tokens, and of its host USD, from child
   // sessions. Null when the denominator is unknown or zero. A missing host
@@ -373,6 +384,7 @@ export interface QuartermasterReport {
     attribution: "host-session"
     complete: false
     total: number
+    archivedUnlinkedRecords?: number
     offset: number
     limit: number
     nextOffset: number | null
@@ -404,6 +416,7 @@ export interface QuartermasterReport {
     includedInTotals: false
     complete: false
     records: number
+    failedRecords: number
     observedTokens: number
     unknownTokenRecords: number
     partialRecords: number
@@ -459,7 +472,7 @@ export interface QuartermasterReport {
     dimensions: { total: number; offset: number; limit: number; nextOffset: number | null; items: PlanUsageDimension[] }
   }
   budgets: TokenBudgetReading[]
-  costs: ReturnType<typeof estimateTokenCosts>
+  costs: ReturnType<typeof estimateTokenCosts> & { archivedExcludedRecords?: number }
   // Frozen-at-recording API equivalent with older cumulative totals.
   apiEquivalent?: ApiEquivalentCosts
   /** Present once claude-agent usage exists. */
@@ -497,6 +510,8 @@ export interface QuartermasterReport {
     unknownTokenRecords: number
     // Split fields cover slices only. Older daily counts stay in records and
     // observedTokens, and leave cacheQualityComplete false.
+    unsplitRecords: number
+    unsplitObservedTokens: number
     partialRecords: number
     input: number
     output: number
@@ -622,6 +637,7 @@ function inRange(timestamp: number, query: ReportQuery): boolean {
 
 const emptyModelTurnCost = (): ModelTurnCost => ({
   basis: "observed-completed-turns-frozen-api-price",
+  scope: "root-steps-only",
   turns: 0,
   avgUsd: null,
   minUsd: null,
@@ -774,6 +790,7 @@ function summarizeTurnCosts(
   for (const [model, group] of groups) {
     result.set(model, {
       basis: "observed-completed-turns-frozen-api-price",
+      scope: "root-steps-only",
       turns: group.pricedTurns + group.unpricedTurns,
       avgUsd: group.pricedTurns > 0 ? group.sumUsd / group.pricedTurns : null,
       minUsd: group.minUsd,
@@ -1028,19 +1045,26 @@ function summarizeAgentUsage(
   records: readonly TokenTelemetryRecord[],
   query: ReportQuery,
   rollups: readonly TokenRollup[],
-  // Delivered turns and every retained non-excluded step, both unranged.
-  turns: readonly TurnRecord[] = [],
-  history: readonly TokenTelemetryRecord[] = records,
+  // Unranged, non-excluded turns and session evidence.
+  turns: readonly TurnRecord[],
+  history: readonly TokenTelemetryRecord[],
+  archived: readonly TokenLifetime[],
 ) {
   const turnIndex = indexTurns(turns)
-  // A turn that names no agent is attributed only when its session's retained
-  // steps name exactly one; otherwise it is left out rather than guessed.
+  // Resolve null-agent turns only from unique step evidence. A named delivery
+  // can contradict that evidence but cannot establish it on its own.
   const agentsBySession = new Map<string, Set<string>>()
-  for (const record of history) {
-    if (!record.hostAgentID) continue
-    const set = agentsBySession.get(record.hostSessionID) ?? new Set<string>()
-    set.add(record.hostAgentID)
-    agentsBySession.set(record.hostSessionID, set)
+  const noteSessionAgent = (sessionID: string | null, agentID: string | null | undefined) => {
+    if (!sessionID || !agentID) return
+    const set = agentsBySession.get(sessionID) ?? new Set<string>()
+    set.add(agentID)
+    agentsBySession.set(sessionID, set)
+  }
+  for (const record of history) noteSessionAgent(record.hostSessionID, record.hostAgentID)
+  for (const row of archived) noteSessionAgent(row.hostSessionID, row.agentID)
+  for (const turn of turns) {
+    const named = agentsBySession.get(turn.sessionID)
+    if (turn.agentID !== null && named && !named.has(turn.agentID)) agentsBySession.delete(turn.sessionID)
   }
   const agentOfTurn = (turn: TurnRecord): string | null => {
     if (turn.agentID !== null) return turn.agentID
@@ -1057,10 +1081,10 @@ function summarizeAgentUsage(
   const usageByAgent = new Map<string, AgentUsageDimension>()
   const apiByAgent = new Map<string, ApiCostAggregate>()
   const apiUnattributed = blankApiCostAggregate()
-  type AgentDetail = { models: Map<string, AgentModelUsage>; sessions: Set<string>; lastObservedAt: number | null }
+  type AgentDetail = { models: Map<string, AgentModelUsage>; sessions: Set<string>; lastObservedAt: number | null; archivedUnlinkedRecords: number }
   const details = new Map<string, AgentDetail>()
   const detailOf = (agentID: string) => {
-    const item = details.get(agentID) ?? { models: new Map<string, AgentModelUsage>(), sessions: new Set<string>(), lastObservedAt: null }
+    const item = details.get(agentID) ?? { models: new Map<string, AgentModelUsage>(), sessions: new Set<string>(), lastObservedAt: null, archivedUnlinkedRecords: 0 }
     details.set(agentID, item)
     return item
   }
@@ -1084,7 +1108,7 @@ function summarizeAgentUsage(
   // Steps that name no agent are counted with the rest of the ledger, so they
   // keep their own totals instead of only a step count in the footer.
   const unattributed = { ...blankTotal() }
-  const unattributedDetail: AgentDetail = { models: new Map<string, ProjectModelUsage>(), sessions: new Set<string>(), lastObservedAt: null }
+  const unattributedDetail: AgentDetail = { models: new Map<string, ProjectModelUsage>(), sessions: new Set<string>(), lastObservedAt: null, archivedUnlinkedRecords: 0 }
   const agentItem = (agentID: string) => {
     const item = usageByAgent.get(agentID) ?? {
       agentID,
@@ -1137,37 +1161,38 @@ function summarizeAgentUsage(
   let prunedRecords = 0
   for (const slice of hostSlices(rollups)) {
     prunedRecords = addNumbers(prunedRecords, slice.records)
+    const detail = slice.agentID ? detailOf(slice.agentID) : unattributedDetail
+    if ("hostSessionID" in slice && typeof slice.hostSessionID === "string") detail.sessions.add(slice.hostSessionID)
+    else detail.archivedUnlinkedRecords += slice.records
+    addModel(detail, slice.providerID, slice.modelID, slice.records, slice.observedTokens)
     if (!slice.agentID) {
       unknownRecords += slice.records
       addSliceApiCost(apiUnattributed, slice)
       absorbSlice(unattributed, slice)
-      addModel(unattributedDetail, slice.providerID, slice.modelID, slice.records, slice.observedTokens)
       continue
     }
-    const item = usageByAgent.get(slice.agentID) ?? {
-      agentID: slice.agentID,
-      evidence: "exact-assistant-message" as const,
-      ...blankTotal(),
-      cacheHitRate: null,
-      sessions: 0,
-      prompts: 0,
-      trackedTokens: 0,
-      lastObservedAt: null,
-      models: [],
-    }
+    const item = agentItem(slice.agentID)
     absorbSlice(item, slice)
     const sliceApi = apiByAgent.get(slice.agentID) ?? blankApiCostAggregate()
     addSliceApiCost(sliceApi, slice)
     apiByAgent.set(slice.agentID, sliceApi)
-    addModel(detailOf(slice.agentID), slice.providerID, slice.modelID, slice.records, slice.observedTokens)
-    usageByAgent.set(slice.agentID, item)
   }
   // Unsplit legacy rollup records have no agent slice; they stay unknown rather
   // than disappearing from the API coverage.
   for (const rollup of rollups) {
     const covered = rollup.slices.reduce((sum, slice) => sum + slice.records, 0)
     const residual = Math.max(0, rollup.records - covered)
-    if (residual > 0) apiUnattributed.legacy = addNumbers(apiUnattributed.legacy, residual)
+    if (residual === 0) continue
+    apiUnattributed.legacy = addNumbers(apiUnattributed.legacy, residual)
+    prunedRecords += residual
+    unknownRecords += residual
+    unattributedDetail.archivedUnlinkedRecords += residual
+    const unsliced = (field: "observedTokens" | "unknownTokenRecords") =>
+      Math.max(0, rollup[field] - rollup.slices.reduce((sum, slice) => sum + slice[field], 0))
+    unattributed.observedTokens = addNumbers(unattributed.observedTokens, unsliced("observedTokens"))
+    unattributed.unknownTokenRecords = addNumbers(unattributed.unknownTokenRecords, unsliced("unknownTokenRecords"))
+    unattributed.unknownCacheRecords += residual
+    unattributed.hostCostMissing += residual
   }
   const apiTotal = blankApiCostAggregate()
   for (const api of apiByAgent.values()) combineApiCost(apiTotal, api)
@@ -1178,6 +1203,7 @@ function summarizeAgentUsage(
       ...item,
       cacheHitRate: hitRate(item),
       sessions: detail?.sessions.size ?? 0,
+      ...(detail?.archivedUnlinkedRecords ? { archivedUnlinkedRecords: detail.archivedUnlinkedRecords } : {}),
       prompts: promptsByAgent.get(item.agentID) ?? 0,
       trackedTokens: trackedByAgent.get(item.agentID) ?? 0,
       lastObservedAt: detail?.lastObservedAt ?? null,
@@ -1197,6 +1223,7 @@ function summarizeAgentUsage(
       records: unknownRecords,
       cacheHitRate: hitRate(unattributed),
       sessions: unattributedDetail.sessions.size,
+      ...(unattributedDetail.archivedUnlinkedRecords ? { archivedUnlinkedRecords: unattributedDetail.archivedUnlinkedRecords } : {}),
       lastObservedAt: unattributedDetail.lastObservedAt,
       models: [...unattributedDetail.models.values()].sort((a, b) => b.observedTokens - a.observedTokens).slice(0, 50),
       apiCosts: finalizeApiCost(apiUnattributed),
@@ -1330,11 +1357,20 @@ function latestWindows(records: readonly WindowRecord[], query: ReportQuery): Ma
   return latest
 }
 
-function knownCache(record: TokenTelemetryRecord): { cacheRead: number; cacheWrite: number } | undefined {
+function knownCache(record: TokenTelemetryRecord): { input: number; cacheRead: number; cacheWrite: number } | undefined {
   if (record.usageStatus !== "reported" || record.partial !== false || !record.counts) return undefined
-  const { cacheRead, cacheWrite } = record.counts
+  const { input, cacheRead, cacheWrite } = record.counts
+  if (!Number.isSafeInteger(input) || input < 0) return undefined
   if (!Number.isSafeInteger(cacheRead) || cacheRead < 0 || !Number.isSafeInteger(cacheWrite) || cacheWrite < 0) return undefined
-  return { cacheRead, cacheWrite }
+  return { input, cacheRead, cacheWrite }
+}
+
+function contextInput(record: Pick<TokenTelemetryRecord, "counts" | "partial">): number | null {
+  if (!record.counts || record.partial) return null
+  const { input, cacheRead, cacheWrite } = record.counts
+  const total = input + cacheRead + cacheWrite
+  return [input, cacheRead, cacheWrite].every((value) => Number.isSafeInteger(value) && value >= 0) &&
+    Number.isSafeInteger(total) ? total : null
 }
 
 // The first cache write after a compaction in that same session. A write with
@@ -1354,7 +1390,7 @@ function cacheWritesAfterCompaction(
   }
   const marks = new Map<string, number[]>()
   for (const record of compactions) {
-    if (!record.sessionKey) continue
+    if (!record.sessionKey || record.sourceEvent !== "session.compaction.ended") continue
     const list = marks.get(record.sessionKey) ?? []
     list.push(record.completedAt)
     marks.set(record.sessionKey, list)
@@ -1484,9 +1520,15 @@ function absorbSlice(total: RunningTotal, slice: TokenRollupSlice): void {
   total.hostCostMissing = addNumbers(total.hostCostMissing, slice.hostCostMissing)
 }
 
-function hitRate(total: Pick<RunningTotal, "cacheRead" | "cacheWrite" | "unknownCacheRecords">): number | null {
+// Share of prompt tokens read from cache. The host stores `input` without cache
+// reads and writes, so the whole prompt is the sum of the three.
+function cacheShare(input: number, cacheRead: number, cacheWrite: number): number | null {
+  return ratio(cacheRead, input + cacheRead + cacheWrite)
+}
+
+function hitRate(total: Pick<RunningTotal, "input" | "cacheRead" | "cacheWrite" | "unknownCacheRecords">): number | null {
   if (total.unknownCacheRecords > 0) return null
-  return ratio(total.cacheRead, total.cacheRead + total.cacheWrite)
+  return cacheShare(total.input, total.cacheRead, total.cacheWrite)
 }
 
 function hostSlices(rollups: readonly TokenRollup[]): TokenRollupSlice[] {
@@ -1571,17 +1613,35 @@ function compareSessionsByHostCost(a: SessionUsageDimension, b: SessionUsageDime
   return a.sessionKey.localeCompare(b.sessionKey)
 }
 
+function sessionParents(
+  records: readonly TokenTelemetryRecord[], archived: readonly TokenLifetime[], turns: readonly TurnRecord[],
+): ReadonlyMap<string, string | null> {
+  const parentOf = new Map<string, string | null>()
+  for (const record of records) {
+    if (record.parentSessionID !== null || !parentOf.has(record.hostSessionID)) parentOf.set(record.hostSessionID, record.parentSessionID)
+  }
+  // A parent link is evidence even if the corresponding usage isn't in range.
+  for (const row of archived) {
+    if (row.hostSessionID !== null && parentOf.get(row.hostSessionID) == null) parentOf.set(row.hostSessionID, row.parentSessionID)
+  }
+  for (const turn of turns) {
+    if (turn.parentSessionID !== null && parentOf.get(turn.sessionID) == null) parentOf.set(turn.sessionID, turn.parentSessionID)
+  }
+  return parentOf
+}
+
 function summarizeSessions(
   records: readonly TokenTelemetryRecord[],
   query: ReportQuery,
   catalog: CatalogSnapshot | undefined,
-  windows: readonly WindowRecord[] = [],
-  compactions: readonly CompactionRecord[] = [],
-  archived: readonly TokenLifetime[] = [],
+  parentOf: ReadonlyMap<string, string | null>,
+  windows: readonly WindowRecord[],
+  compactions: readonly CompactionRecord[],
+  archived: readonly TokenLifetime[],
   // Maps a host project id to the bucket the page shows, so a session row carries
   // the same project as the projects table.
-  projectIDOf: (hostProjectID: string | null) => string | null = (hostProjectID) => hostProjectID,
-  turns: readonly TurnRecord[] = [],
+  projectIDOf: (hostProjectID: string | null) => string | null,
+  turns: readonly TurnRecord[],
 ): QuartermasterReport["sessions"] {
   const windowOf = latestWindows(windows, query)
   const turnIndex = indexTurns(turns)
@@ -1592,21 +1652,6 @@ function summarizeSessions(
   const writeSplits = compactions.some((record) => record.sessionKey)
     ? cacheWritesAfterCompaction(records, compactions, new Set(ranged.map((record) => record.hostEventID)))
     : cacheWritesAfterCompaction(ranged, compactions)
-  const parentOf = new Map<string, string | null>()
-  for (const record of ranged) parentOf.set(record.hostSessionID, record.parentSessionID)
-  // Folded rows keep their session ids until a retired session passes 90 days
-  // and compacts to hostSessionID: null, so it resolves to the same root as
-  // its children while the id survives.
-  for (const row of archived) {
-    if (row.hostSessionID === null || parentOf.has(row.hostSessionID)) continue
-    parentOf.set(row.hostSessionID, row.parentSessionID)
-  }
-  // A child with delivered turns but no in-range step keeps its place under its
-  // parent, so its turns land on the root that has usage. A parent with no rows
-  // anywhere still terminates the walk at itself and is dropped below.
-  for (const turn of turns) {
-    if (turn.parentSessionID !== null && !parentOf.has(turn.sessionID)) parentOf.set(turn.sessionID, turn.parentSessionID)
-  }
   // `parentOf` does not change after this, so each session resolves once.
   const roots = new Map<string, string>()
   const rootOf = (sessionID: string): string => {
@@ -1628,10 +1673,12 @@ function summarizeSessions(
     sessionKey: key,
     projectID: null,
     agentID: null,
+    agentIDs: [],
     sessions: 0,
     prompts: 0,
     trackedTokens: 0,
     messages: 0,
+    archivedRecords: 0,
     records: 0,
     observedTokens: 0,
     unknownTokenRecords: 0,
@@ -1641,6 +1688,7 @@ function summarizeSessions(
     cacheWrite: 0,
     reasoning: 0,
     lastObservedAt: null,
+    lastContextObservedAt: null,
     lastInputTokens: null,
     contextLimit: null,
     contextPercent: null,
@@ -1651,6 +1699,7 @@ function summarizeSessions(
     cacheHitRate: null,
     cacheWriteAfterCompaction: 0,
     cacheWriteOther: 0,
+    cacheWriteUnclassified: 0,
     cacheQualityComplete: false,
     childTokenShare: null,
     childHostCostShare: null,
@@ -1665,13 +1714,17 @@ function summarizeSessions(
   const childHost = new Map<string, number>()
   const childHostBroken = new Set<string>()
   const cacheReadKnown = new Map<string, number>()
-  const cacheWriteKnown = new Map<string, number>()
+  // Input + cache read + cache write of the same rows.
+  const cachePromptKnown = new Map<string, number>()
   const cacheBroken = new Set<string>()
-  // Observed tokens per session, but only those completed after its prompt
-  // counting began.
-  const trackedBySession = new Map<string, number>()
   // Agent tokens per root, so a session row can name the agent that did the work.
   const agentTokens = new Map<string, Map<string, number>>()
+  const addAgent = (root: string, agentID: string | null, value: number) => {
+    if (!agentID) return
+    const tally = agentTokens.get(root) ?? new Map<string, number>()
+    tally.set(agentID, addNumbers(tally.get(agentID) ?? 0, value))
+    agentTokens.set(root, tally)
+  }
   for (const record of ranged) {
     const root = rootOf(record.hostSessionID)
     const members = sessions.get(root) ?? new Set<string>()
@@ -1687,15 +1740,13 @@ function summarizeSessions(
     const value = tokenValue(record)
     if (value === undefined || !Number.isSafeInteger(item.observedTokens + value)) item.unknownTokenRecords += 1
     else item.observedTokens += value
-    const turn = precedingTurn(turnIndex, record.hostSessionID, record.completedAt)
-    if (value !== undefined && turn !== undefined && inRange(turn.deliveredAt, query)) {
-      trackedBySession.set(record.hostSessionID, (trackedBySession.get(record.hostSessionID) ?? 0) + value)
+    if (record.hostSessionID === root && parentOf.get(root) == null && value !== undefined) {
+      const turn = precedingTurn(turnIndex, root, record.completedAt)
+      if (turn && turn.parentSessionID === null && inRange(turn.deliveredAt, query)) {
+        item.trackedTokens = addNumbers(item.trackedTokens, value)
+      }
     }
-    if (record.hostAgentID) {
-      const tally = agentTokens.get(root) ?? new Map<string, number>()
-      tally.set(record.hostAgentID, (tally.get(record.hostAgentID) ?? 0) + (value ?? 0))
-      agentTokens.set(root, tally)
-    }
+    addAgent(root, record.hostAgentID, value ?? 0)
     const sub = breakdownSubCounts(record)
     if (Number.isSafeInteger(item.input + sub.input)) item.input += sub.input
     if (Number.isSafeInteger(item.output + sub.output)) item.output += sub.output
@@ -1713,11 +1764,11 @@ function summarizeSessions(
     if (!cache) cacheBroken.add(root)
     else {
       const read = (cacheReadKnown.get(root) ?? 0) + cache.cacheRead
-      const write = (cacheWriteKnown.get(root) ?? 0) + cache.cacheWrite
-      if (!Number.isSafeInteger(read) || !Number.isSafeInteger(write)) cacheBroken.add(root)
+      const prompt = (cachePromptKnown.get(root) ?? 0) + cache.input + cache.cacheRead + cache.cacheWrite
+      if (!Number.isSafeInteger(read) || !Number.isSafeInteger(prompt)) cacheBroken.add(root)
       else {
         cacheReadKnown.set(root, read)
-        cacheWriteKnown.set(root, write)
+        cachePromptKnown.set(root, prompt)
       }
     }
     if (record.hostSessionID !== root) {
@@ -1729,20 +1780,16 @@ function summarizeSessions(
       ) childHostBroken.add(root)
       else childHost.set(root, (childHost.get(root) ?? 0) + hostCost)
     }
-    if (item.lastObservedAt === null || record.completedAt >= item.lastObservedAt) {
-      item.lastObservedAt = record.completedAt
+    item.lastObservedAt = Math.max(item.lastObservedAt ?? record.completedAt, record.completedAt)
+    if (record.hostSessionID === root && (item.lastContextObservedAt === null || record.completedAt >= item.lastContextObservedAt)) {
+      item.lastContextObservedAt = record.completedAt
       item.providerID = record.providerID
       item.modelID = record.modelID
-      const counts = record.counts
-      item.lastInputTokens = counts && Number.isSafeInteger(counts.input + counts.cacheRead)
-        ? counts.input + counts.cacheRead
-        : null
+      item.lastInputTokens = contextInput(record)
     }
     usage.set(root, item)
   }
 
-  // Folded history keeps no message ids, so one synthetic id per row keeps a
-  // retired session from reading as zero messages.
   for (const row of archived) {
     if (row.hostSessionID === null) continue
     const root = rootOf(row.hostSessionID)
@@ -1750,6 +1797,9 @@ function summarizeSessions(
     members.add(row.hostSessionID)
     sessions.set(root, members)
     const item = usage.get(root) ?? blankUsage(sessionKey(root))
+    if (item.projectID === null) item.projectID = projectIDOf(row.projectID)
+    addAgent(root, row.agentID, row.observedTokens)
+    item.archivedRecords += row.records
     item.records += row.records
     item.observedTokens += row.observedTokens
     item.unknownTokenRecords += row.unknownTokenRecords
@@ -1758,37 +1808,29 @@ function summarizeSessions(
     item.cacheRead += row.cacheRead
     item.cacheWrite += row.cacheWrite
     item.reasoning += row.reasoning
-    item.hostCostUSD = (item.hostCostUSD ?? 0) + row.hostCostUSD
+    if (row.records > row.hostCostMissing) item.hostCostUSD = (item.hostCostUSD ?? 0) + row.hostCostUSD
     item.hostCostMissing += row.hostCostMissing
     if (row.unknownCacheRecords > 0) cacheBroken.add(root)
     else {
       cacheReadKnown.set(root, (cacheReadKnown.get(root) ?? 0) + row.cacheRead)
-      cacheWriteKnown.set(root, (cacheWriteKnown.get(root) ?? 0) + row.cacheWrite)
+      cachePromptKnown.set(root, (cachePromptKnown.get(root) ?? 0) + row.input + row.cacheRead + row.cacheWrite)
     }
     if (row.hostSessionID !== root) {
       childTokens.set(root, (childTokens.get(root) ?? 0) + row.observedTokens)
       childHost.set(root, (childHost.get(root) ?? 0) + row.hostCostUSD)
     }
-    if (item.providerID === null && row.providerID !== null) {
-      item.providerID = row.providerID
-      item.modelID = row.modelID
-    }
-    const ids = messages.get(root) ?? new Set<string>()
-    ids.add(`archived:${row.hostSessionID}:${row.providerID ?? ""}:${row.modelID ?? ""}:${row.variant ?? ""}:${row.servedModel ?? ""}`)
-    messages.set(root, ids)
     usage.set(root, item)
   }
 
-  // Delivered turns count on the row of their root, including a turn-only child
-  // that never spent a token in range. A turn whose root has no row at all stays
-  // out rather than creating a row with no usage.
+  // Turn-only children are still members, but dispatches are not root prompts.
   const promptsByRoot = new Map<string, number>()
   for (const turn of turns) {
     if (!inRange(turn.deliveredAt, query)) continue
     const root = rootOf(turn.sessionID)
     if (!usage.has(root)) continue
-    promptsByRoot.set(root, (promptsByRoot.get(root) ?? 0) + 1)
-    if (turn.sessionID !== root) {
+    if (turn.sessionID === root && parentOf.get(root) == null && turn.parentSessionID === null) {
+      promptsByRoot.set(root, (promptsByRoot.get(root) ?? 0) + 1)
+    } else {
       const members = sessions.get(root) ?? new Set<string>()
       members.add(turn.sessionID)
       sessions.set(root, members)
@@ -1799,10 +1841,6 @@ function summarizeSessions(
     item.sessions = sessions.get(root)?.size ?? 1
     item.messages = messages.get(root)?.size ?? 0
     item.prompts = promptsByRoot.get(root) ?? 0
-    item.trackedTokens = 0
-    for (const id of sessions.get(root) ?? []) {
-      item.trackedTokens += trackedBySession.get(id) ?? 0
-    }
     // Name the agent that spent the most tokens in this root; ties keep the first.
     let topAgent: string | null = null
     let topTokens = -1
@@ -1813,6 +1851,7 @@ function summarizeSessions(
       }
     }
     item.agentID = topAgent
+    item.agentIDs = [...(agentTokens.get(root)?.keys() ?? [])].sort()
     item.window = windowOf.get(root) ?? null
     const limit = item.providerID && item.modelID
       ? catalog?.contextLimits.get(`${item.providerID}/${item.modelID}`)
@@ -1831,11 +1870,10 @@ function summarizeSessions(
     }
     item.cacheWriteAfterCompaction = afterCompaction
     item.cacheWriteOther = otherWrites
+    item.cacheWriteUnclassified = Math.max(0, item.cacheWrite - afterCompaction - otherWrites)
     const cacheKnown = !cacheBroken.has(root)
     item.cacheQualityComplete = cacheKnown
-    const read = cacheReadKnown.get(root) ?? 0
-    const write = cacheWriteKnown.get(root) ?? 0
-    item.cacheHitRate = cacheKnown ? ratio(read, read + write) : null
+    item.cacheHitRate = cacheKnown ? ratio(cacheReadKnown.get(root) ?? 0, cachePromptKnown.get(root) ?? 0) : null
     item.childTokenShare = item.unknownTokenRecords > 0 || childTokensBroken.has(root)
       ? null
       : ratio(childTokens.get(root) ?? 0, item.observedTokens)
@@ -1872,7 +1910,12 @@ function summarizeCompaction(
   let cacheRead = 0
   let cacheWrite = 0
   let reasoning = 0
+  let failedRecords = 0
   for (const record of records) {
+    if (record.sourceEvent === "session.compaction.failed") {
+      failedRecords += 1
+      continue
+    }
     const counts = record.counts
     const total = tokenValue(record)
     const known = total !== undefined && Number.isSafeInteger(observedTokens + total)
@@ -1918,9 +1961,7 @@ function summarizeCompaction(
     }
     if (item.lastObservedAt === null || record.completedAt >= item.lastObservedAt) {
       item.lastObservedAt = record.completedAt
-      item.lastInputTokens = counts && Number.isSafeInteger(counts.input + counts.cacheRead)
-        ? counts.input + counts.cacheRead
-        : null
+      item.lastInputTokens = contextInput(record)
     }
     groups.set(key, item)
   }
@@ -1942,7 +1983,8 @@ function summarizeCompaction(
     source: "session-compaction",
     includedInTotals: false,
     complete: false,
-    records: records.length,
+    records: records.length - failedRecords,
+    failedRecords,
     observedTokens,
     unknownTokenRecords,
     partialRecords,
@@ -1981,7 +2023,8 @@ function summarizeDirectUsage(
   let cacheWrite = 0
   let reasoning = 0
   for (const record of records) {
-    const total = record.counts.input + record.counts.output
+    const counts = record.counts
+    const total = counts.input + counts.output + counts.reasoning + counts.cacheRead + counts.cacheWrite
     const known = Number.isSafeInteger(total) && total >= 0 && Number.isSafeInteger(observedTokens + total)
     if (!known) unknownTokenRecords += 1
     else observedTokens += total
@@ -2030,7 +2073,7 @@ function summarizeDirectUsage(
       variant: slice.variant,
     }
     item.records = add(item.records, slice.records)
-    item.observedTokens = add(item.observedTokens, slice.observedTokens)
+    item.observedTokens = add(item.observedTokens, add(slice.observedTokens, extraClasses(slice)))
     item.unknownTokenRecords = add(item.unknownTokenRecords, slice.unknownTokenRecords)
     item.partialRecords = add(item.partialRecords, slice.partialRecords)
     item.unknownCacheRecords = add(item.unknownCacheRecords, slice.unknownCacheRecords)
@@ -2053,7 +2096,7 @@ function summarizeDirectUsage(
   let archivedPartial = 0
   for (const rollup of rollups) {
     archivedRecords = add(archivedRecords, rollup.records)
-    archivedTokens = add(archivedTokens, rollup.observedTokens)
+    archivedTokens = add(archivedTokens, add(rollup.observedTokens, extraClasses(rollup)))
     archivedUnknown = add(archivedUnknown, rollup.unknownTokenRecords)
     archivedPartial = add(archivedPartial, rollup.partialRecords)
     input = add(input, rollup.input)
@@ -2070,7 +2113,7 @@ function summarizeDirectUsage(
   }
   const items = [...groups.values()].map((item) => ({
     ...item,
-    cacheHitRate: item.unknownCacheRecords > 0 ? null : ratio(item.cacheRead, item.cacheRead + item.cacheWrite),
+    cacheHitRate: hitRate(item),
     apiCosts: finalizeApiCost(apiByGroup.get(JSON.stringify([item.pluginID, item.pluginName, item.providerID, item.modelID, item.variant])) ?? blankApiCostAggregate()),
   })).sort((a, b) =>
     b.observedTokens - a.observedTokens || a.pluginID.localeCompare(b.pluginID) || a.modelID.localeCompare(b.modelID))
@@ -2239,17 +2282,12 @@ export async function buildQuartermasterReport(
   // History is older than the raw window, so a since/until view leaves it out.
   // Only an unfiltered view is all-time.
   const allTime = query.since === undefined && query.until === undefined
-  // A ranged view discards history, so it reads raw records only.
+  // Lifetime ids are evidence for session ancestry even in a ranged view.
   const tokenRows = async () => {
-    if (!allTime) return {
-      records: await deps.tokenLedger.list({}),
-      rollups: [] as TokenRollup[],
-      lifetime: [] as TokenLifetime[],
-    }
     if (deps.tokenLedger.snapshot) return deps.tokenLedger.snapshot({})
     return {
       records: await deps.tokenLedger.list({}),
-      rollups: await (deps.tokenLedger.listRollups?.({}) ?? []),
+      rollups: allTime ? await (deps.tokenLedger.listRollups?.({}) ?? []) : [],
       lifetime: await (deps.tokenLedger.listLifetime?.({}) ?? []),
     }
   }
@@ -2287,8 +2325,8 @@ export async function buildQuartermasterReport(
   const timeline = versionTimeline(allTokens)
   // The ledger stores input+output (its budget definition). Re-base archived
   // rows onto the report definition from their stored category counts.
-  const legacyRollups = ledgerRows.rollups.map(reportRollup)
-  const lifetime = allTime ? ledgerRows.lifetime.filter((row) => !excluded(row.projectID)).map(reportSlice) : []
+  const legacyRollups = allTime ? ledgerRows.rollups.map(reportRollup) : []
+  const lifetime = ledgerRows.lifetime.filter((row) => !excluded(row.projectID)).map(reportSlice)
   const archivedUsage = lifetime.filter((row) => row.records > 0)
   const prices = catalog?.prices
   // A lifetime row is one combination. Presenting it as a day rollup with a
@@ -2324,10 +2362,12 @@ export async function buildQuartermasterReport(
   const archivedRecords = rollups.reduce((sum, rollup) => sum + rollup.records, 0)
   const archivedTokens = rollups.reduce((sum, rollup) => sum + rollup.observedTokens, 0)
   const archivedUnknown = rollups.reduce((sum, rollup) => sum + rollup.unknownTokenRecords, 0)
-  const tokens = allTokens.filter((record) => inRange(record.completedAt, query) && !excluded(record.hostProjectID))
-  const errors = allErrors.filter((record) => inRange(record.observedAt, query))
+  const includedTokens = allTokens.filter((record) => !excluded(record.hostProjectID))
+  const tokens = includedTokens.filter((record) => inRange(record.completedAt, query))
+  const errors = allErrors.filter((record) => record.projectID !== null && !excluded(record.projectID) && inRange(record.observedAt, query))
   const direct = directUsageRows.records.filter((record) => inRange(record.reportedAt, query) && !excluded(record.projectID))
-  const compaction = allCompaction.filter((record) => inRange(record.completedAt, query) && !excluded(record.projectID))
+  const includedCompaction = allCompaction.filter((record) => !excluded(record.projectID))
+  const compaction = includedCompaction.filter((record) => inRange(record.completedAt, query))
   // Nested by dimension so a row needs no serialized key; `dimensionItems`
   // keeps first-seen order for a stable sort.
   const dimensions = new Map<UsageDimension["dimension"], Map<string | null, UsageDimension>>()
@@ -2401,6 +2441,7 @@ export async function buildQuartermasterReport(
     observedTokens: number
     unknownTokenRecords: number
     sessions: Set<string>
+    archivedUnlinkedRecords: number
     lastObservedAt: number | null
     models: Map<string, ProjectModelUsage>
     apiCost: ApiCostAggregate
@@ -2409,7 +2450,7 @@ export async function buildQuartermasterReport(
     const id = bucketOf(projectID)
     const key = id ?? ""
     const item = projectGroups.get(key) ?? {
-      projectID: id, projectName: nameOf(id), records: 0, observedTokens: 0, unknownTokenRecords: 0, sessions: new Set<string>(), lastObservedAt: null, models: new Map<string, ProjectModelUsage>(), apiCost: blankApiCostAggregate(),
+      projectID: id, projectName: nameOf(id), records: 0, observedTokens: 0, unknownTokenRecords: 0, sessions: new Set<string>(), archivedUnlinkedRecords: 0, lastObservedAt: null, models: new Map<string, ProjectModelUsage>(), apiCost: blankApiCostAggregate(),
     }
     projectGroups.set(key, item)
     return item
@@ -2469,7 +2510,7 @@ export async function buildQuartermasterReport(
       addModelVersionPerformance(timing.providerID, timing.modelID, sameModel ? version.servedModel : null, timing.histogram)
     }
   }
-  for (const row of lifetime) {
+  for (const row of allTime ? lifetime : []) {
     if (row.performance && row.providerID && row.modelID) {
       addModelPerformance(row.providerID, row.modelID, row.performance)
       // A row with no records only carries timing: its version is never assumed.
@@ -2490,11 +2531,16 @@ export async function buildQuartermasterReport(
     const providerCost = providerApi.get(providerKey) ?? blankApiCostAggregate()
     addSliceApiCost(providerCost, slice)
     providerApi.set(providerKey, providerCost)
-    for (const [dimension, target] of targets) absorbDimension(place(dimension, target), (total) => absorbSlice(total, slice))
+    for (const [dimension, target] of targets) {
+      const item = place(dimension, target)
+      absorbDimension(item, (total) => absorbSlice(total, slice))
+      item.archivedExcludedRecords = (item.archivedExcludedRecords ?? 0) + slice.records
+    }
     const version = reportedVersion(slice.providerID, slice.modelID, slice.servedModel)
     const versionRow = placeModelVersion(slice.providerID, slice.modelID, version.servedModel)
     if (version.assumed) versionRow.assumedVersionRecords += slice.records
     absorbDimension(versionRow, (total) => absorbSlice(total, slice))
+    versionRow.archivedExcludedRecords = (versionRow.archivedExcludedRecords ?? 0) + slice.records
   }
   inputTokens = addNumbers(inputTokens, archivedSplit.input)
   outputTokens = addNumbers(outputTokens, archivedSplit.output)
@@ -2650,8 +2696,10 @@ export async function buildQuartermasterReport(
     archivedRecords: allTime ? archived.records : 0,
     legacyUnknownRecords,
   } : undefined
-  const modelTurnCosts = summarizeModelTurnCosts(turns, query)
-  const modelVersionTurnCosts = summarizeModelVersionTurnCosts(turns, query, timeline)
+  const parentOf = sessionParents(includedTokens, archivedUsage, turns)
+  const rootTurns = turns.filter((turn) => parentOf.get(turn.sessionID) == null)
+  const modelTurnCosts = summarizeModelTurnCosts(rootTurns, query)
+  const modelVersionTurnCosts = summarizeModelVersionTurnCosts(rootTurns, query, timeline)
   for (const item of dimensionItems) {
     item.cacheHitRate = hitRate(item)
     // Component costs for a model row, so the page can price each part of the split.
@@ -2697,25 +2745,44 @@ export async function buildQuartermasterReport(
     for (const slice of rollup.slices) {
       addSliceApiCost(item.apiCost, slice)
       projectModel(item, slice.providerID, slice.modelID, slice.records, slice.observedTokens)
+      if ("hostSessionID" in slice && typeof slice.hostSessionID === "string") item.sessions.add(slice.hostSessionID)
+      else item.archivedUnlinkedRecords += slice.records
     }
     // Records counted before slices existed keep their unknown coverage on the
     // project aggregate instead of vanishing behind the priced slices.
     const covered = rollup.slices.reduce((sum, slice) => sum + slice.records, 0)
     const residual = Math.max(0, rollup.records - covered)
-    if (residual > 0) item.apiCost.legacy = addNumbers(item.apiCost.legacy, residual)
+    if (residual > 0) {
+      item.apiCost.legacy = addNumbers(item.apiCost.legacy, residual)
+      item.archivedUnlinkedRecords += residual
+    }
   }
   const projectApiTotal = blankApiCostAggregate()
   for (const item of projectGroups.values()) combineApiCost(projectApiTotal, item.apiCost)
   const projects = [...projectGroups.values()]
-    .map(({ sessions: seen, models, apiCost, ...item }) => ({
+    .map(({ sessions: seen, models, apiCost, archivedUnlinkedRecords, ...item }) => ({
       ...item,
       sessions: seen.size,
+      ...(archivedUnlinkedRecords > 0 ? { archivedUnlinkedRecords } : {}),
       models: [...models.values()].sort((a, b) => b.observedTokens - a.observedTokens).slice(0, 50),
       modelCount: models.size,
       apiCosts: finalizeApiCost(apiCost),
     }))
     .sort((a, b) => b.observedTokens - a.observedTokens)
   const servedModels = summarizeServedModels(tokens, rollups, timeline)
+  const costs = estimateTokenCosts(tokens, deps.tokenRates, prices, { fallbackPrices: catalog?.quotaPrices })
+  const archivedHostRecords = archivedSplit.records - archivedSplit.hostCostMissing
+  const hostAmount = (costs.hostReported.amount ?? 0) + (archivedSplit.hostCostUSD ?? 0)
+  const combineHost = archivedHostRecords > 0 && Number.isFinite(hostAmount)
+  if (combineHost) {
+    costs.hostReported.amount = hostAmount
+    costs.hostReported.records += archivedHostRecords
+  }
+  costs.hostReported.missingRecords += legacyUnsplit + archivedSplit.hostCostMissing + (combineHost ? 0 : Math.max(0, archivedHostRecords))
+  const budgetRows = deps.budgets?.length
+    ? await deps.tokenLedger.list({ projectID: deps.projectID, includeUnknownProject: true }, { fresh: true })
+    : []
+  const archivedUnlinkedRecords = projects.reduce((sum, item) => sum + (item.archivedUnlinkedRecords ?? 0), 0)
   return {
     apiVersion: 1,
     status: "ok",
@@ -2734,14 +2801,17 @@ export async function buildQuartermasterReport(
       reasoning: reasoningTokens,
       unknownCacheRecords,
       cacheQualityComplete,
-      cacheHitRate: cacheQualityComplete ? ratio(cacheReadTokens, cacheReadTokens + cacheWriteTokens) : null,
+      cacheHitRate: cacheQualityComplete ? cacheShare(inputTokens, cacheReadTokens, cacheWriteTokens) : null,
       complete: false,
     },
     range: { since: query.since ?? null, until: query.until ?? null, budgets: "all-history" },
     // Full history, not the page range: an earlier compaction or write still
     // decides which later write is the cache rebuild. The summary counts only
     // steps inside the range.
-    sessions: summarizeSessions(allTokens.filter((record) => !excluded(record.hostProjectID)), query, catalog, allWindows, allCompaction, archivedUsage, bucketOf, turns),
+    sessions: {
+      ...summarizeSessions(includedTokens, query, catalog, parentOf, allWindows, includedCompaction, allTime ? archivedUsage : [], bucketOf, turns),
+      ...(archivedUnlinkedRecords > 0 ? { archivedUnlinkedRecords } : {}),
+    },
     projects: { complete: false, total: projects.length, apiCosts: finalizeApiCost(projectApiTotal), items: projects },
     dimensions: {
       total: items.length,
@@ -2755,11 +2825,11 @@ export async function buildQuartermasterReport(
       : { pluginAttribution: summarizePluginUsage(deps.projectID, tokens, allClaims, query, rollups) }),
     compaction: summarizeCompaction(compaction, query, catalog),
     directUsage: summarizeDirectUsage(direct, directRollups, query),
-    agentAttribution: summarizeAgentUsage(tokens, query, rollups, turns, allTokens.filter((record) => !excluded(record.hostProjectID))),
+    agentAttribution: summarizeAgentUsage(tokens, query, rollups, turns, includedTokens, archivedUsage),
     ...(query.compact ? {} as Pick<QuartermasterReport, "planAttribution">
       : { planAttribution: summarizePlanUsage(deps.plans, tokens, query, rollups) }),
-    budgets: evaluateTokenBudgets(deps.budgets, allTokens, now, deps.projectID, { rates: deps.tokenRates, prices }),
-    costs: estimateTokenCosts(tokens, deps.tokenRates, prices, { fallbackPrices: catalog?.quotaPrices }),
+    budgets: evaluateTokenBudgets(deps.budgets, budgetRows, now, deps.projectID, { rates: deps.tokenRates, prices }),
+    costs: { ...costs, ...(archivedRecords > 0 ? { archivedExcludedRecords: archivedRecords } : {}) },
     ...(apiEquivalent === undefined ? {} : { apiEquivalent }),
     ...(servedModels === undefined ? {} : { servedModels }),
     errors: summarizeErrors(errors),
@@ -2772,6 +2842,8 @@ export async function buildQuartermasterReport(
       records: archivedRecords,
       observedTokens: archivedTokens,
       unknownTokenRecords: archivedUnknown,
+      unsplitRecords: legacyUnsplit,
+      unsplitObservedTokens: Math.max(0, archivedTokens - archivedSplit.observedTokens),
       partialRecords: archivedSplit.partialRecords,
       input: archivedSplit.input,
       output: archivedSplit.output,
@@ -2781,10 +2853,10 @@ export async function buildQuartermasterReport(
       unknownCacheRecords: archivedSplit.unknownCacheRecords,
       cacheQualityComplete: archivedSplit.unknownCacheRecords === 0 && legacyUnsplit === 0,
       cacheHitRate: archivedSplit.unknownCacheRecords === 0 && legacyUnsplit === 0
-        ? ratio(archivedSplit.cacheRead, archivedSplit.cacheRead + archivedSplit.cacheWrite)
+        ? cacheShare(archivedSplit.input, archivedSplit.cacheRead, archivedSplit.cacheWrite)
         : null,
       hostCostUSD: archivedSplit.hostCostUSD,
-      hostCostMissing: archivedSplit.hostCostMissing,
+      hostCostMissing: archivedSplit.hostCostMissing + legacyUnsplit,
     },
     refresh: refreshed ? "reread" : "not-requested",
   }

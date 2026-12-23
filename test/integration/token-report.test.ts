@@ -104,7 +104,7 @@ test("synthetic host-event replay reconciles to the active-project RPC report", 
   assert.deepEqual(report.planAttribution.dimensions.items, [{
     plan: "p", evidence: "exact-model-reference", records: 1, observedTokens: 2, unknownTokenRecords: 0,
     partialRecords: 0, input: 1, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0,
-    unknownCacheRecords: 0, hostCostUSD: null, hostCostMissing: 1, cacheHitRate: null,
+    unknownCacheRecords: 0, hostCostUSD: null, hostCostMissing: 1, cacheHitRate: 0,
   }])
   assert.equal(report.errors.total, 2)
   assert.equal(report.errors.byClassification["rate-limit"].latestObservedAt, 1500)

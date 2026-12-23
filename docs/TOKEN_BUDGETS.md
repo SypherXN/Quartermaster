@@ -32,7 +32,10 @@ is accepted as a request but does not enable enforcement.
 
 `project` applies to the current host project and takes no `target`. `provider`,
 `model`, and `plugin` require a target; model targets use
-`providerID/modelID`.
+`providerID/modelID`. Provider and model budgets also count only the current
+host project's rows, not spend elsewhere on the same provider or model.
+Settings uses that same scope and the configured budget window, independently
+of the dashboard's telemetry range and project exclusions.
 
 Configure multiple budgets as separate entries. They are evaluated
 independently, not added together, even when their windows or dimensions
@@ -44,15 +47,15 @@ The evaluator uses the rolling interval `[now - windowMs, now]` or the current
 timezone-aware calendar period, including its start boundary. Its
 `observedTokens` is a lower bound calculated as `input + output`; reasoning and
 cache read/write counts are deliberately not added. This differs from the usage
-report's `observedTokens`, which sums all five token classes. A known row counts only when its dimension matches
-exactly. Rows that could belong to the budget but lack required attribution,
-or have missing counts, increment `unknownRecords` instead of being guessed
-into or out of the total.
+report's `observedTokens`, which sums all five token classes. A row contributes
+to the subtotal only if its dimension matches exactly and its host project is
+the active project. Rows known to belong to other projects are excluded. A row
+that could match but has no resolved project (`null`), lacks other required
+attribution, or has missing counts increments `unknownRecords`.
 
 The collector records a step's host project and, when the step's start event or
-its assistant message names one, its provider and model. Project, provider and
-model budgets count those records; records without the needed attribution stay
-unknown. There is no verified plugin ownership: stored self-reported plugin
+its assistant message names one, its provider and model.
+There is no verified plugin ownership: stored self-reported plugin
 claims are for reporting only and never count toward budgets. The live event
 stream has no replay/completeness watermark, so readings always report
 `complete: false`.
@@ -85,10 +88,11 @@ A `strict` budget reports `cannot-guarantee-hard-cap` instead of claiming
 enforcement. The event stream has no trustworthy request bound or complete
 replay watermark, and concurrent assignments cannot reserve future token
 usage atomically. Unknown or late-arriving usage can therefore make the
-observed total incomplete. New telemetry may refresh warnings for subsequent
-assignments, but cannot affect an active session or retroactively guarantee a
-cap. Consumer-plugin requests are outside this Quartermaster-owned warning
-boundary.
+observed total incomplete. New telemetry reloads agent assignments when a
+budget's warning code appears or clears, not on every change in a standing
+warning's totals. This cannot affect an active session or retroactively
+guarantee a cap. Consumer-plugin requests are outside this Quartermaster-owned
+warning boundary.
 
 Project budgets need the host session lookup to supply a project ID. A model
 budget counts only records that name that exact provider and model:

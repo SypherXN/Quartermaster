@@ -226,7 +226,7 @@ test("apiCosts render: recorded-price wording, host cost untouched, malformed ro
 
 test("static wiring and quota spacing preserved", async () => {
   const page = await readPage()
-  assert.match(page, /\['Steps','num'],\['Tokens','num'],\['Share','num'],\['Cache hit','num'],\['Host cost','num'],\['API equiv\.','num']/)
+  assert.match(page, /\['Steps','num'],\['Tokens','num'],\['Share','num'],\['Cache hit','num',CACHE_HIT_TITLE],\['Host cost','num'],\['API equiv\.','num']/)
   assert.match(page, /mount\('#models-table',h\('div',\{class:'ledger-wrap'\}/)
   assert.match(page, /API equivalent prices each recorded step at the API price recorded for it/)
   assert.match(page, /no historical backfill/)

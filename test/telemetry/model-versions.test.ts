@@ -148,7 +148,7 @@ test("modelVersions splits a claude-agent alias by served model without changing
   assert.equal(v55.records, 1)
   assert.equal(v55.observedTokens, 200)
   assert.equal(v55.hostCostUSD, 0.25)
-  assert.equal(v55.cacheHitRate, null)
+  assert.equal(v55.cacheHitRate, 0)
 
   const unknown = rowOf(page, "claude-agent", "sonnet", null)!
   assert.equal(unknown.records, 1)
@@ -190,7 +190,7 @@ test("modelVersions splits a claude-agent alias by served model without changing
   // Frozen API costs use each step's recorded snapshot, split per version.
   assert.equal(v56.apiCosts?.pricedRecords, 1)
   assert.equal(v56.apiCosts?.unpricedRecords, 1)
-  assert.ok(Math.abs((v56.apiCosts?.total ?? 0) - 0.00107475) < 1e-12)
+  assert.ok(Math.abs((v56.apiCosts?.total ?? 0) - 0.00122475) < 1e-12)
   assert.equal(v55.apiCosts?.pricedRecords, 1)
   assert.ok(Math.abs((v55.apiCosts?.total ?? 0) - 0.0004) < 1e-12)
   assert.deepEqual(unknown.apiCosts, {
@@ -199,7 +199,7 @@ test("modelVersions splits a claude-agent alias by served model without changing
   })
   assert.equal(alias.apiCosts?.pricedRecords, 2)
   assert.equal(alias.apiCosts?.unpricedRecords, 2)
-  assert.ok(Math.abs((alias.apiCosts?.total ?? 0) - 0.00147475) < 1e-12)
+  assert.ok(Math.abs((alias.apiCosts?.total ?? 0) - 0.00162475) < 1e-12)
   for (const key of ["input", "output", "cacheRead", "cacheWrite", "total", "pricedRecords", "unpricedRecords"] as const) {
     assert.ok(Math.abs(rows.reduce((sum, item) => sum + (item.apiCosts?.[key] ?? 0), 0) - (alias.apiCosts![key] as number)) < 1e-12, `apiCosts.${key}`)
   }

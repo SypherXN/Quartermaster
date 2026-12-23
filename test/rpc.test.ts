@@ -815,7 +815,7 @@ test("a compact report omits only the dashboard-stripped sections and is memoise
   assert.equal(await client.report({ compact: false }), full)
   assert.equal(snapshots, 2)
   await client.report({ since: 1 })
-  assert.equal(snapshots, 2, "a ranged report reads raw records only")
+  assert.equal(snapshots, 3, "a ranged report reads a coherent snapshot for session ancestry")
   await assert.rejects(client.report({ compact: "yes" }), (error: Error & { code?: string }) => error.code === "invalid_input")
 })
 

@@ -250,6 +250,18 @@ function replacesSource(previous: UsageSource | undefined, source: UsageSource):
   return !previous || at > before || (at === before && (!source.stale || previous.stale))
 }
 
+// Real sign-outs carry an error such as "credential not found", so the error is not tested.
+const isClocklessSignOut = (source: UsageSource) => !source.authenticated && source.checkedAt === null
+
+// Sign-out has no quota observation clock. Order it by the enclosing snapshot
+// without turning a failed poll into a sign-out or letting a replay undo one.
+function clocklessSignOutReplacement(
+  previous: UsageSource, source: UsageSource, before: number, at: number,
+): boolean | undefined {
+  if (isClocklessSignOut(source)) return at >= Math.max(before, previous.checkedAt ?? -Infinity)
+  if (isClocklessSignOut(previous)) return source.checkedAt !== null && source.checkedAt > before
+}
+
 /**
  * Reads the usage snapshot, then asks the plugin to poll providers when a
  * configured source came back stale. A slow or failing poll degrades to the
@@ -274,7 +286,8 @@ async function readPluginUsage(
   const merged = { ...cached.snapshot.sources }
   for (const [id, source] of Object.entries(refreshed.snapshot.sources)) {
     const previous = merged[id as UsageSourceID]
-    if (replacesSource(previous, source)) {
+    const signOut = previous && clocklessSignOutReplacement(previous, source, cached.snapshot.updatedAt, refreshed.snapshot.updatedAt)
+    if (signOut ?? replacesSource(previous, source)) {
       merged[id as UsageSourceID] = source
     }
   }
@@ -285,6 +298,39 @@ async function readPluginUsage(
       sources: merged,
     },
   }
+}
+
+/**
+ * Keep each source's observation clock monotonic without extending its freshness.
+ * A failed read is not new evidence; a current sign-out still replaces the source.
+ */
+export function retainUsage(previous: UsageReadResult | undefined, next: UsageReadResult, now = Date.now()): UsageReadResult {
+  if (previous?.status !== "ok") return next
+  const aged = Object.fromEntries(Object.entries(previous.snapshot.sources).map(([id, source]) => {
+    const fresh = !source.stale && source.checkedAt !== null &&
+      now >= source.checkedAt && now - source.checkedAt <= USAGE_STALE_AFTER_MS
+    return [id, fresh ? source : { ...source, stale: true, availability: "unknown" as const }]
+  })) as UsageSnapshot["sources"]
+  if (next.status !== "ok") {
+    // A reply that cannot be understood is surfaced, not papered over.
+    if (next.reason !== "timeout" && next.reason !== "rpc-error") return next
+    return Object.values(aged).some((source) => !source.stale)
+      ? { status: "ok", snapshot: { ...previous.snapshot, sources: aged } }
+      : next
+  }
+  const sources = { ...next.snapshot.sources }
+  for (const [id, source] of Object.entries(next.snapshot.sources)) {
+    const kept = aged[id as UsageSourceID]
+    if (!kept || (kept.checkedAt !== null && kept.checkedAt > now)) continue
+    const at = source.checkedAt ?? -Infinity
+    const before = kept.checkedAt ?? -Infinity
+    const replacesObservation = at > before || (at === before && (!source.authenticated || !source.stale || kept.stale))
+    const signOut = clocklessSignOutReplacement(kept, source, previous.snapshot.updatedAt, next.snapshot.updatedAt)
+    if (!(signOut ?? replacesObservation)) {
+      sources[id as UsageSourceID] = kept
+    }
+  }
+  return { status: "ok", snapshot: { updatedAt: Math.max(previous.snapshot.updatedAt, next.snapshot.updatedAt), sources } }
 }
 
 /** Plugin-only entry point; callers without config keep the original signature. */

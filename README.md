@@ -445,7 +445,10 @@ forecast generated with that reading. Cached timestamps are not new readings;
 later forecasts do not replace older ones. Unknown resets stay unknown, and a
 moving rolling-window deadline alone is not counted as a new cycle. An observed
 boundary also freezes one closed-window row with the last valid estimate and its
-observation clock; that row is never rewritten.
+observation clock; that row is never rewritten. Its `lastPercent` is the last
+reading before the boundary, which can be hours old; `unobservedMs` on a queried
+row is the upper bound of the time that reading does not cover. A failed provider
+poll keeps the recent forecast trend; a sign-out drops it.
 
 Raw readings and forecasts remain individually available for 90 days. Older
 points fold into a cumulative summary per source and window: observation and
@@ -570,9 +573,11 @@ The plugin makes one plain `GET` to that URL (5-second timeout, 10 MB cap, no
 headers, query, or project, usage, or account data), caches the result for 6
 hours, keeps the last good copy for up to 7 days if it fails, and retries a
 failure no more than every 10 minutes. It never delays startup or routing: the
-first valuation uses the fallback until the fetch lands. Set
-`"fetchApiPrices": false` to disable the request entirely. Context tiers and
-cache rates apply; cache-write durations cannot be distinguished, so these remain
+first valuation uses the fallback until the fetch lands. Saving the price on a
+Usage record is the exception, because that price is kept for good: the save
+waits for a due fetch (at most 5 seconds) and uses the fallback only if it
+fails. Set `"fetchApiPrices": false` to disable the request entirely. Context
+tiers and cache rates apply; cache-write durations cannot be distinguished, so these remain
 approximate equivalents. These values are not provider bills or published
 allowance budgets. Overlapping windows include the same work: do not
 sum them.
@@ -592,7 +597,14 @@ token buffer is never backfilled after a restart.
 A window closes when a fresh observation shows a percentage drop or crosses the
 previously reported reset deadline; the exact end falls between the two
 observations and is not invented. Reaching 100% or being rate-limited alone does
-not close it. At the close the ledger is summed for the window's measured spend,
+not close it. Readers of one account can disagree for minutes, so a drop from a
+reset deadline that did not move forward by more than an hour closes only on a
+second low reading at least 10 minutes after the first. Only a reading that is
+less than 2 points below the last recorded one cancels that wait; a crossed
+deadline, or one more than an hour later, closes the window at once. A reading
+from a cycle with an earlier deadline is ignored while the newer one is being
+read. Stored closes that are recognisably such repeats stay stored but are not
+listed. At the close the ledger is summed for the window's measured spend,
 and the last valid pre-boundary projection is saved with its original
 observation clock. A window without a projection is saved as unavailable with its
 reason, never as zero and never with the subtotal or a maxed snapshot. Saving

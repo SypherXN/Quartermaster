@@ -442,8 +442,19 @@ export interface TokenLedgerQuery {
   limit?: number
 }
 
+type TokenLedgerListQuery = TokenLedgerQuery & {
+  /** With projectID, also include rows whose project is unresolved (null). */
+  includeUnknownProject?: boolean
+}
+
 function keyFor(id: string) {
   return `${PREFIX}${encodeURIComponent(id)}`
+}
+
+function inProjectQuery(record: TokenTelemetryRecord, query: TokenLedgerListQuery): boolean {
+  return query.projectID === undefined ||
+    record.hostProjectID === query.projectID ||
+    (query.includeUnknownProject === true && record.hostProjectID === null)
 }
 
 function asRecord(value: unknown): TokenTelemetryRecord | undefined {
@@ -492,9 +503,12 @@ function asRecord(value: unknown): TokenTelemetryRecord | undefined {
     hostProjectID: record.hostProjectID!,
     parentSessionID: record.parentSessionID!,
     hostAgentID,
+    ...(record.projectFallback === true ? { projectFallback: true } : {}),
+    ...(record.agentFallback === true ? { agentFallback: true } : {}),
     providerID: record.providerID!,
     modelID: record.modelID!,
     variant: record.variant!,
+    ...(record.modelFallback === true ? { modelFallback: true } : {}),
     ...(asServedModel(record.servedModel) === undefined ? {} : { servedModel: asServedModel(record.servedModel) }),
     completedAt: record.completedAt,
     counts: counts === null ? null : {
@@ -766,10 +780,24 @@ export class TokenLedger {
         let apiPrice: ApiPriceSnapshot | undefined
         let performance: TokenTelemetryRecord["performance"]
         let servedModel = record.servedModel
+        let modelFallback = record.modelFallback
         let identity = { providerID: record.providerID, modelID: record.modelID, variant: record.variant }
+        let attribution = {
+          hostProjectID: record.hostProjectID, parentSessionID: record.parentSessionID, hostAgentID: record.hostAgentID,
+          projectFallback: record.projectFallback, agentFallback: record.agentFallback,
+        }
         if (existingValue !== undefined) {
           const existing = asRecord(existingValue)
           if (!existing) throw new Error("Malformed token record")
+          if (existing.hostProjectID !== null && (record.hostProjectID === null || record.projectFallback)) {
+            attribution.hostProjectID = existing.hostProjectID
+            attribution.projectFallback = existing.projectFallback
+          }
+          if (existing.hostAgentID !== null && (record.agentFallback || (record.hostAgentID === null && !existing.agentFallback))) {
+            attribution.hostAgentID = existing.hostAgentID
+            attribution.agentFallback = existing.agentFallback
+          }
+          attribution.parentSessionID ??= existing.parentSessionID
           // The frozen table is model-specific. A replay that corrects the model
           // must re-price (or store no snapshot, i.e. unpriced) rather than bill
           // the corrected model at the old model's rate. A same-model revision
@@ -779,8 +807,10 @@ export class TokenLedger {
           const bareFallback = record.servedModel === undefined && record.performance === undefined &&
             (record.providerID === null || (record.providerID === existing.providerID &&
               record.modelID === existing.modelID && record.variant === null && existing.variant !== null))
-          if (bareFallback && (existing.servedModel !== undefined || existing.performance !== undefined)) {
+          if ((modelFallback && !existing.modelFallback && existing.providerID !== null) ||
+            (bareFallback && (existing.servedModel !== undefined || existing.performance !== undefined))) {
             identity = { providerID: existing.providerID, modelID: existing.modelID, variant: existing.variant }
+            modelFallback = existing.modelFallback
           }
           const correctedModel = existing.providerID !== identity.providerID ||
             existing.modelID !== identity.modelID || existing.variant !== identity.variant
@@ -803,11 +833,16 @@ export class TokenLedger {
           apiPrice = supplied ?? await this.captureApiPrice(record)
           performance = record.performance
         }
-        const { apiPrice: _incoming, performance: _timing, servedModel: _served, ...plain } = record
+        const { apiPrice: _incoming, performance: _timing, servedModel: _served, projectFallback: _project, agentFallback: _agent, modelFallback: _model, ...plain } = record
+        const { projectFallback, agentFallback, ...resolved } = attribution
         try {
           await this.storage.set(key, {
             ...plain,
             ...identity,
+            ...resolved,
+            ...(projectFallback ? { projectFallback } : {}),
+            ...(agentFallback ? { agentFallback } : {}),
+            ...(modelFallback ? { modelFallback } : {}),
             ...(servedModel === undefined ? {} : { servedModel }),
             ...(apiPrice === undefined ? {} : { apiPrice }),
             ...(performance === undefined ? {} : { performance }),
@@ -832,12 +867,12 @@ export class TokenLedger {
   }
 
   /**
-   * Raw records, newest `limit`, optionally for one project. `fresh` reads the
-   * store directly without using or filling the in-memory rows: configured
+   * Raw records, newest `limit`, optionally for one project and unresolved-
+   * project rows. `fresh` bypasses the in-memory rows: configured
    * budget checks use it, so a write with no change marker is seen at once.
    * Recovery and a due retention pass still run, and share the fresh scan.
    */
-  async list(query: TokenLedgerQuery = {}, options: { fresh?: boolean } = {}): Promise<ReadonlyTokenRecord[]> {
+  async list(query: TokenLedgerListQuery = {}, options: { fresh?: boolean } = {}): Promise<ReadonlyTokenRecord[]> {
     const limit = Math.max(1, Math.floor(query.limit ?? Infinity))
     return this.serialize(async () => {
       await this.recoverOwnJournals()
@@ -1297,14 +1332,14 @@ export class TokenLedger {
     return withRawRows(this.storage, this.now(), source, use)
   }
 
-  private pickRaw(rows: readonly TokenTelemetryRecord[], query: TokenLedgerQuery, limit: number): ReadonlyTokenRecord[] {
+  private pickRaw(rows: readonly TokenTelemetryRecord[], query: TokenLedgerListQuery, limit: number): ReadonlyTokenRecord[] {
     // `slice` copies, so the caller gets an array no later write can move.
     return (query.projectID === undefined ? rows
-      : rows.filter((record) => record.hostProjectID === (query.projectID ?? null)))
+      : rows.filter((record) => inProjectQuery(record, query)))
       .slice(-limit)
   }
 
-  private readRaw(query: TokenLedgerQuery = {}, limit = Infinity): Promise<ReadonlyTokenRecord[]> {
+  private readRaw(query: TokenLedgerListQuery = {}, limit = Infinity): Promise<ReadonlyTokenRecord[]> {
     return this.withRows((rows) => this.pickRaw(rows, query, limit), true)
   }
 
@@ -1314,11 +1349,11 @@ export class TokenLedger {
 
   // A fresh read for budgets: one storage scan that also carries a due
   // retention pass, never served from or published to the in-memory rows.
-  private async readFreshRaw(query: TokenLedgerQuery, limit: number): Promise<ReadonlyTokenRecord[]> {
+  private async readFreshRaw(query: TokenLedgerListQuery, limit: number): Promise<ReadonlyTokenRecord[]> {
     const entries = await this.entriesWithMaintenance()
     return [...entries.rows.values()]
+      .filter((record) => inProjectQuery(record, query))
       .sort(compareRawRecords)
-      .filter((record) => query.projectID === undefined || record.hostProjectID === (query.projectID ?? null))
       .slice(-limit)
   }
 

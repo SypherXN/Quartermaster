@@ -110,7 +110,8 @@ test("providers tab: per-provider API column beside Host cost; whole-ledger stat
   const stats = h.text("#providers-stats")
   assert.match(stats, /API equivalent/)
   assert.match(stats, /≈ 9\.99 USD/, "stat is the backend whole-ledger total, not a row sum")
-  assert.match(stats, /Whole ledger · recorded API prices incl\. unattributed · not a bill/)
+  assert.match(stats, /Host steps incl\. unattributed · excludes plugin calls · all history · not a bill/)
+  assert.doesNotMatch(stats, /whole ledger/i)
 })
 
 test("agents tab: rows and unattributed row carry apiCosts; stat is agentAttribution.apiCosts, not a row sum", async () => {
@@ -126,7 +127,7 @@ test("agents tab: rows and unattributed row carry apiCosts; stat is agentAttribu
   assert.doesNotMatch(agentHeaders[5]?.attributes.title ?? "", /measured zero/i, "parent agent Tok/turn renders — for 0 tracked tokens and must not claim measured zero")
   const stats = h.text("#agents-stats")
   assert.match(stats, /≈ 1\.30 USD/, "stat is the backend section aggregate (rows incl. unattributed sum to 0.75)")
-  assert.match(stats, /All agents incl\. unattributed · recorded API prices · not a bill/)
+  assert.match(stats, /Host steps incl\. unattributed · excludes plugin calls · all history · not a bill/)
   assert.doesNotMatch(stats, /9\.99/, "agents no longer reuse the whole-ledger apiEquivalent total")
 })
 
@@ -189,7 +190,7 @@ test("projects tab: per-project api cost with coverage; stat is projects.apiCost
   const stats = h.text("#projects-stats")
   assert.match(stats, /API equivalent/)
   assert.match(stats, /≈ 12\.00 USD/, "stat is projects.apiCosts, not the visible-row sum of 3.00")
-  assert.match(stats, /Host usage only · 5 of 6 steps priced at recorded API prices · not a bill/)
+  assert.match(stats, /Host steps incl\. unattributed · excludes plugin calls · all history · 5 of 6 steps priced · not a bill/)
   assert.match(text, /host-usage recorded-price subtotal/, "footnote names the total instead of denying one")
   assert.doesNotMatch(text, /sits on the Models measures table/)
 })
@@ -208,7 +209,7 @@ test("session details show turns and a Tok/turn ratio from tracked tokens only",
   `)
   const [head, body] = block.children[1].children
   assert.deepEqual(head.children[0].children.map(textOf),
-    ["Session", "Messages", "Turns", "Tokens", "Tok/turn", "Cache hit", "Context", "Child tokens", "Cache write", "Last seen"])
+    ["Session", "Messages", "Turns (root)", "Tokens", "Tok/turn (root)", "Cache hit", "Context", "Child tokens", "Cache write", "Last seen"])
   const sessionTurnsTitle = head.children[0].children[2].attributes.title ?? ""
   const sessionRatioTitle = head.children[0].children[4].attributes.title ?? ""
   assert.match(sessionTurnsTitle, /retained live-delivered user prompts.*90 days \/ 10k per project.*unknown-agent deliveries on shown sessions.*pre-tracking and unobserved deliveries are excluded/i, "session Turns header explains retained deliveries and includes unknown-agent turns")
@@ -268,7 +269,7 @@ test("missing projects/agentAttribution section aggregates render — while rows
   const projStats = h.text("#projects-stats")
   assert.match(projStats, /API equivalent/)
   assert.match(projStats, /—/, "no projects.apiCosts → unknown, never 0.00")
-  assert.match(projStats, /recorded API prices not reported for this range/)
+  assert.match(projStats, /recorded API prices not reported/)
   assert.match(h.text("#projects-table"), /10/, "ordinary project rows survive")
   const agentStats = h.text("#agents-stats")
   assert.match(agentStats, /API equivalent/)
@@ -308,7 +309,7 @@ test("agents range with only unattributed usage still renders its row and the AP
   assert.match(text, /No named agents in this range/, "foot explains there were no named rows")
   const stats = h.text("#agents-stats")
   assert.match(stats, /≈ 0\.40 USD/, "API stat renders from agentAttribution.apiCosts")
-  assert.match(stats, /All agents incl\. unattributed · recorded API prices · not a bill/)
+  assert.match(stats, /Host steps incl\. unattributed · excludes plugin calls · all history · not a bill/)
 })
 
 test("Models cost summary keeps currencies separate and compares matching totals only", async () => {
@@ -326,7 +327,7 @@ test("Models cost summary keeps currencies separate and compares matching totals
   assert.match(mixed, /Estimate minus host —/)
   assert.match(mixed, /Steps with unpriced cache usage\s+2/)
   assert.match(renderCosts([eur]), /Estimate minus host —/)
-  assert.match(renderCosts([usd]), /Estimate minus host 5\.00 USD/)
+  assert.match(renderCosts([usd]), /Estimate minus host —/, "an unpriced step means the totals cover different steps")
   assert.match(renderCosts([{ ...usd, estimatedAmount: 0 }]), /Estimated total 0\.00 USD/)
   assert.match(renderCosts([]), /Estimated total —/)
 })
@@ -415,9 +416,9 @@ test("Models table shows observed avg API cost per completed turn with range, co
   ] } })}; expandedModels.add("p/full"); paintModels()`)
   const tree = collect(h.nodes.get("#models-table"))
   const headers = tree.filter(n => n.attributes?.scope === "col").map(textOf)
-  assert.deepEqual(headers.slice(6, 9), ["API equiv.", "Avg API / turn", "Median effective output tok/s"])
-  const header = tree.find(n => n.attributes?.scope === "col" && textOf(n) === "Avg API / turn")
-  assert.match(header.attributes.title, /completed turn.*observed.*frozen.*Not billed.*not based on step counts/i)
+  assert.deepEqual(headers.slice(6, 9), ["API equiv.", "Avg API / root turn", "Median effective output tok/s"])
+  const header = tree.find(n => n.attributes?.scope === "col" && textOf(n) === "Avg API / root turn")
+  assert.match(header.attributes.title, /completed root turn.*root steps only.*excluding spawned subagent spend.*observed.*frozen.*Not billed.*not based on step counts/i)
   const rows = Object.fromEntries(tree.filter(n => n.attributes?.class?.startsWith("project-row"))
     .map(r => [textOf(r.children[0]).trim(), r.children[7]]))
   assert.equal(textOf(rows["▾ p/full"]), "0.13 USD 0.03–0.40 · 3 of 4 priced · +2 mixed")
@@ -430,8 +431,8 @@ test("Models table shows observed avg API cost per completed turn with range, co
     assert.match(rows[key].attributes.title, /Not reported for this model/)
   }
   const text = h.text("#models-table")
-  assert.match(text, /Avg API \/ turn · Average API-equivalent cost per completed turn/, "expanded row repeats the basis")
-  assert.match(text, /observed average over completed turns that used only this model.*not billed and not based on step counts/)
+  assert.match(text, /Avg API \/ root turn · Average API-equivalent cost per completed root turn/, "expanded row repeats the basis")
+  assert.match(text, /observed average over completed root turns \(single-model, root steps only, excluding spawned subagent spend\).*not billed and not based on step counts/)
 })
 
 test("Models table splits a Claude alias by the version that answered", async () => {
@@ -550,10 +551,10 @@ test("USD budget display distinguishes a known lower bound from unknown spend", 
 
 test("static wiring: headers in all four tables, quota spacing preserved, no network calls", async () => {
   const page = await readPage()
-  assert.ok(page.includes("['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Errors','num']"), "providers header order")
+  assert.ok(page.includes("['Cache hit','num',CACHE_HIT_TITLE],['Host cost','num'],['API equiv.','num'],['Errors','num']"), "providers header order")
   assert.ok(page.includes("['Project',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "projects header order")
-  assert.ok(page.includes("['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "agents header order")
-  assert.ok(page.includes("['Cached share','num'],['API equiv.','num']]"), "direct table header")
+  assert.ok(page.includes("['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tracked tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]"), "agents header order")
+  assert.ok(page.includes("['Cached share','num',CACHE_HIT_TITLE],['API equiv.','num']]"), "direct table header")
   assert.match(page, /API equivalent prices each step at its recorded API price/)
   const style = page.slice(page.indexOf("<style>"), page.indexOf("</style>"))
   assert.match(style, /#quota-providers,#quota-estimates,#quota-efficiency,#quota-windowusage\{margin-top:24px\}/)

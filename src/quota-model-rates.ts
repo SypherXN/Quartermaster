@@ -419,7 +419,8 @@ export function estimateQuotaModelRates(input: QuotaModelRateInput): QuotaModelR
           return {
             cycle: number,
             points: entry.points,
-            index: own === null || pooled === null ? null : toFixed3(own / pooled),
+            // A cycle with dollars but no quota movement has a zero pooled rate: 0/0 is no index.
+            index: own === null || !pooled ? null : toFixed3(own / pooled),
           }
         })
       const indices = modelCycles.flatMap((entry) => entry.index === null ? [] : [entry.index])

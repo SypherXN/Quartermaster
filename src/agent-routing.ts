@@ -23,8 +23,8 @@ import { explainSelection, type SelectionExplanation } from "./explain.ts"
 import { AgentPins } from "./pins.ts"
 import { RequestEvidenceHistory } from "./request-evidence.ts"
 import { adoptProjectQuartermasterOptions, readNativeConfiguration, type ConfigurationReader } from "./project-options.ts"
-import { isCandidateEligible, modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility } from "./select.ts"
-import { readUsageStatus, type UsageReadResult, type UsageSourceID } from "./usage.ts"
+import { isCandidateEligible, modelKey, resolvePlan, selectAgentModel, selectModel, selectNamedPlan, STICKY_IDLE_MS, type ModelEligibility, type SelectionResult } from "./select.ts"
+import { readUsageStatus, retainUsage, type UsageReadResult, type UsageSourceID } from "./usage.ts"
 import { QuotaEstimates, freshObservationAt } from "./quota-estimates.ts"
 import { QuotaHistory, type QuotaHistoryQuery, type QuotaMeasuredBetween } from "./quota-history.ts"
 import { estimateQuotaModelRates } from "./quota-model-rates.ts"
@@ -32,6 +32,7 @@ import { peekGoAllowances } from "./go-allowance-catalog.ts"
 import { measureSpend, QuotaValueTracker, type QuotaValuePlan } from "./quota-values.ts"
 import { readQuotaPriceTable, type PriceTable } from "./telemetry/prices.ts"
 import { BankedResetLedger } from "./telemetry/banked-resets.ts"
+import { exclusive } from "./telemetry/lock.ts"
 import type { TokenBudgetGate, TokenBudgetReason } from "./telemetry/budget-gate.ts"
 import { rawLedgerRevision, TokenLedger } from "./telemetry/ledger.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
@@ -404,7 +405,6 @@ export async function registerAgentRouting(
 
   let reloadPromise: Promise<void> | undefined
   let refreshPromise: Promise<boolean> | undefined
-  let persistence = Promise.resolve()
 
   const fingerprint = (map: ReadonlyMap<string, ModelEligibility>) =>
     JSON.stringify([...map].sort(([a], [b]) => a.localeCompare(b)))
@@ -444,34 +444,53 @@ export async function registerAgentRouting(
     const beforeBoosted = boostedState
     eligibility = failures.apply(baseSnapshot(now), registry, now)
     boostedState = boostedFingerprint(eligibility, now)
-    const changed = reloadPending || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
+    const changed = retryReload() || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
     if (changed) await requestReload()
     return changed
   }
 
-  const persistCooldowns = () => {
-    const state = JSON.parse(JSON.stringify({ cooldowns: failures.snapshot(Date.now(), true) }))
-    persistence = persistence.catch(() => {}).then(() => ctx.storage.set(COOLDOWN_STORAGE_KEY, state))
-    return persistence
+  // Plugin instances share the storage key, so a save replays only this
+  // instance's changes onto what is stored. Writing its own copy back would drop
+  // the others' cooldowns and revive ones they cleared.
+  const unsaved: Array<(cooldowns: FailureCooldowns) => boolean> = []
+  const changeCooldowns = async (change: (cooldowns: FailureCooldowns) => boolean): Promise<boolean> => {
+    if (!change(failures)) return false
+    unsaved.push(change)
+    await exclusive(COOLDOWN_STORAGE_KEY, async () => {
+      const changes = [...unsaved]
+      if (changes.length === 0) return
+      const stored = new FailureCooldowns(config.providerCooldownMs, config.sharedRateLimits)
+      stored.restore(await ctx.storage.get(COOLDOWN_STORAGE_KEY), Date.now())
+      for (const apply of changes) apply(stored)
+      await ctx.storage.set(COOLDOWN_STORAGE_KEY,
+        JSON.parse(JSON.stringify({ cooldowns: stored.snapshot(Date.now(), true) })))
+      // Only after a successful write: a failed one is retried by the next change.
+      unsaved.splice(0, changes.length)
+    })
+    return true
   }
 
-  // Set until a reload succeeds, so the next refresh retries a rejected one
-  // whoever asked for it.
-  let reloadPending = false
+  let reloadRequested = 0
+  let reloadCompleted = 0
+  // Retry a rejection on the next refresh, not while an existing pass is active.
+  const retryReload = () => !reloadPromise && reloadRequested !== reloadCompleted
   const requestReload = () => {
     if (!registration) return Promise.resolve()
-    reloadPending = true
+    reloadRequested += 1
     if (reloadPromise) return reloadPromise
-    reloadPromise = new Promise<void>((resolve, reject) => {
-      setTimeout(() => {
-        void ctx.agent.reload().then(() => {
-          reloadPending = false
-          resolve()
-        }, reject).finally(() => {
-          reloadPromise = undefined
-        })
-      }, AGENT_RELOAD_DEBOUNCE_MS)
-    })
+    reloadPromise = (async () => {
+      try {
+        while (reloadCompleted < reloadRequested) {
+          await new Promise<void>((resolve) => setTimeout(resolve, AGENT_RELOAD_DEBOUNCE_MS))
+          // Coalesce requests before the host call, but not transitions during it.
+          const target = reloadRequested
+          await ctx.agent.reload()
+          reloadCompleted = target
+        }
+      } finally {
+        reloadPromise = undefined
+      }
+    })()
     return reloadPromise
   }
 
@@ -491,7 +510,7 @@ export async function registerAgentRouting(
       } else {
         if (refreshAvailability || registryChanged) {
           injectedEligibility = undefined
-          if (Object.keys(config.usageSources).length > 0) usage = await readUsageStatus(ctx)
+          if (Object.keys(config.usageSources).length > 0) usage = retainUsage(usage, await readUsageStatus(ctx))
           await recordUsage(usage)
           health = await localHealth.checkAll(registry.map((model) => model.providerID))
         }
@@ -500,7 +519,7 @@ export async function registerAgentRouting(
       eligibility = failures.apply(baseSnapshot(now), registry, now)
       boostedState = boostedFingerprint(eligibility, now)
       availabilityCheckedAt = now
-      const changed = reloadPending || registryChanged || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
+      const changed = retryReload() || registryChanged || before !== fingerprint(eligibility) || beforeBoosted !== boostedState
       if (changed) await requestReload()
       return changed
     })().finally(() => {
@@ -593,14 +612,14 @@ export async function registerAgentRouting(
       })
       for (const target of targets) {
         if (running.size > 0) return
+        const requestedAt = Date.now()
         const result = await probeModel(target)
         probes.record(target, result.outcome, Date.now(), config.sharedRateLimits, result.detail)
         if (result.outcome === "success") {
           // The bucket recovered: drop the cooldown of the model and of its shared group.
           // An inconclusive probe changes nothing: a bare generation is not a chat turn, so its
           // refusal proves neither that the bucket recovered nor that it is still cooling.
-          if (failures.clear(target.providerID, target.modelID)) {
-            await persistCooldowns()
+          if (await changeCooldowns((cooldowns) => cooldowns.clear(target.providerID, target.modelID, requestedAt))) {
             await applyCurrent()
           }
         }
@@ -876,6 +895,11 @@ export async function registerAgentRouting(
     }
   }
 
+  // Names why each candidate was rejected, so a blocked prompt can be diagnosed from the log.
+  const describeSkipped = (selection: SelectionResult) => selection.status === "no-eligible" && selection.skipped.length > 0
+    ? selection.skipped.map(({ model, reason }) => `${model.providerID}/${model.modelID}: ${reason.code}`).join(", ")
+    : selection.status === "no-plan" ? selection.reason.code : "no candidates in the plan"
+
   const assignPrompt = async (sessionID: string) => {
     if (running.has(sessionID) || !ctx.session?.get || !ctx.session.switchModel) return
     let view: ReturnType<typeof sessionView>
@@ -918,8 +942,22 @@ export async function registerAgentRouting(
     // Bound agents are automatic by default; /qm-manual is the per-session opt-out.
     let selection = choose(agentID, sessionID, view.model)
     if (selection.status !== "selected") {
-      leases.releaseReservation(sessionID)
-      throw new Error("Quartermaster could not select an eligible model before provider admission")
+      // Never strand a chat. A cooldown or an old reading is a guess, so try that candidate; a measured
+      // exhausted quota is not, so otherwise leave the host's model and let the provider answer.
+      const why = describeSkipped(selection)
+      const fallback = selection.skipped.find(({ reason }) => ["cooldown", "stale", "unknown"].includes(reason.code))?.model
+      if (!fallback) {
+        leases.releaseReservation(sessionID)
+        // A busy exclusive model frees itself; running a second request on it would not be safe.
+        if (selection.skipped.some(({ reason }) => reason.code === "exclusive-busy")) {
+          throw new Error(`Quartermaster could not select an eligible model before provider admission (${why})`)
+        }
+        stickyModels.delete(sessionID)
+        console.warn(`[quartermaster] no eligible model; keeping the host's model (${why})`)
+        return
+      }
+      console.warn(`[quartermaster] no eligible model; trying ${fallback.providerID}/${fallback.modelID} (${why})`)
+      selection = { status: "selected", model: fallback, reason: { code: "highest-priority-eligible" }, skipped: selection.skipped }
     }
     if (exclusiveKeys.has(modelKey(selection.model))) {
       leases.releaseReservation(sessionID)
@@ -983,7 +1021,14 @@ export async function registerAgentRouting(
               const valid = selectModel(plan?.filter((candidate) => modelKey(candidate) === modelKey(model)),
                 registry, failures.apply(baseSnapshot(now), registry, now), now, busyFor(input.sessionID))
               if (valid.status !== "selected") {
-                throw new Error("Quartermaster blocked a stale or ineligible model before provider dispatch; send again when the session is idle")
+                const why = plan.some((candidate) => modelKey(candidate) === modelKey(model))
+                  ? describeSkipped(valid)
+                  : `${model.providerID}/${model.modelID}: not in this agent's plan`
+                // Only a busy exclusive model blocks. Otherwise the provider answers, and the retry hook fails over.
+                if (valid.status === "no-eligible" && valid.skipped.some(({ reason }) => reason.code === "exclusive-busy")) {
+                  throw new Error(`Quartermaster blocked a busy exclusive model before provider dispatch; send again when the session is idle (${why})`)
+                }
+                console.warn(`[quartermaster] dispatching an ineligible model (${why})`)
               }
             }
             const sticky = stickyModels.get(input.sessionID)
@@ -1061,8 +1106,8 @@ export async function registerAgentRouting(
       const stated = statedResetFromError(event.error, failedAt)
       const providerDeadline = laterDeadline(rateLimits.deadline(modelRef(event.model), failedAt), stated)
       if (stated !== undefined) rateLimits.recordStatedReset(modelRef(event.model), stated, failedAt)
-      if (failure.report && failures.reportFailure(failure.report, failedAt, providerDeadline)) {
-        await persistCooldowns()
+      const report = failure.report
+      if (report && await changeCooldowns((cooldowns) => cooldowns.reportFailure(report, failedAt, providerDeadline))) {
         await applyCurrent()
       }
 
@@ -1198,8 +1243,7 @@ export async function registerAgentRouting(
             const cappedDeadline = deadline === undefined
               ? undefined : Math.min(deadline, now + MAX_STATED_TEXT_RESET_MS)
             if (cappedDeadline !== undefined) rateLimits.recordStatedReset(model, cappedDeadline, now)
-            if (failures.reportFailure(report, occurredAt, cappedDeadline)) {
-              await persistCooldowns()
+            if (await changeCooldowns((cooldowns) => cooldowns.reportFailure(report, occurredAt, cappedDeadline))) {
               await applyCurrent()
             }
           } catch {
@@ -1238,8 +1282,9 @@ export async function registerAgentRouting(
             outcome: !fresh ? "duplicate" : !failure.report ? "not-a-cooldown-failure" : deadline <= now ? "expired" : "next-automatic-assignment-only",
           })
           // Use the durable event time: observing an old failure must not renew its cooldown.
-          if (fresh && deadline > now && failure.report && failures.reportFailure(failure.report, occurredAt, providerDeadline)) {
-            await persistCooldowns()
+          const report = failure.report
+          if (fresh && deadline > now && report &&
+            await changeCooldowns((cooldowns) => cooldowns.reportFailure(report, occurredAt, providerDeadline))) {
             await applyCurrent()
             if (kind === "compaction") compactionRecovery.set(step.sessionID, { agent: request.agent, model: request.model })
           }
@@ -1252,12 +1297,12 @@ export async function registerAgentRouting(
     }
     const quotaText = quotaTextTurns.get(step.sessionID)
     // A finished turn is the strongest evidence a bucket recovered: it carries the agent loop,
-    // tools and session the provider gates on, which a bare probe does not.
+    // tools and session the provider gates on, which a bare probe does not. It proves that only
+    // as of its last request: another session can hit the limit after that was sent.
     if (terminal.type === "session.execution.succeeded") {
-      const last = lastPrimaryModels.get(step.sessionID)
-      const reported = last !== undefined && quotaText?.has(modelKey(last.model)) === true
-      if (last && !reported && failures.clear(last.model.providerID, last.model.modelID)) {
-        await persistCooldowns()
+      const last = requestKinds.get(step.sessionID)
+      if (last && quotaText?.has(modelKey(last.model)) !== true &&
+        await changeCooldowns((cooldowns) => cooldowns.clear(last.model.providerID, last.model.modelID, last.observedAt))) {
         await applyCurrent()
       }
     }
@@ -1443,9 +1488,14 @@ export async function registerAgentRouting(
             : undefined
           const checkpoint = checkpoints.get(name)
           const frozenValue = stale ? undefined : checkpoint?.apiValue
+          // A held or ignored reading records nothing, so its value keeps the older
+          // clock. Say so: the dashboard rejects an unexplained clock mismatch.
+          const heldFrom = frozenValue && source.checkedAt !== null && frozenValue.observedAt < source.checkedAt
+            ? frozenValue.observedAt : undefined
           return { name, usedPercent, state, resetsAt, ...(resetEstimated === undefined ? {} : { resetEstimated }), ...(estimate ? { estimate } : {}),
             ...(checkpoint ? { instanceAnchorAt: checkpoint.instanceAnchorAt } : {}),
-            ...(frozenValue ? { apiValue: frozenValue } : {}) }
+            ...(frozenValue ? { apiValue: frozenValue } : {}),
+            ...(heldFrom === undefined ? {} : { apiValueHeldFrom: heldFrom }) }
         })
         const resetHistory = await bankedResetHistory.history(sourceID)
         return [providerID, { sourceID, authenticated: source.authenticated, checkedAt: source.checkedAt, stale: source.stale, availability: source.availability, nextAvailableAt: source.nextAvailableAt,
@@ -1458,13 +1508,13 @@ export async function registerAgentRouting(
 
   return {
     async reportFailure(report: FailureReport) {
-      if (!failures.reportFailure(report, Date.now())) return false
-      await persistCooldowns()
+      const now = Date.now()
+      if (!await changeCooldowns((cooldowns) => cooldowns.reportFailure(report, now))) return false
       return applyCurrent()
     },
     async reportSuccess(report: SuccessReport) {
-      if (!failures.reportSuccess(report)) return false
-      await persistCooldowns()
+      const now = Date.now()
+      if (!await changeCooldowns((cooldowns) => cooldowns.reportSuccess(report, now))) return false
       return applyCurrent()
     },
     async pin(agentID: string, model: unknown): Promise<ModelRef> {

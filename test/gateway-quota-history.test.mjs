@@ -120,6 +120,16 @@ test("quota history rejects bad input with 400 before calling upstream", async (
   assert.equal(seen.length, 0)
 })
 
+test("closed windows pass the uncovered span through only when it fits the row", async (t) => {
+  const { get } = await harness(t, { output: {
+    status: "ok", points: [], catalog: [], cumulative: null, nextCursor: null,
+    windows: [1_000, 0, 1_001, -1, 1.5, "1000"].map((unobservedMs) => windowRow({ unobservedMs })),
+    metadata: { rawRetentionMs: 100, rawSince: 5, pageSize: 6, rangeAppliesTo: "windows", closedRetention: "bounded", closedWindowRetentionMs: 365 * 86_400_000, maxClosedWindowsPerSeries: 1_000 },
+  } })
+  const body = await (await get("kind=windows&sourceID=codex&windowName=weekly")).json()
+  assert.deepEqual(body.windows.map((row) => row.unobservedMs), [1_000, 0, undefined, undefined, undefined, undefined])
+})
+
 test("closed windows are narrowed, preserving inferred boundaries and unknown values", async (t) => {
   const estimate = value({ projectionStatus: "estimated", reason: null, projectedFullUSD: 10, observedAt: 901_000, spanMs: 900_000, quotaDeltaPercent: 10 })
   // Clock-coherent with lastObservedAt 901_000: observedAt - trackingSince === spanMs.

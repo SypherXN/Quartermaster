@@ -742,18 +742,22 @@ test("fresh budget reads see an unmarked write cross the threshold, and a failed
   const budgets = [{ id: "cap", dimension: "project" as const, limitTokens: 20, windowMs: DAY }]
   await ledger.ingest(record("own", "project-a", now))
   await ledger.list({ projectID: "project-a" }) // warms the copy at the same clock
-  const gate = new TokenBudgetGate(budgets, "project-a", await ledger.list({ projectID: "project-a" }, { fresh: true }))
+  const freshBudgetRows = () => ledger.list({ projectID: "project-a", includeUnknownProject: true }, { fresh: true })
+  const gate = new TokenBudgetGate(budgets, "project-a", await freshBudgetRows())
   assert.deepEqual(gate.reasons(now), [])
   // A foreign write with no marker: the cached list misses it, the fresh read crosses the cap.
   storage.values.set(`${RAW_PREFIX}${encodeURIComponent("foreign")}`, record("foreign", "project-a", now) as unknown as Schema.Json)
+  storage.values.set(`${RAW_PREFIX}unknown-project`, record("unknown-project", null, now) as unknown as Schema.Json)
   assert.equal((await ledger.list({ projectID: "project-a" })).length, 1, "the cache still misses the unmarked row")
-  const changed = await gate.refresh(await ledger.list({ projectID: "project-a" }, { fresh: true }))
+  const changed = await gate.refresh(await freshBudgetRows())
   assert.equal(changed, true)
-  assert.deepEqual(gate.reasons(now).map((reason) => reason.code), ["budget-limit-reached"])
+  assert.deepEqual(gate.reasons(now).map(({ code, observedTokens, unknownRecords }) => [code, observedTokens, unknownRecords]), [
+    ["budget-limit-reached", 24, 1], ["budget-usage-unknown", 24, 1],
+  ])
   // A failing refresh leaves the previous gate state in place.
   failScan = true
-  await assert.rejects(ledger.list({ projectID: "project-a" }, { fresh: true }), /storage down/)
-  assert.deepEqual(gate.reasons(now).map((reason) => reason.code), ["budget-limit-reached"])
+  await assert.rejects(freshBudgetRows(), /storage down/)
+  assert.deepEqual(gate.reasons(now).map((reason) => reason.code), ["budget-limit-reached", "budget-usage-unknown"])
   failScan = false
 })
 

@@ -49,14 +49,16 @@ plugin restarts, within its retention limits.
 - Keep `session.compaction.ended` and `session.compaction.failed` out of step
   records. Their own token object is stored in a separate compaction ledger and
   grouped by the model on that event. Those tokens are not added to observed
-  session totals, cost, or budgets. A missing token object is stored as missing.
+  session totals, cost, or budgets. Only successful compactions enter call
+  totals and the cache-rebuild join; the report counts failures separately.
 - Assistant message token snapshots are not the accounting unit: OpenCode
   overwrites the snapshot on each provider step, while one logical message may
   contain multiple steps. Never sum snapshots or deduplicate by message ID.
 - Step-ended carries no model reference, but `session.step.started` names the
   model for that same step. `src/telemetry/step-model.ts` keeps the start events
   per assistant message and pairs them in order with the terminal events, so a
-  step's provider/model/variant come from its own start event. If the start
+  step's provider/model/variant come from its own start event. A retry marker
+  clears the abandoned start when the host retries without a terminal. If the start
   was missed, the exact assistant message's own model is a fallback for usage
   only, not timing. A session's last model and configured plans are not
   substituted. The exact assistant message is identified by matching
@@ -80,10 +82,13 @@ and provenance. `usageStatus` distinguishes valid zeros from missing data.
 
 ## Local ledger
 
-`src/telemetry/collector.ts` subscribes to the live host event stream and is
-disposed with the plugin. It resolves project and parent IDs from session
-metadata; if that lookup fails, it still stores the usage with unknown
-attribution. It does not infer the model from the session's current model.
+`src/telemetry/collector.ts` subscribes to the live host event stream and
+reconnects after error or EOF with bounded backoff until disposal. A reconnect
+starts fresh: no timing or turn correlations bridge the gap. The collector
+resolves project and parent IDs from session metadata; when unavailable, an
+instance's fallback project or assistant agent cannot replace attribution a
+previous delivery already resolved. A child gets its agent from its session
+record, not from the invoking agent's assistant message.
 Failed storage writes are retried once using the same host event ID. A later
 delivery or revised record upserts the row rather than adding token counts.
 
@@ -333,10 +338,9 @@ pending sessions in memory):
 - Tool loops and retried steps within the same session execution sum every
   persisted terminal step (`session.step.ended` and `session.step.failed`),
   deduplicated by `hostEventID`, using each step's frozen `apiPrice` snapshot
-  via `frozenApiCost` (`input`, `output`, `cacheRead`, and `cacheWrite`;
-  `reasoning` has no catalog rate and is not priced separately, and host
-  `session.compaction.ended` events live in the separate compaction ledger
-  rather than as token step records). Child sessions (`parentSessionID !== null`)
+  via `frozenApiCost` (`input`, `output` plus `reasoning` at the output rate,
+  `cacheRead`, and `cacheWrite`; host `session.compaction.ended` events live in
+  the separate compaction ledger rather than as token step records). Child sessions (`parentSessionID !== null`)
   run under distinct `sessionID`s and are tracked independently on their own
   `TurnRecord`s; their steps never roll into a parent turn's cost.
 - A turn is `fullyPriced: true` only when every step has an attributed
@@ -352,6 +356,7 @@ turns are excluded from `turnCost`, and a root turn's cost excludes any
 spawned subagent/child-session cost:
 
 - `basis`: `"observed-completed-turns-frozen-api-price"`
+- `scope`: `"root-steps-only"`; this is not the cost of the turn's session tree.
 - `turns`: confirmed single-model completed root turns attributed to this model
   (`pricedTurns + unpricedTurns`)
 - `avgUsd`, `minUsd`, `maxUsd`: mean, min, and max frozen API-equivalent USD
@@ -389,8 +394,10 @@ HTTP 429 is classified as `rate-limit`; other 4xx statuses as `request-error`,
 5xx as `provider-error`, and an absent or invalid status, or any status below 400, as `unknown`. Classification reads only that HTTP status, so an error that routing itself treats as a rate limit from its type or message text, with no status present, is stored here as `unknown` with a null status. This is a
 best-effort history of failures observed by the retry hook, not a complete
 record of all server/provider errors or a substitute for quota status. The hook
-has no host event/request ID or durable replay; the local UUID distinguishes
-stored callback observations but cannot deduplicate a host replay. A failed KV
+has no host event/request ID or durable replay. When multiple listeners in a
+process receive the same hook object, they share one row; a later listener can
+fill a missing project. The local UUID distinguishes separate observations but
+cannot deduplicate a host replay. A failed KV
 write is logged without error content and is not retried. The separate error
 ledger keeps up to 10,000 rows for 90 days and supports bounded time/provider/
 model filtering; it does not change routing cooldown behavior.
@@ -406,14 +413,16 @@ first defined `bankedResets` observation is a baseline only and emits no events;
 `undefined` never changes state and `[]` means checked with none banked.
 A reset is identified by `(kind, model)`; its expiry is metadata, so a changed,
 added or dropped expiry date alone is not an event (entries sharing an identity
-add their counts and keep the soonest known expiry). Earned/used pairs that
+add their counts and keep the soonest known expiry, plus the count per date).
+Earned/used pairs that
 differ only in whether an expiry was known, stored for one observation, are
 dropped on read. Observations are ordered by the source's `checkedAt`: repeated
-or older clocks are ignored. A new identity or count increase is `earned`; a count decrease or a disappearance before `expiresAt` (or with a
-null expiry) is `used` (used or removed; Quartermaster cannot tell spent from
-revoked and never spends resets); a full disappearance at/after `expiresAt`
-(within a 5-minute clock tolerance) is `expired`, meaning only that the entry
-was first seen gone after its expiry, not that expiry was proven. Only clean
+or older clocks are ignored. A new identity or count increase is `earned`. A
+loss is `expired` for as many resets as had a date at or before the observation
+(within a 5-minute clock tolerance) and are no longer listed under it, meaning
+only that they were first seen gone after expiry, not that expiry was proven.
+Any remaining loss, before expiry or undated, is `used` (used or removed;
+Quartermaster cannot tell spent from revoked and never spends resets). Only clean
 reads count: a source that is unauthenticated or reports an `error` never
 changes state (staleness is not gated), and a `checkedAt` more than 5 minutes
 in the future is ignored. Each accepted observation rewrites the source record
@@ -429,8 +438,8 @@ absent for sources never observed with a defined inventory. On `used` events, tw
 window(s) the reset would have refreshed (reusing `bankedResetWindows` in
 `src/eligibility.ts`: `session` -> `5h`, `weekly` -> `weekly`/`7d` on
 `codex`/`claude-agent`, `general` -> `weekly`/`7d` with the same family
-scoping, `model` -> that model's family windows, or `7d_overage_included` on
-`claude-agent`): `windowValues` is an array of
+scoping, `model` -> that model's family windows, or `7d_overage_included` /
+`seven_day_overage_included` on `claude-agent`): `windowValues` is an array of
 `{ name, usedPercent, dropped: true }` entries (never collapsed and never
 multiplied by `count`), and `windowValuesAt` is the `checkedAt` of the prior
 clean, non-stale observation that supplied them. Figures are only recorded when
@@ -438,7 +447,8 @@ the window actually fell before its known future `resetsAt` — either directly
 on the removal observation (within 15 minutes of the prior reading), or from a
 persisted pre-drop reading captured when a window fell by at least 10 points to
 `<= 5%` before `resetsAt` while resets were banked and their identities and
-counts were unchanged (an expiry-only change does not interrupt tracking;
+counts were unchanged (an expiry-only change does not interrupt tracking, and a
+later earned reset keeps a reading already captured;
 kept up to 6.5 hours to cover `opencode-usage`'s 6-hour Claude inventory TTL,
 expired on rollover, and consumed once on removal; a second qualifying drop
 before removal marks that window ambiguous and omits its figure). Timing is the
@@ -474,9 +484,12 @@ The report includes project totals and provider/model/agent breakdown pages (up 
 100 items per page, offset capped at 10,000), optional inclusive `since` and
 `until` millisecond timestamps, configured budget-window readings, and
 timestamped retry-error summaries grouped by classification. Unknown provider
-or model is an explicit `null` dimension. Agent is reported only from the exact
-assistant message matched by `assistantMessageID`; missing messages remain
-unknown and evidence is marked incomplete. Plan attribution matches each
+or model is an explicit `null` dimension. Agent attribution uses the exact
+assistant message matched by `assistantMessageID` for roots, and session
+metadata for known children. A delivered turn with no agent name resolves only
+when its session's retained steps, including archived lifetime slices that keep
+the session id, name exactly one agent; otherwise it is left out rather than
+guessed. Evidence is marked incomplete. Plan attribution matches each
 record's exact provider/model/variant against the configured plans: a record
 listed by exactly one plan is attributed to it (`model-match-unique`), a record
 no plan lists is unknown, and one listed by several plans is ambiguous. A step
@@ -485,9 +498,10 @@ agent names, work-type choices, pins and later config cannot prove the
 historical choice. Error rows without verified
 session-to-project attribution are omitted and `unattributedExcluded` is true;
 error counts are retained observations, not a complete history.
-Budget windows read the project's retained rows directly from storage on every
-configured refresh (not from the in-memory raw rows), not the report's since/until filter, so a write
-that left no change marker is enforced on the next refresh; observed usage is a
+Budget windows read the current project's retained rows directly from storage
+on a gate refresh or a new report build. Rows with an unresolved project count
+as unknown where their other evidence does not rule them out. The report's
+since/until and project exclusions do not change budgets. Observed usage is a
 lower bound, `complete` is false, and remaining tokens are unknown.
 
 `generatedAt` describes read time; `latestObservedAt` describes the latest
@@ -509,22 +523,38 @@ request without it on the same host.
 Configured `tokenRates` add a partial `costs` estimate. Rates match the exact
 provider/model/variant tuple and include input/output price per million tokens,
 currency, source and `asOf` timestamp. A record with no configured rate is
-priced from the model catalog instead: USD per million tokens, cheapest matching
-context tier at or below the record's input plus cache-read tokens, covering
-input, output, cache read and cache write. Reasoning stays out of the amount
-because the catalog does not price it, and each currency summary records whether
+priced from the model catalog instead: USD per million tokens, the highest
+context tier whose size is below the record's prompt (input plus cache-read plus
+cache-write tokens, as the host selects it) or else the base price, covering
+input, output, cache read and cache write. The host records reasoning tokens
+apart from `output` and bills both at the output rate, so `output + reasoning`
+is charged at that rate (a configured rate too); the output component of a cost
+includes it. Token totals in `costs` and token budgets still count input plus
+output. A catalog row with every rate zero is subscription metadata, not a free
+price: the record is unpriced (or takes the API-equivalent fallback below). A
+configured rate of zero is a real price. Each currency summary records whether
 it used `config`, `catalog` or both. Records with neither price stay unpriced.
+These amounts are computed when the report is read, from the stored counts and
+rates, so retained steps follow the current rules. Older lifetime totals,
+completed turn costs and saved quota values keep the figure computed when they
+were written; only an open quota window's measured spend is re-summed from the
+ledger.
 A priced record counts once in `cacheUnpricedRecords` if it used cache reads
 or writes whose rate is missing from the selected price. Configured rates
-supply neither cache rate. The estimate keeps the known charges; an explicit
-zero rate is a known charge of zero. Results are
+supply neither cache rate. The estimate keeps the known charges; in a priced row
+or a configured rate, an explicit zero rate is a known charge of zero. Results are
 grouped by currency without conversion, marked `estimated-not-billed` and
 `complete: false`, and include priced/unpriced record and token coverage plus
 unknown-count records. A separate `hostReported` block carries the host's own
 `Money.USD` step total: `currency: "USD"`, `amount` (null when no step reported
-one), and the reported and missing step counts. It is not added to the catalog
-estimate and does not change budgets; UI cost readings prefer it over the
-estimate.
+one), and the reported and missing step counts. Unfiltered host totals include
+stored archived costs and count unsplit legacy rows as missing. Current-rate
+catalog/config estimates (`costs.currencies` and model `costs`) still use
+retained steps: `archivedExcludedRecords`, when present, counts excluded
+archived steps. Folded counts cannot reconstruct the tier used by each step;
+their recorded API-equivalent cost components, where available, remain in
+`apiCosts`/`apiEquivalent`, never mixed with the current-rate estimate or host
+cost. The amounts are not directly comparable if they cover different steps.
 Subscription models (for example `claude-agent/*` or `openai/*`) carry no direct
 catalog price. When the report has API-equivalent (quota) prices, `costs` prices
 such records from them but never inside `currencies`, `pricedRecords` or
@@ -616,10 +646,11 @@ than replay another writer's fold or return mixed totals. If that writer
 crashed, snapshots remain unavailable until a later write recovers the journal.
 
 Configured budget checks (the startup read and the per-record refresh) call a
-fresh `list`: they read the raw rows from storage on every refresh and bypass
-the copy, so a writer that leaves no change marker is still counted. That costs
-one raw scan per budget refresh while budgets are configured, as before the
-in-memory rows; with no budgets there is no extra scan.
+fresh `list` for the active project plus unresolved-project rows
+(`includeUnknownProject`): they read the raw rows from storage on every refresh
+and bypass the copy, so a writer that leaves no change marker is still counted.
+That costs one raw scan per budget refresh while budgets are configured, as
+before the in-memory rows; with no budgets there is no extra scan.
 
 ### Offline aggregate snapshot (opt-in)
 
@@ -682,8 +713,10 @@ cost. Fold tombstones that guard against replay double-counting are kept for 90
 days (capped at 50,000; unreadable markers are restamped and kept, not
 deleted). A retired session's lifetime row keeps its session IDs for 90 days
 after its last fold, then compacts into the aggregate `hostSessionID: null` row
-for the same project, agent, provider, model and variant. `cacheHitRate` is `cacheRead / (cacheRead + cacheWrite)`. It is null when
-any included step left cache unknown, or when there is no cache to divide.
+for the same project, agent, provider, model and variant. `cacheHitRate` is `cacheRead / (input + cacheRead + cacheWrite)`, the share of prompt
+tokens read from cache (the host stores `input` without cached tokens). It is
+null when any included step left cache unknown, or when there are no prompt
+tokens.
 
 Host-step and direct-call pruning runs on the first read or write after startup,
 then at most once every 24 hours per ledger instance. A token-ledger `list`,
@@ -710,45 +743,56 @@ the same way on an unfiltered report; nothing writes new ones, so a record
 lands in a lifetime row or a legacy daily count, never both.
 
 Plugin identity is not on the step, so a pruned row stays an unknown plugin.
-Session rows, child shares, and cache writes after compaction stay on the
-retained window: they need the session itself. Catalog cost and budgets stay
-on retained rows too. A daily count written before category totals existed has
-no split. It remains in the headline record and token totals only, and it makes
-`cacheQualityComplete` false. Records pruned before any rollup existed are not
-recovered.
+`archived.unsplitRecords` and `archived.unsplitObservedTokens` quantify older
+usage whose category/model split is gone. The reported portion of such usage
+is kept in the headline and project totals and under the unattributed agent;
+its cache hit rate is unknown. Individual sessions join the all-time view
+while their IDs survive. `archivedUnlinkedRecords` on the sessions block and
+affected project/agent rows counts archived steps that no longer have a
+session ID. Counts of known sessions do not estimate how many are missing.
+Records pruned before any rollup existed are not recovered.
 
 `sessions` lists one row per root session with its child sessions rolled in: the
 session and message counts, records, observed tokens and the same
-input/output/cache/reasoning split, the last observed step, that step's model,
-and its prompt size (`lastInputTokens` = input + cache read) against the
-catalog's context limit. `contextPercent` is null when either value is unknown,
-so an unknown limit never renders as a full window. `hostCostUSD` sums the
-root's own reported step costs and `hostCostMissing` counts its steps with no
-host cost; both stay out of the catalog estimate, totals, and budgets. A step
+input/output/cache/reasoning split, and `lastObservedAt` for the tree. Ancestry
+uses retained history, not just the current range; only in-range usage
+contributes to ranged totals. Context, model and `lastContextObservedAt` come
+from the root's last in-range step. Its prompt size (`lastInputTokens` =
+input + cache read + cache write) is compared with the catalog context limit.
+`contextPercent` is null when either value is unknown. `agentIDs` lists all
+agents with usage, even if a different `agentID` dominates the tree. Session
+`prompts` excludes child dispatches; `trackedTokens` uses the corresponding
+root-only tracked cohort. Agent turn counts still include subagent deliveries.
+`messages` counts retained IDs only, and `archivedRecords` flags folded steps
+whose message count and observation time cannot be recovered. `hostCostUSD` sums
+reported step costs for the tree and `hostCostMissing` counts its steps with no
+host cost; both stay separate from the catalog estimate and budgets. A step
 with no figure increments `hostCostMissing` and is not stored as zero. When
 that count is above zero the row is unknown for display and for ordering.
 `hostCostUSD` stays null when no step reported a figure. `cacheHitRate` is
-`cacheRead / (cacheRead + cacheWrite)` for that root. It is null when the root
-has no cache tokens or any step left a cache count unknown, and those counts
-stay out of `observedTokens`. `cacheWriteAfterCompaction` is the cache-write
+`cacheRead / (input + cacheRead + cacheWrite)` for that root. It is null when
+the root has no prompt tokens or any step left a cache count unknown.
+`cacheWriteAfterCompaction` is the cache-write
 tokens on the first write after a host compaction in that same session;
-`cacheWriteOther` is every other cache write. The join uses the compaction
+`cacheWriteOther` is every other classifiable cache write. The join uses the compaction
 row's session hash, and a write at the same timestamp is not after the
-compaction. No other miss cause is named. `childTokenShare` and
+successful compaction. `cacheWriteUnclassified` covers writes not classifiable
+from retained evidence. No other miss cause is named. `childTokenShare` and
 `childHostCostShare` are the child sessions' share of that root. Either is null
 when its denominator is unknown or zero, and a missing host cost is not treated
 as zero. `window` is the latest character snapshot of that root's context, taken
 from `Context.session.context()` at a terminal step, split into `user`,
 `assistant`, `tool`, and `other`. It is a character length, not a token count,
 and is never added to `observedTokens`. A root with no snapshot keeps
-`window: null`. Rows are ordered by host-reported USD, highest first. A root
-with any missing step cost sorts after every fully priced root, then by observed
-tokens. The row key is a short hash of the root session id.
+`window: null`. Rows sort by observed tokens, then fully reported host USD on
+ties. The row key is a short hash of the root session id. The dashboard pages
+through the host session list to decorate returned rows with titles, bounded
+by time and page count; a session the host no longer lists may remain untitled.
 
-`compaction` is the summarizer's own call, grouped by the provider, model and
-variant on `session.compaction.ended` or `session.compaction.failed`.
-`includedInTotals` is false. `lastInputTokens` is that call's input plus cache
-read, and `contextLimit` is the catalog window of the model that ran the
+`compaction` groups successful summarizer calls by the provider, model and
+variant on `session.compaction.ended`. `failedRecords` counts failed attempts
+separately. `includedInTotals` is false. `lastInputTokens` is that call's input
+plus cache read and write, and `contextLimit` is the catalog window of the model that ran the
 summary, not the chat model's window. `contextPercent` is null when either
 value is unknown. The block is filtered by the report range, kept for 90 days
 and 10,000 rows per project, and is never folded into an all-time total.
@@ -808,12 +852,18 @@ await ctx.rpc(QUARTERMASTER_RPC).reportDirectUsage({
 
 `input` and `output` are required non-negative integers. `reasoning`,
 `cacheRead`, and `cacheWrite` are optional; a missing one becomes zero and marks
-the row partial. The report's `directUsage` block groups calls by plugin and
+the row partial. The counts follow the host's split and must not overlap:
+`input` excludes cached tokens, and `output` excludes `reasoning` (both are
+billed at the output rate, so reasoning counted in both is charged twice). The report's `directUsage` block groups calls by plugin and
 model. Raw calls last 90 days with no row cap. A call past that is added to one
 lifetime row per project, plugin, provider, model and variant, then deleted.
-That row keeps the record, observed-token and unknown-token counts, partial
-records, and the five token fields. A partial call counts as unknown cache, so
-its group's `cacheHitRate` stays null. The usage id is not kept.
+A process-wide lock serializes writes, retention and snapshots across
+instances sharing the journal. Independent processes still need a storage
+lease or CAS. A lifetime row keeps the record, input-plus-output and unknown
+record counts, partial records, and the five token fields. The report sums
+all five classes for `directUsage.observedTokens`, including legacy rollups
+with stored cache and reasoning counts. A partial call counts as unknown
+cache, so its group's `cacheHitRate` stays null. The usage id is not kept.
 
 Lifetime rows join the `directUsage` total, its plugin and model groups, and
 `directUsage.archived` on an unfiltered report only. A `since`/`until` report

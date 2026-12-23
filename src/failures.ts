@@ -175,10 +175,15 @@ export class FailureCooldowns {
       }
       // The deadline does not extend, but a failure of that model itself must not be masked by a
       // shared bucket cooldown: the more specific evidence wins.
-      const current = this.evidence.get(id)?.classification
+      const evidence = this.evidence.get(id)
+      const current = evidence?.classification
       const spreadable = ["temporary-rate-limit", "quota-exhausted"].includes(report.classification)
       if (current !== undefined && ["temporary-rate-limit", "quota-exhausted"].includes(current) && !spreadable) {
         this.evidence.set(id, { occurredAt: now, classification: report.classification })
+        changed = true
+      } else if (evidence === undefined || now > evidence.occurredAt) {
+        // It is still newer evidence: a request sent before it must not clear this cooldown.
+        this.evidence.set(id, { occurredAt: now, classification: current ?? report.classification })
         changed = true
       }
     }
@@ -199,11 +204,13 @@ export class FailureCooldowns {
     return group?.map((model) => ({ providerID: model.providerID, modelID: model.modelID })) ?? [scope]
   }
 
-  reportSuccess(report: SuccessReport): boolean {
+  /** `requestedAt` is when the successful request was sent; a later failure outlives it. */
+  reportSuccess(report: SuccessReport, requestedAt = Infinity): boolean {
     const id = key({
       providerID: report.providerID,
       ...(report.scope === "model" ? { modelID: report.modelID } : {}),
     })
+    if ((this.evidence.get(id)?.occurredAt ?? 0) > requestedAt) return false
     this.evidence.delete(id)
     return this.until.delete(id)
   }
@@ -211,8 +218,9 @@ export class FailureCooldowns {
   /**
    * Clear the cooldown of one model and of every member of its shared rate-limit group: the
    * bucket recovered. Only cooldown entries are removed; provider-scoped and unrelated state stay.
+   * `requestedAt` is when the successful request was sent; a later failure outlives it.
    */
-  clear(providerID: string, modelID: string): boolean {
+  clear(providerID: string, modelID: string, requestedAt = Infinity): boolean {
     const group = this.groups.find((members) => members.some((model) =>
       model.providerID === providerID && model.modelID === modelID))
     const scopes = group?.map((model) => ({ providerID: model.providerID, modelID: model.modelID })) ?? [{ providerID, modelID }]
@@ -221,8 +229,9 @@ export class FailureCooldowns {
       const id = key(scope)
       // Only a rate-limit or quota cooldown belongs to the bucket. An outage cooldown of a group
       // member stays: the bucket recovered, that model did not.
-      const classification = this.evidence.get(id)?.classification
-      if (classification !== undefined && !["temporary-rate-limit", "quota-exhausted"].includes(classification)) continue
+      const evidence = this.evidence.get(id)
+      if (evidence !== undefined && (!["temporary-rate-limit", "quota-exhausted"].includes(evidence.classification) ||
+        evidence.occurredAt > requestedAt)) continue
       if (this.until.delete(id)) changed = true
       this.evidence.delete(id)
     }

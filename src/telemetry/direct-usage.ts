@@ -1,4 +1,5 @@
 import { setImmediate as yieldToHost } from "node:timers/promises"
+import { exclusive } from "./lock.ts"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import type { Schema } from "effect"
 import { frozenApiCost } from "./costs.ts"
@@ -465,7 +466,6 @@ export interface DirectUsageLedgerOptions {
 }
 
 export class DirectUsageLedger {
-  private pending = Promise.resolve()
   // Per instance: first activity after startup, then at most once per 24 hours.
   private lastPrunedAt: number | undefined
   private readonly storage: StorageDomain
@@ -492,7 +492,7 @@ export class DirectUsageLedger {
   }
 
   record(input: DirectUsageInput): Promise<{ replaced: boolean }> {
-    const write = this.pending.catch(() => {}).then(async () => {
+    return this.serialize(async () => {
       await this.recoverLocked()
       const key = keyFor({ projectID: input.projectID, pluginID: input.pluginID, usageID: input.usageID })
       // A call already folded into lifetime is never written again.
@@ -521,8 +521,6 @@ export class DirectUsageLedger {
       await this.prune()
       return { replaced: existing !== undefined }
     })
-    this.pending = write.then(() => {}, () => {})
-    return write
   }
 
   async list(projectID?: string): Promise<DirectUsageRecord[]> {
@@ -560,9 +558,9 @@ export class DirectUsageLedger {
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
-    const task = this.pending.catch(() => {}).then(operation)
-    this.pending = task.then(() => {}, () => {})
-    return task
+    // ponytail: one process-wide lock for the shared journal, raw and lifetime
+    // rows. Separate processes would need a storage lease/CAS.
+    return exclusive(FOLD_JOURNAL_KEY, operation)
   }
 
   private async scan(prefix = PREFIX) {

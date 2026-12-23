@@ -1,5 +1,5 @@
 import type { QuartermasterConfig, TokenRateConfig } from "./config.ts"
-import { freshObservationAt, isLongWindow, modelMatchesFamily, windowFamily } from "./quota-estimates.ts"
+import { freshObservationAt, isLongWindow, modelMatchesFamily, windowModelScope } from "./quota-estimates.ts"
 import { selectPrice, type PriceTable } from "./telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow } from "./usage.ts"
@@ -74,7 +74,7 @@ export type QuotaProjectionStatus = "estimated" | "unavailable"
 export interface QuotaApiValue {
   currency: "USD"
   basis: "api-equivalent-not-billed"
-  /** Present when spend was attributed to this model family, not the whole source. */
+  /** Present when spend was attributed to this model family or model, not the whole source. */
   family?: string
   observedUSD: number | null
   projectedFullUSD: number | null
@@ -195,9 +195,9 @@ export function asQuotaApiValue(value: unknown, windowName: string): QuotaApiVal
   }
 }
 
-/** Old whole-source values remain readable but cannot supply a family window's value. */
+/** Old whole-source values remain readable but cannot supply a scoped window's value. */
 export function quotaValueForWindow(value: QuotaApiValue | undefined, windowName: string): QuotaApiValue | undefined {
-  const family = windowFamily(windowName)
+  const family = windowModelScope(windowName)
   return family === undefined || value?.family === family ? value : undefined
 }
 
@@ -352,9 +352,11 @@ export interface PricedRecord {
   nonUsd: boolean
 }
 
-// Exact config rates first, then a catalog row that actually prices tokens.
-// An all-zero row is a subscription marker, not a price; hostCostUSD is never
-// substituted and no underlying-model alias is guessed.
+// Exact config rates first, then a catalog row that actually prices tokens
+// (selectPrice skips all-zero subscription rows). hostCostUSD is never
+// substituted and no underlying-model alias is guessed. Like costs.ts: the host
+// stores `output` without reasoning and bills both at the output rate, and picks
+// the tier by the whole prompt, cached or not.
 export function priceRecord(
   record: TokenTelemetryRecord,
   rates: ReadonlyMap<string, TokenRateConfig>,
@@ -364,21 +366,22 @@ export function priceRecord(
   if (!counts || !whole(counts.input) || !whole(counts.output) || !whole(counts.cacheRead) || !whole(counts.cacheWrite)) {
     return undefined
   }
+  const output = counts.output + (finite(counts.reasoning) && counts.reasoning > 0 ? counts.reasoning : 0)
   const identity = record.providerID && record.modelID
     ? JSON.stringify([record.providerID, record.modelID, record.variant ?? null])
     : undefined
   const rate = identity === undefined ? undefined : rates.get(identity)
   if (rate) {
     if (rate.currency !== "USD") return { usd: 0, cacheIncomplete: false, nonUsd: true }
-    const usd = (counts.input * rate.inputPerMillion + counts.output * rate.outputPerMillion) / 1_000_000
+    const usd = (counts.input * rate.inputPerMillion + output * rate.outputPerMillion) / 1_000_000
     if (!Number.isFinite(usd) || usd < 0) return undefined
     return { usd, cacheIncomplete: counts.cacheRead + counts.cacheWrite > 0, nonUsd: false }
   }
   if (!record.providerID || !record.modelID) return undefined
-  const row = selectPrice(prices?.get(`${record.providerID}/${record.modelID}`), counts.input + counts.cacheRead)
+  const row = selectPrice(prices?.get(`${record.providerID}/${record.modelID}`),
+    counts.input + counts.cacheRead + counts.cacheWrite)
   if (!row) return undefined
-  if (row.input === 0 && row.output === 0 && row.cacheRead === 0 && row.cacheWrite === 0) return undefined
-  const usd = (counts.input * row.input + counts.output * row.output +
+  const usd = (counts.input * row.input + output * row.output +
     counts.cacheRead * row.cacheRead + counts.cacheWrite * row.cacheWrite) / 1_000_000
   if (!Number.isFinite(usd) || usd < 0) return undefined
   return {
@@ -414,7 +417,7 @@ function summarizeRecords(
   prices: PriceTable | undefined,
   windowName?: string,
 ): RecordSummary {
-  const family = windowName === undefined ? undefined : windowFamily(windowName)
+  const family = windowName === undefined ? undefined : windowModelScope(windowName)
   const summary = emptySummary()
   for (const record of records) {
     if (record.providerID === null || record.modelID === null) {
@@ -425,8 +428,8 @@ function summarizeRecords(
     }
     if (!providers.has(record.providerID)) continue
     if (exempt.has(`${record.providerID}/${record.modelID}`)) continue
-    // A family-scoped window only values work from its own model family; a
-    // multi-family source must not borrow the other family's spend.
+    // A scoped window only values work from its own model family or model; it
+    // must not borrow the other models' spend.
     if (family !== undefined && !modelMatchesFamily(record.modelID, family)) continue
     summary.records += 1
     const partial = record.partial || record.usageStatus !== "reported" || record.counts === null
@@ -568,7 +571,7 @@ function buildApiValue(
   const measuredUSD = carryUSD + summary.usd
   const measuredComplete = carryComplete && summary.unpricedRecords === 0 &&
     summary.partialRecords === 0 && !summary.cacheIncomplete
-  const family = windowFamily(windowName)
+  const family = windowModelScope(windowName)
   return {
     ...(family === undefined ? {} : { family }),
     ...(coverageProven ? { coverageProven: true as const } : {}),

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Schema } from "effect"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
-import { consumeTokenEvents } from "../../src/telemetry/collector.ts"
+import { consumeTokenEvents, startTokenCollector } from "../../src/telemetry/collector.ts"
 import { CompactionLedger } from "../../src/telemetry/compaction.ts"
 import { TokenLedger } from "../../src/telemetry/ledger.ts"
 import { TurnLedger } from "../../src/telemetry/turns.ts"
@@ -107,6 +107,74 @@ async function* events(items: readonly unknown[] = [
   yield* items
 }
 
+test("collector reconnects after a stream error and stops on disposal", { timeout: 3_000 }, async () => {
+  const storage = new MemoryStorage()
+  const ledger = new TokenLedger(storage, { now: () => E })
+  let persisted!: () => void
+  const done = new Promise<void>((resolve) => { persisted = resolve })
+  let subscriptions = 0
+  const collector = startTokenCollector({
+    event: { subscribe: (async function* () {
+      if (++subscriptions === 1) throw new Error("disconnected")
+      yield* events()
+    }) as never },
+    storage, session: { get: async () => ({ projectID: "p" }) as never, context: async () => [] as never },
+  }, ledger, async () => { persisted() })
+  try {
+    const timeout = AbortSignal.timeout(1_500)
+    await Promise.race([done, new Promise((_, reject) => timeout.addEventListener("abort", () => reject(timeout.reason)))])
+    assert.equal((await ledger.list()).length, 1)
+  } finally {
+    await collector.dispose()
+  }
+  assert.equal(subscriptions, 2)
+})
+
+test("an in-place retry without a terminal uses the retry's model", async () => {
+  const storage = new MemoryStorage()
+  const ledger = new TokenLedger(storage, { now: () => E })
+  const ctx = { event: {} as never, storage, session: {
+    get: async () => ({ projectID: "p" }) as never, context: async () => [] as never,
+  } }
+  const identity = { sessionID: "session-a", assistantMessageID: "message-a" }
+  const retry = { type: "session.retry.scheduled", id: "retry", created: E - 20, data: { ...identity, attempt: 1 } }
+  const ended = { type: "session.step.ended", id: "done", created: E, data: { ...identity, tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } }
+  await consumeTokenEvents(ctx, ledger, events([
+    { type: "session.step.started", id: "first", created: E - 30, data: { ...identity, model: { providerID: "p", id: "first" } } },
+    retry,
+    { type: "session.step.started", id: "second", created: E - 20, data: { ...identity, model: { providerID: "p", id: "second" } } },
+    retry,
+    ended,
+  ]), new AbortController().signal)
+  assert.equal((await ledger.get("done"))?.modelID, "second")
+  await consumeTokenEvents({
+    ...ctx, session: {
+      ...ctx.session,
+      context: async () => [{ type: "assistant", id: identity.assistantMessageID, model: { providerID: "p", id: "first" } }] as never,
+    },
+  }, new TokenLedger(storage, { now: () => E }), events([ended]), new AbortController().signal)
+  assert.equal((await ledger.get("done"))?.modelID, "second", "a replay without a retry start cannot replace its model")
+})
+
+test("instances can enrich a replay but cannot replace exact child attribution with fallback", async () => {
+  const storage = new MemoryStorage()
+  const collect = (exact: boolean) => consumeTokenEvents({
+    event: {} as never, storage, session: {
+      get: async () => {
+        if (!exact) throw new Error("unavailable")
+        return { projectID: "actual", parentID: "parent", agent: "child" } as never
+      },
+      context: async () => [{ type: "assistant", id: "message-a", agent: "invoker" }] as never,
+    },
+  }, new TokenLedger(storage, { now: () => E }), events(), new AbortController().signal,
+  undefined, undefined, undefined, undefined, "fallback")
+  await collect(false)
+  await collect(true)
+  await collect(false)
+  const row = await new TokenLedger(storage).get("step-ended")
+  assert.deepEqual([row?.hostProjectID, row?.hostAgentID, row?.parentSessionID], ["actual", "child", "parent"])
+})
+
 test("collector attributes the exact assistant message without inferring its model", async () => {
   const storage = new MemoryStorage()
   const sessionLookups: string[] = []
@@ -210,7 +278,7 @@ test("collector binds a step to this instance's project when the host has none",
   assert.deepEqual(await new TokenLedger(storage).list({ projectID: null }), [])
 })
 
-test("agent switches and child-session steps match only their exact message IDs", async () => {
+test("root agent switches use exact messages, and child attribution needs the session agent", async () => {
   const storage = new MemoryStorage()
   const steps = [
     { id: "step-one", created: 2_000_000_000_000, type: "session.step.ended", data: { sessionID: "parent", assistantMessageID: "message-one", tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } } },
@@ -231,7 +299,7 @@ test("agent switches and child-session steps match only their exact message IDs"
 
   const rows = await new TokenLedger(storage).list({ projectID: "project-a" })
   assert.deepEqual(Object.fromEntries(rows.map(({ hostEventID, hostAgentID }) => [hostEventID, hostAgentID])), {
-    "step-one": "reviewer", "step-two": "writer", "child-step": "reviewer", "missing-step": null,
+    "step-one": "reviewer", "step-two": "writer", "child-step": null, "missing-step": null,
   })
   assert.equal(rows.find(({ hostEventID }) => hostEventID === "child-step")?.parentSessionID, "parent")
 })

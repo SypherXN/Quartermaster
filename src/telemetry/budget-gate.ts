@@ -14,6 +14,7 @@ export class TokenBudgetGate {
   private readonly budgets: readonly TokenBudgetConfig[] | undefined
   private readonly projectID: string
   private pricing?: TokenBudgetPricing
+  private warningKey: string
 
   constructor(
     budgets: readonly TokenBudgetConfig[] | undefined,
@@ -25,12 +26,21 @@ export class TokenBudgetGate {
     this.projectID = projectID
     this.records = records
     this.pricing = pricing
+    this.warningKey = this.currentWarningKey()
   }
 
   update(records: readonly TokenTelemetryRecord[]): boolean {
-    const previous = JSON.stringify(this.reasons(Date.now()))
     this.records = records
-    return previous !== JSON.stringify(this.reasons(Date.now()))
+    const next = this.currentWarningKey()
+    if (next === this.warningKey) return false
+    this.warningKey = next
+    return true
+  }
+
+  private currentWarningKey(): string {
+    // Advisories do not alter model selection. Reload on a warning transition,
+    // not for moving clocks, accumulating counts or changing subtotals.
+    return JSON.stringify(this.reasons(Date.now()).map(({ id, code }) => [id, code]))
   }
 
   async refresh(

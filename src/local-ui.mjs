@@ -19,6 +19,36 @@ const maxResponseBytes = 2_000_000
 // The report publishes sha256(sessionID).slice(0, 12) instead of raw ids; hash
 // host ids the same way so a title can be joined without exposing the id.
 const sessionKey = (sessionID) => createHash("sha256").update(sessionID).digest("hex").slice(0, 12)
+
+async function attachSessionTitles(items, upstream, upstreamJSON) {
+  const missing = new Map(items.map((item) => [item.sessionKey, item]))
+  const url = new URL("/api/session", upstream)
+  url.searchParams.set("limit", "200")
+  const seen = new Set()
+  // ponytail: bounded best-effort scan; use a host batch lookup if inventories
+  // outgrow it. A slow or broken title lookup must not hold the dashboard.
+  const deadline = Date.now() + 2_500
+  while (missing.size && seen.size < 32) {
+    const timeoutMs = deadline - Date.now()
+    if (timeoutMs <= 0) return
+    const page = await upstreamJSON(url, { timeoutMs })
+    const rows = Array.isArray(page) ? page : Array.isArray(page?.data) ? page.data : []
+    for (const row of rows) {
+      if (typeof row?.id !== "string" || typeof row.title !== "string" || !row.title.trim()) continue
+      const key = sessionKey(row.id)
+      const item = missing.get(key)
+      if (item) {
+        item.sessionTitle = row.title.trim()
+        missing.delete(key)
+      }
+    }
+    const cursor = page?.cursor?.next
+    if (!rows.length || typeof cursor !== "string" || !cursor || seen.has(cursor)) return
+    seen.add(cursor)
+    url.searchParams.set("cursor", cursor)
+  }
+}
+
 // Chat directories are registered as projects of their own, and the permission
 // reviewer's sandboxes (qm-managed-*, qm-isolation-*, opencode-reviewer-*) are not
 // real usage. Both are recognised by directory, which only the host's project list
@@ -650,6 +680,10 @@ function historyWindow(value, counter, input) {
     if (wholeNumber(value.instanceAnchorAt) && value.instanceAnchorAt <= value.lastObservedAt) row.instanceAnchorAt = value.instanceAnchorAt
     else counter.bad++
   }
+  if (value.unobservedMs !== undefined) {
+    if (wholeNumber(value.unobservedMs) && value.unobservedMs <= value.nextObservedAt - value.lastObservedAt) row.unobservedMs = value.unobservedMs
+    else counter.bad++
+  }
   if (value.apiValue !== undefined) {
     const apiValue = quotaApiValue(value.apiValue, input.windowName)
     if (apiValue && apiValue.observedAt === value.lastObservedAt) row.apiValue = apiValue
@@ -978,13 +1012,18 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         const estimate = quotaEstimate(window.estimate)
         // The backend gates dollars to a fresh source at the exact observation
         // clock; the gateway repeats the check so a stale value cannot cross it.
+        // The one exception is a value the backend marks as held from an earlier
+        // reading, where the marker must name that value's own, older clock.
         const value = quotaApiValue(window.apiValue, window.name)
-        const apiValue = !source.stale && source.authenticated !== false && value?.observedAt === source.checkedAt ? value : undefined
+        const held = value !== undefined && window.apiValueHeldFrom === value.observedAt && value.observedAt < source.checkedAt
+        const apiValue = !source.stale && source.authenticated !== false && (value?.observedAt === source.checkedAt || held)
+          ? value : undefined
         const instanceAnchorAt = wholeNumber(window.instanceAnchorAt) && wholeNumber(source.checkedAt) &&
           window.instanceAnchorAt <= source.checkedAt ? window.instanceAnchorAt : undefined
         return { name: window.name, usedPercent: window.usedPercent, state: window.state,
           resetsAt: window.resetsAt, ...(typeof window.resetEstimated === "boolean" ? { resetEstimated: window.resetEstimated } : {}),
           ...(estimate ? { estimate } : {}), ...(apiValue ? { apiValue } : {}),
+          ...(apiValue && held ? { apiValueHeldFrom: value.observedAt } : {}),
           ...(instanceAnchorAt === undefined ? {} : { instanceAnchorAt }) }
       })
       const bankedResets = sanitizeBankedResets(source.bankedResets)
@@ -1260,7 +1299,6 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         })
         // Awaited only once status is known to be good; a rejection before then is not unhandled.
         reportRequest.catch(() => {})
-        const sessionRequest = upstreamJSON(new URL("/api/session", upstream)).catch(() => null)
         const plans = await statusRequest
         if (plans?.apiVersion !== 1 || !plans.plans || !plans.agents || !plans.workTypes)
           // Without this the page can only say "unavailable"; the status RPC's own
@@ -1278,15 +1316,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
         // table can name a row instead of showing only an id prefix.
         if (report?.sessions?.items?.length) {
           try {
-            const listed = await sessionRequest
-            const rows = Array.isArray(listed) ? listed : Array.isArray(listed?.data) ? listed.data : []
-            const titles = new Map(rows
-              .filter((row) => typeof row?.id === "string" && typeof row.title === "string" && row.title.trim())
-              .map((row) => [sessionKey(row.id), row.title.trim()]))
-            for (const item of report.sessions.items) {
-              const title = titles.get(item.sessionKey)
-              if (title) item.sessionTitle = title
-            }
+            await attachSessionTitles(report.sessions.items, upstream, upstreamJSON)
           } catch { /* decoration only: never blank the page for a title */ }
         }
         send(res, 200, { ...envelope, generatedAt: new Date().toISOString(),

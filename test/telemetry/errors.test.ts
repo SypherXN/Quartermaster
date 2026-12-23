@@ -93,6 +93,30 @@ test("no observed retry hook event produces no fabricated error row", async () =
   await collector.dispose()
 })
 
+test("multiple hook listeners count the same callback object once, but identical attempts separately", async () => {
+  const storage = new MemoryStorage()
+  const callbacks: Array<(value: unknown) => Promise<void>> = []
+  const context = (known: boolean) => ({ storage, session: {
+    get: async () => {
+      if (!known) throw new Error("inaccessible session")
+      return { projectID: "project-a" }
+    },
+    hook: async (_name: string, callback: (value: unknown) => Promise<void>) => {
+      callbacks.push(callback)
+      return { dispose() {} }
+    },
+  } }) as never
+  const first = await startProviderErrorCollector(context(false))
+  const second = await startProviderErrorCollector(context(true))
+  for (const retry of [event(429), event(429)]) {
+    for (const callback of callbacks) await callback(retry)
+  }
+  assert.equal((await first.ledger.list()).length, 2)
+  assert.equal((await first.ledger.list({ projectID: "project-a" })).length, 2)
+  await first.dispose()
+  await second.dispose()
+})
+
 test("retry remains recorded but unattributed when session lookup fails", async () => {
   const storage = new MemoryStorage()
   let callback: ((value: unknown) => Promise<void>) | undefined

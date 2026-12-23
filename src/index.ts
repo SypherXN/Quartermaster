@@ -235,11 +235,12 @@ export default Plugin.define({
         }
       }
       const quotaValues = new QuotaValueTracker(config, Date.now())
+      // These two prices are frozen into the row and never revised, so they wait
+      // (bounded by the fetch timeout) for models.dev instead of peeking.
       const quotaPriceFor = async (providerID: string, modelID: string) => {
         const list = ctx.model.list.bind(ctx.model) as CatalogModelList
         const table = await readQuotaPriceTable(list, Date.now, {
           fetchApiPrices: config.fetchApiPrices,
-          wait: false,
           fetch: globalThis.fetch,
         })
         return table.get(`${providerID}/${modelID}`)
@@ -251,7 +252,7 @@ export default Plugin.define({
           ctx.model.list.bind(ctx.model) as CatalogModelList,
           servedModel,
           Date.now,
-          { fetchApiPrices: config.fetchApiPrices, wait: false, fetch: globalThis.fetch },
+          { fetchApiPrices: config.fetchApiPrices, fetch: globalThis.fetch },
         ),
       })
       releaseLedger = () => ledger.release()
@@ -271,7 +272,7 @@ export default Plugin.define({
         ? new TokenBudgetGate(
           config.budgets,
           projectID,
-          await ledger.list({ projectID }, { fresh: true }),
+          await ledger.list({ projectID, includeUnknownProject: true }, { fresh: true }),
           await readBudgetPricing(config.tokenRates ?? [], ctx),
         )
         : undefined
@@ -324,7 +325,7 @@ export default Plugin.define({
           // Budget enforcement reads storage directly: a write that left no
           // change marker is still counted on this refresh.
           const changed = await budgetGate.refresh(
-            await ledger.list({ projectID }, { fresh: true }),
+            await ledger.list({ projectID, includeUnknownProject: true }, { fresh: true }),
             await readBudgetPricing(config.tokenRates ?? [], ctx),
           )
           if (changed) await routing?.refreshBudgets()

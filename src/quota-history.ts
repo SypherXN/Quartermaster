@@ -6,6 +6,7 @@ import {
   type QuotaApiValue, type QuotaApiValueSnapshot, type QuotaValueRecovery,
 } from "./quota-values.ts"
 import { rawLedgerRevision } from "./telemetry/ledger.ts"
+import { exclusive } from "./telemetry/lock.ts"
 import type { TokenTelemetryRecord } from "./telemetry/types.ts"
 import type { UsageReadResult, UsageSourceID, UsageWindow, UsageWindowState } from "./usage.ts"
 
@@ -44,6 +45,13 @@ const HOUR_MS = 3_600_000
 const PAGE_SIZE = 1_000
 const MIN_ESTIMATE_SPAN_MS = 15 * 60_000
 const MAX_API_VALUE_SNAPSHOTS = 4
+// Readers of one account disagree: a cached reading can carry a fresh clock and
+// an old percentage for several minutes after a newer one. A drop that no later
+// deadline proves must therefore hold this long, unanswered, before it closes.
+export const QUOTA_DROP_CONFIRM_MS = 10 * 60_000
+// Reported deadlines jitter by seconds; a new cycle moves them by far more.
+const SAME_DEADLINE_MS = 60_000
+const NEW_DEADLINE_MS = HOUR_MS
 
 export interface QuotaHistoryObservationValue {
   apiValue: QuotaApiValue
@@ -94,7 +102,8 @@ export interface QuotaHistoryPoint {
  * true means the reported reset deadline fell inside that gap (an estimated
  * deadline when `resetEstimated`); false means only the percentage dropped, which
  * a rolling window also does without any reset, so treat it as inferred.
- * `nextObservedAt` is the observation that proved the boundary. If that
+ * `nextObservedAt` is the observation that proved the boundary; for a drop that
+ * had to hold (see QUOTA_DROP_CONFIRM_MS) it is the first low reading. If that
  * observation's point failed to persist, the first durable point of the new cycle
  * may be a later one: the row is frozen the moment it is written.
  * `apiValue` is the previous durable point's value verbatim, absent when unknown.
@@ -114,6 +123,15 @@ export interface QuotaHistoryWindow {
   resetEstimated: boolean
   nextResetsAt: number | null
   deadlineCrossed: boolean
+  /** Set when the drop held for QUOTA_DROP_CONFIRM_MS before closing, so it is not a lone stale reading. */
+  confirmed?: true
+  /**
+   * Upper bound on the time before the close that `lastPercent` does not cover:
+   * up to a reported deadline that was crossed, otherwise up to
+   * `nextObservedAt`. Usage in that span is unknown, so "used at close" can
+   * understate and unused quota can overstate. Derived on read, never stored.
+   */
+  unobservedMs?: number
   apiValue?: QuotaApiValue
   finalEstimate?: QuotaApiValue
   instanceAnchorAt?: number
@@ -324,6 +342,16 @@ interface Head {
   latestEstimate?: QuotaApiValue
   instanceAnchorAt: number
   currentValue?: QuotaApiValue
+  /**
+   * A drop that is not yet proven; see QUOTA_DROP_CONFIRM_MS. `percent` and
+   * `resetsAt` are its first reading's, `last` the clock of its latest one.
+   */
+  drop?: { since: number; last: number; percent: number; resetsAt: number | null }
+  /**
+   * Latest clock of a reading that was held or ignored. A checkpoint may be asked
+   * for at it; it is not a recorded observation and no other rule reads it.
+   */
+  seenAt?: number
 }
 
 interface StoredCumulative extends QuotaHistoryCumulative {
@@ -484,7 +512,16 @@ function asHead(value: unknown): Head | undefined {
   const instanceAnchorAt = whole(value.instanceAnchorAt) && value.instanceAnchorAt <= value.lastObservedAt
     ? value.instanceAnchorAt : value.lastObservedAt
   const currentValue = asQuotaApiValue(value.currentValue, value.windowName)
+  const drop = value.drop
   return {
+    ...(isRecord(drop) && whole(drop.since) && drop.since > value.lastObservedAt &&
+      nonnegative(drop.percent) && drop.percent < value.lastPercent &&
+      (drop.resetsAt === null || whole(drop.resetsAt))
+      ? { drop: {
+        since: drop.since, last: whole(drop.last) && drop.last >= drop.since ? drop.last : drop.since,
+        percent: drop.percent, resetsAt: drop.resetsAt as number | null,
+      } } : {}),
+    ...(whole(value.seenAt) ? { seenAt: value.seenAt } : {}),
     sourceID: value.sourceID,
     windowName: value.windowName,
     lastObservedAt: value.lastObservedAt,
@@ -607,6 +644,9 @@ function asWindow(value: unknown): QuotaHistoryWindow | undefined {
     resetEstimated: value.resetEstimated,
     nextResetsAt: value.nextResetsAt as number | null,
     deadlineCrossed: value.deadlineCrossed,
+    ...(value.confirmed === true ? { confirmed: true as const } : {}),
+    unobservedMs: (value.deadlineCrossed && !value.resetEstimated ? value.resetsAt as number : value.nextObservedAt) -
+      value.lastObservedAt,
     ...(apiValue === undefined ? {} : { apiValue }),
     ...(finalEstimate === undefined ? {} : { finalEstimate }),
     ...(whole(value.instanceAnchorAt) && value.instanceAnchorAt <= value.lastObservedAt
@@ -614,6 +654,41 @@ function asWindow(value: unknown): QuotaHistoryWindow | undefined {
     ...(finalEstimateReason === undefined ? {} : { finalEstimateReason }),
     ...(measured === undefined ? {} : { measured }),
   }
+}
+
+// Rows saved before the reset-drop threshold closed a window on any rounding dip.
+// They stay stored, but are not windows.
+function servedWindow(value: unknown): QuotaHistoryWindow | undefined {
+  const row = asWindow(value)
+  return row && (row.deadlineCrossed || row.lastPercent - row.nextPercent >= RESET_DROP_PERCENT) ? row : undefined
+}
+
+const sameDeadline = (left: number | null, right: number | null) =>
+  left !== null && right !== null && Math.abs(left - right) <= SAME_DEADLINE_MS
+
+/**
+ * Stored closes that conflicting readings produced, keyed by lastObservedAt.
+ * They stay stored, but are not windows. Two shapes are provably repeats:
+ * a deadline that an earlier close had already replaced comes back and closes
+ * again with no more usage than before; or a drop under one deadline lands above
+ * zero and the same deadline later closes from at least the old level. The
+ * second shape is what a lone stale reading leaves, so it never applies to a
+ * `confirmed` row. An early reset to zero under an unchanged deadline matches
+ * neither.
+ */
+function replayedCloses(rows: readonly QuotaHistoryWindow[]): Set<number> {
+  const replayed = new Set<number>()
+  rows.forEach((row, index) => {
+    if (row.deadlineCrossed || row.resetEstimated || row.resetsAt === null) return
+    const superseded = rows.slice(0, index).some((earlier) => !earlier.resetEstimated &&
+      sameDeadline(earlier.resetsAt, row.resetsAt) && row.lastPercent <= earlier.lastPercent &&
+      (earlier.nextResetsAt === null || earlier.nextResetsAt - row.resetsAt! > NEW_DEADLINE_MS))
+    const cameBack = row.confirmed !== true && row.nextPercent > 0 && sameDeadline(row.nextResetsAt, row.resetsAt) &&
+      rows.slice(index + 1).some((later) => sameDeadline(later.resetsAt, row.resetsAt) &&
+        later.lastPercent >= row.lastPercent)
+    if (superseded || cameBack) replayed.add(row.lastObservedAt)
+  })
+  return replayed
 }
 
 function asStat(value: unknown): StatBlock | undefined {
@@ -755,7 +830,6 @@ export class QuotaHistory {
   private readonly closedWindowRetentionMs: number
   private readonly maxClosedWindowsPerSeries: number
   private heads = new Map<string, Head>()
-  private missing = new Set<string>()
   // Last observation clock already valued per series, so a cached clock is seeded once.
   private seeded = new Map<string, number>()
   private pending = Promise.resolve()
@@ -824,7 +898,7 @@ export class QuotaHistory {
     const raw = await this.storage.get(seriesKey(sourceID, windowName))
     const head = asHead(raw)
     if (!head || head.sourceID !== sourceID || head.windowName !== windowName ||
-      (at !== undefined && head.lastObservedAt !== at)) return undefined
+      (at !== undefined && head.lastObservedAt !== at && head.seenAt !== at)) return undefined
     // A close can be durable before its proving point and replacement head.
     if (await this.storage.get(windowKey(sourceID, windowName, head.lastObservedAt)) !== undefined) return undefined
     // Only legacy/damaged anchors need a fallback. Never use an earlier tracker
@@ -1004,11 +1078,7 @@ export class QuotaHistory {
           return { status: "unavailable", reason: "storage-unavailable" }
         }
         try {
-          const rows = await this.pageRows(
-            windowPrefix(input.sourceID, input.windowName), asWindow,
-            (row) => windowKey(row.sourceID, row.windowName, row.lastObservedAt),
-            (row) => row.lastObservedAt, input, limit,
-          )
+          const rows = await this.windowRows(input.sourceID, input.windowName, input, limit)
           const page = rows.length > limit ? rows.slice(0, limit) : rows
           const savedEstimate = await this.savedEstimateFor(input.sourceID, input.windowName, now)
           const savedMeasurement = await this.savedMeasurementFor(input.sourceID, input.windowName, now)
@@ -1129,6 +1199,25 @@ export class QuotaHistory {
   }
 
   /**
+   * Up to limit + 1 served closed rows, oldest first. A replay is only visible
+   * against its neighbours, so the whole series (bounded by retention) is read.
+   */
+  private async windowRows(
+    sourceID: string, windowName: string, input: QuotaHistoryQuery, limit: number,
+  ): Promise<QuotaHistoryWindow[]> {
+    const rows = (await this.scanAll(windowPrefix(sourceID, windowName))).flatMap((entry) => {
+      const row = servedWindow(entry.value)
+      return row && entry.key === windowKey(row.sourceID, row.windowName, row.lastObservedAt) ? [row] : []
+    }).sort((left, right) => left.lastObservedAt - right.lastObservedAt)
+    const replayed = replayedCloses(rows)
+    const cursor = input.cursor === undefined ? undefined : Number(input.cursor)
+    return rows.filter((row) => !replayed.has(row.lastObservedAt) &&
+      (cursor === undefined || row.lastObservedAt > cursor) &&
+      (input.from === undefined || row.lastObservedAt >= input.from) &&
+      (input.to === undefined || row.lastObservedAt <= input.to)).slice(0, limit + 1)
+  }
+
+  /**
    * One bounded page of rows under a series prefix, ordered by their padded
    * timestamp key. Collects limit + 1 so the caller knows whether another page
    * exists. A malformed row, or one whose key does not match its content, is
@@ -1232,7 +1321,21 @@ export class QuotaHistory {
     return { catalog, nextCatalogCursor }
   }
 
-  private async append(
+  // Plugin instances share storage, so one series is recorded by one at a time,
+  // always from the stored head: a cached one could be behind another instance.
+  private append(
+    sourceID: UsageSourceID,
+    window: UsageWindow,
+    at: number,
+    estimates: QuotaEstimates,
+    now: number,
+    values?: QuotaHistoryValueSource,
+  ): Promise<boolean> {
+    return exclusive(seriesKey(sourceID, window.name), () =>
+      this.appendLocked(sourceID, window, at, estimates, now, values))
+  }
+
+  private async appendLocked(
     sourceID: UsageSourceID,
     window: UsageWindow,
     at: number,
@@ -1242,12 +1345,9 @@ export class QuotaHistory {
   ): Promise<boolean> {
     const windowName = window.name
     const key = seriesKey(sourceID, windowName)
-    let head = this.heads.get(key)
-    if (head === undefined && !this.missing.has(key)) {
-      head = asHead(await this.storage.get(key))
-      if (head) this.heads.set(key, head)
-      else this.missing.add(key)
-    }
+    let head = asHead(await this.storage.get(key))
+    if (head) this.heads.set(key, head)
+    else this.heads.delete(key)
     // An out-of-order read is one older observation, not a new point.
     if (head !== undefined && at < head.lastObservedAt) return false
     // A cached snapshot re-reports the same clock: never a new point, but after a
@@ -1269,7 +1369,6 @@ export class QuotaHistory {
       const recovered = this.headFromPoint(existing, head)
       await this.storage.set(key, { version: 1, ...recovered })
       this.heads.set(key, recovered)
-      this.missing.delete(key)
       // The point survived a crash (or predates apiValue); value it now so the
       // tracker commits this observation instead of waiting for the next one.
       await this.seedObservation(sourceID, windowName, at, key, values)
@@ -1277,6 +1376,18 @@ export class QuotaHistory {
     }
 
     const percent = window.usedPercent as number
+    const resetsAt = window.resetsAt ?? null
+    // How far this reading's deadline is past the head's; unknown is 0.
+    const deadlineShift = head === undefined || head.lastResetsAt === null || resetsAt === null ||
+      head.lastResetEstimated || window.resetEstimated === true ? 0 : resetsAt - head.lastResetsAt
+    // A reading from a cycle the head has already left is a stale replay. Only
+    // while the head's cycle is still being read (held readings count, ignored
+    // ones do not), so a wrong head cannot wedge the series.
+    if (head !== undefined && deadlineShift < -NEW_DEADLINE_MS &&
+      at - (head.drop?.last ?? head.lastObservedAt) < QUOTA_DROP_CONFIRM_MS) {
+      await this.markSeen(key, head, at)
+      return false
+    }
     // The stable series is source + window. A cycle boundary needs a real
     // percentage drop, the single observation that crosses the previous reset
     // deadline, or a durable closure the caller already recorded. A one-point
@@ -1301,6 +1412,24 @@ export class QuotaHistory {
       pending = closure === "pending"
     }
     const cycleBoundary = natural || pending
+    // A drop from a known deadline that neither a crossed nor a later deadline
+    // explains waits for a second low reading. Only a reading that is no longer
+    // a drop of RESET_DROP_PERCENT from the head cancels the wait, and a crossed
+    // or later deadline ends it with a close at once. No point is recorded while
+    // it waits. A window that reports no deadline has nothing to compare and
+    // closes at once.
+    let drop: Head["drop"]
+    if (head !== undefined && natural && !pending && !crossedReset && head.lastResetsAt !== null &&
+      deadlineShift <= NEW_DEADLINE_MS) {
+      const held = head.drop ?? { since: at, last: at, percent, resetsAt }
+      if (at - held.since < QUOTA_DROP_CONFIRM_MS) {
+        await this.markSeen(key, head, at, { ...held, last: Math.max(held.last, at) })
+        return false
+      }
+      drop = held
+    }
+    // The new cycle began at the first low reading, not at the one confirming it.
+    const startedAt = drop?.since ?? at
     // The previous durable point can hold a projection the head never saw (a seed
     // enriched it afterwards). A failed read only matters when it would freeze a
     // new row, because that row must not be built from a guess.
@@ -1318,13 +1447,15 @@ export class QuotaHistory {
       resetsAt: window.resetsAt ?? null,
       resetEstimated: window.resetEstimated === true,
       cycleBoundary,
-      instanceAnchorAt: cycleBoundary ? at : head?.instanceAnchorAt ?? at,
+      instanceAnchorAt: cycleBoundary ? startedAt : head?.instanceAnchorAt ?? at,
       estimate,
       ...(prepared === undefined ? {} : { apiValue: prepared.apiValue }),
       ...(prepared?.apiValueSnapshots?.length ? { apiValueSnapshots: prepared.apiValueSnapshots } : {}),
     }
     if (natural && !pending && settledHead !== undefined) {
-      await this.settleWindow(settledHead, previous, point, crossedReset)
+      const next = drop === undefined ? point
+        : { observedAt: drop.since, percent: drop.percent, resetsAt: drop.resetsAt }
+      await this.settleWindow(settledHead, previous, next, crossedReset, drop !== undefined)
     }
     const next = this.headFromPoint(point, settledHead)
     // Point first, head second: a crash between the two leaves the point behind,
@@ -1334,10 +1465,21 @@ export class QuotaHistory {
       version: 1, ...next,
     })
     this.heads.set(key, next)
-    this.missing.delete(key)
     prepared?.commit()
     if (prepared !== undefined) this.seeded.set(key, at)
     return true
+  }
+
+  /**
+   * Keep the clock of a held or ignored reading (and the hold it belongs to) on
+   * the head, leaving everything it records as observed untouched.
+   */
+  private async markSeen(key: string, head: Head, at: number, drop = head.drop): Promise<void> {
+    const seenAt = Math.max(head.seenAt ?? at, at)
+    if (seenAt === head.seenAt && drop?.last === head.drop?.last) return
+    const next = { ...head, ...(drop === undefined ? {} : { drop }), seenAt }
+    await this.storage.set(key, { version: 1, ...next })
+    this.heads.set(key, next)
   }
 
   /**
@@ -1422,6 +1564,8 @@ export class QuotaHistory {
       instanceAnchorAt: point.instanceAnchorAt ?? (point.cycleBoundary ? point.observedAt : prior?.instanceAnchorAt ?? point.observedAt),
       ...(point.apiValue === undefined ? {} : { currentValue: point.apiValue }),
       ...(latestEstimate === undefined ? {} : { latestEstimate }),
+      // Another reader may still be showing the clock it was ignored at.
+      ...(point.cycleBoundary || prior?.seenAt === undefined ? {} : { seenAt: prior.seenAt }),
     }
   }
 
@@ -1469,8 +1613,9 @@ export class QuotaHistory {
   private async settleWindow(
     head: Head,
     previous: QuotaHistoryPoint | undefined,
-    point: QuotaHistoryPoint,
+    point: Pick<QuotaHistoryPoint, "observedAt" | "percent" | "resetsAt">,
     deadlineCrossed: boolean,
+    confirmed: boolean,
   ): Promise<void> {
     const key = windowKey(head.sourceID, head.windowName, head.lastObservedAt)
     const apiValue = quotaValueForWindow(previous?.apiValue, head.windowName)
@@ -1510,6 +1655,7 @@ export class QuotaHistory {
       resetEstimated: head.lastResetEstimated,
       nextResetsAt: point.resetsAt,
       deadlineCrossed,
+      ...(confirmed ? { confirmed: true as const } : {}),
       instanceAnchorAt: head.instanceAnchorAt,
       ...(apiValue === undefined ? {} : { apiValue }),
       ...(finalEstimate === undefined ? {} : { finalEstimate }),
@@ -1533,7 +1679,6 @@ export class QuotaHistory {
     const { point, recovered } = latest
     if (point.apiValue !== undefined) values?.recover?.(sourceID as UsageSourceID, windowName, { ...point, apiValue: point.apiValue })
     this.heads.set(key, recovered)
-    this.missing.delete(key)
     return recovered
   }
 

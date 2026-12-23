@@ -187,6 +187,7 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .check input{width:auto;margin:0}
 .usage-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
 #routing-panel-strategies #routing-strategies{margin-top:24px}
+@media(max-width:1320px){#routing-strategies,#routing-groups{grid-template-columns:1fr}}
 .usage-grid>.empty{grid-column:1/-1}
 .variants{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .variants .badge{margin:0;border-color:#9aa88a;background:transparent}
@@ -220,8 +221,11 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .ledger-wrap+.ledger-wrap{margin-top:24px}
 .ledger th{font:11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);text-align:left;font-weight:400;padding:8px 10px;border-bottom:2px solid var(--line);white-space:nowrap}
 .ledger td{padding:10px;border-bottom:1px solid var(--line);vertical-align:middle}
-.ledger .num{text-align:right;font-family:var(--mono)}
-.ledger th.num{text-align:right}
+.ledger td.mono,.ledger td .mono{overflow-wrap:break-word}
+.ledger .num{text-align:right;font-family:var(--mono);white-space:nowrap}
+.ledger td.num.prose{white-space:normal}
+.ledger th{vertical-align:bottom}
+.ledger th.num{text-align:right;white-space:normal}
 .ledger .cell-sub{display:block;margin-top:2px;font-size:11px;color:var(--muted);white-space:nowrap}
 .ledger tr.reset-imminent td{background:#f8f2e0;background:color-mix(in srgb,var(--accent-soft) 45%,var(--surface))}
 .ledger tr.reset-imminent td:first-child{border-left:4px solid var(--accent);padding-left:6px}
@@ -685,6 +689,7 @@ function known(value){return typeof value==='number'&&Number.isFinite(value)}
 function tidyNumbers(text){return typeof text==='string'?text.replace(/\d+\.\d{3,}/g,raw=>{const value=Number(raw);return Number.isFinite(value)?number(value,1):raw}):text}
 // A positive amount below one cent must not round to a literal "0": zero means exactly zero.
 function money(value){return typeof value==='number'&&Number.isFinite(value)&&value>0&&value<0.01?'<0.01':number(value)}
+function stepText(count){return `${number(count)} step${count===1?'':'s'}`}
 function stat(label,value,detail,accent=false){return h('div',{class:`stat${accent?' accent':''}`},h('div',{class:'eyebrow',text:label}),h('div',{class:'number',text:value}),h('p',{text:detail}))}
 // The page's one relative-age wording, shared so no figure invents its own format.
 function ageText(timestamp,now=Date.now()){
@@ -712,7 +717,7 @@ function paintOverview(){
  mount('#overview-stats',stat('Observed tokens',number(totals?.observedTokens),rangePending()?rangePendingText():telemetryIssue()?'Telemetry unavailable':'Input, output, reasoning and cache · partial telemetry',true),stat('Routing plans',plans?number(Object.keys(plans).length):'—','From the running host'),stat('Catalog providers',Array.isArray(providers)?number(providers.length):'—','Metadata · not a connectivity check'),stat('Estimated cost',report?(hostCost??costText(report.costs)):'—',hostCost?'Host-reported per step · not an invoice':'Partial estimate · not a bill'))
  const rows=[...providerDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0)), max=Math.max(0,...rows.map(item=>item.observedTokens||0))
   const providerLabel=item=>{const name=item.value||'Unattributed';if(item.unknownCacheRecords>0||item.cacheHitRate===null||!known(item.cacheHitRate))return name;return `${name} · ${Math.round(item.cacheHitRate*100)}% cache hit`}
-  mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
+  mount('#overview-chart',...(rows.length?rows.map(item=>bar(providerLabel(item),item.observedTokens,max)): [empty(telemetryIssue()?'Telemetry is unavailable.':'A little quiet, for now.',telemetryIssue()||'Refresh the workspace to see observed work.')]),h('p',{class:'chart-foot',text:'Observed input, output, reasoning and cache tokens, including older combinations on All. Cache hit rate is cache read divided by input plus cache read plus cache write. It is omitted when a step left cache unknown. A share of observed tokens is not a share of provider quota.'}))
   paintProjectLabel()
   paintOverviewBanked()
    paintProjects();paintAgents();paintProviders();paintDirect();paintBudgets();paintModels();paintModelsCost();paintModelsServed();paintModelsCompaction();paintPlugins()
@@ -735,19 +740,34 @@ function paintOverview(){
     return item?.servedModel&&Number.isSafeInteger(value)&&value>0&&known(item.records)?Math.min(value,item.records):0
   }
   const allAssumed=item=>assumedSteps(item)>0&&assumedSteps(item)>=item.records
-  const assumedText=item=>!assumedSteps(item)?'':allAssumed(item)?'version assumed':`version assumed for ${number(assumedSteps(item))} of ${number(item.records)} steps`
+  const assumedText=item=>!assumedSteps(item)?'':allAssumed(item)?'version assumed':`version assumed for ${number(assumedSteps(item))} of ${stepText(item.records)}`
   const assumedNode=item=>assumedSteps(item)?h('span',{class:'cell-sub',title:ASSUMED_TITLE,text:assumedText(item)}):null
   const versionBasis=assumed=>assumed?'Steps that did not record a version are shown under an assumed version and marked as assumed: older steps under the previous version, later ones under the version last recorded for that alias at or before them. Unknown holds steps with no version to assume, such as Fable, and steps with no earlier recorded version to assume from.':'Unknown holds steps that did not record a version.'
   const timingOnly=item=>item.records===0&&(item.performance?.outputTokensPerSecondSamples>0||item.performance?.observedTtftSamples>0)
+  // Archived days saved before usage was split name no model or provider, so no row has them.
+  function rowGaps(rowSum,kind){
+    const total=currentReport?.totals?.observedTokens, archived=currentReport?.archived?.unsplitObservedTokens
+    const omitted=known(total)?Math.max(0,total-rowSum):0, unsplit=known(archived)?Math.min(omitted,Math.max(0,archived)):0, gaps=[]
+    if(unsplit>0)gaps.push(`${number(unsplit)} archived tokens were saved before usage was split by ${kind}, so no row includes them.`)
+    if(omitted>unsplit)gaps.push(`${number(omitted-unsplit)} more tokens are in the report total but not in the ${kind} rows this report carries.`)
+    return gaps
+  }
   function paintModels(){
     const report=currentReport
     const all=[...modelRows()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0))
     // A row with no value is a step that never named a model; it cannot be
     // attributed to one, so keep it out of the table and report it separately.
     const rows=all.filter(item=>typeof item.value==='string'&&item.value)
-    // Sum the ranged rows so share, the KPI and the footer agree under any range.
-    const total=all.reduce((sum,item)=>sum+(item.observedTokens||0),0)
-    const unknown=total-rows.reduce((sum,item)=>sum+(item.observedTokens||0),0)
+    // totals.observedTokens covers the whole range. Archived slices that name a model are
+    // already in these rows; only unsplitObservedTokens has no row at all.
+    const rowSum=all.reduce((sum,item)=>sum+(item.observedTokens||0),0)
+    const total=known(report?.totals?.observedTokens)?Math.max(rowSum,report.totals.observedTokens):rowSum
+    const unnamed=Math.max(0,rowSum-rows.reduce((sum,item)=>sum+(item.observedTokens||0),0))
+    const gaps=[]
+    if(unnamed>0)gaps.push(`${number(unnamed)} tokens have no recorded model and are not listed.`)
+    gaps.push(...rowGaps(rowSum,'model'))
+    const unknownText=gaps.length?` ${gaps.join(' ')}`:''
+    const attention=document.querySelector('#models-attention')
     const usageRows=rows.filter(item=>!timingOnly(item))
     const split=rows.some(versionTracked)
     const named=usageRows.filter(item=>versionTracked(item)&&item.servedModel)
@@ -760,8 +780,12 @@ function paintOverview(){
       stat('Models in use',usageRows.length?number(new Set(usageRows.map(item=>item.value)).size):'—',`Distinct provider/model combinations${versions?` · Claude versions: ${versions}`:''}`,true),
       stat('Observed tokens',report?number(total):'—',`All token classes · ${RANGES[activeRange].label}`),
       stat('Top model',top?modelLabel(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens${assumedSteps(top)?` · ${assumedText(top)}`:''}`:'Share unknown'))
-    if(!rows.length){mount('#models-table',empty('No model data yet.','Refresh the workspace to read the ledger.'));return}
-     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Avg API / turn','num',split?`${TURN_COST_TITLE} ${TURN_COST_VERSION_NOTE}`:TURN_COST_TITLE],['Median effective output tok/s','num'],['Median time to first output','num']]
+    if(!rows.length){
+      mount('#models-table',total>0?empty('No named models in this range.',gaps.join(' ')):empty('No model data yet.','Refresh the workspace to read the ledger.'))
+      if(attention)attention.textContent=total>0?`No named models across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknownText} ${coverageNote()}`:''
+      return
+    }
+     const cols=[['Model',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num',CACHE_HIT_TITLE],['Host cost','num'],['API equiv.','num'],['Avg API / root turn','num',split?`${TURN_COST_TITLE} ${TURN_COST_VERSION_NOTE}`:TURN_COST_TITLE],['Median effective output tok/s','num'],['Median time to first output','num']]
     const body=rows.flatMap(item=>{
       const key=modelRowKey(item), name=modelLabel(item), open=expandedModels.has(key)
       const perf=item.performance, turn=turnCostCell(item)
@@ -772,7 +796,7 @@ function paintOverview(){
         h('td',{class:'num',text:number(item.records)}),
         h('td',{class:'num',text:number(item.observedTokens)}),
         h('td',{class:'num',text:share(item)===null?'—':`${share(item)}%`}),
-        h('td',{class:'num',text:known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'}),
+        cacheHitCell(item),
         h('td',{class:'num',text:typeof item.hostCostUSD==='number'?`${item.hostCostUSD.toFixed(2)} USD`:'—'}),
         h('td',{class:'num',text:apiCostText(item)}),
         h('td',{class:'num',title:turn.title},h('span',{text:turn.text}),...(turn.sub?[h('span',{class:'cell-sub',text:turn.sub})]:[])),
@@ -790,11 +814,13 @@ function paintOverview(){
       const unpriced=costs&&known(costs.unpricedRecords)?costs.unpricedRecords:0
       const priced=costs&&typeof costs.total==='number'?money(costs.total):'—'
       const notes=[]
-      if(costs&&unpriced>0)notes.push(`${number(unpriced)} steps had no usable rate and are not in the estimate.`)
+      if(costs&&unpriced>0)notes.push(`${stepText(unpriced)} had no usable rate and ${unpriced===1?'is':'are'} not in the estimate.`)
+      const archivedExcluded=known(item.archivedExcludedRecords)&&item.archivedExcludedRecords>0?item.archivedExcludedRecords:0
+      if(archivedExcluded>0)notes.push(`${number(archivedExcluded)} archived step${archivedExcluded===1?' is':'s are'} excluded from these current-rate amounts because per-step prices were not retained; API equiv. keeps their frozen amounts where recorded.`)
       notes.push('Amounts are known subtotals that exclude missing rates (including missing cache rates), so 0.00 does not mean free.')
-      notes.push('Reasoning is billed as output by providers but no rate states it, so it carries no line.')
+      notes.push('Reasoning is priced in the estimate at the output rate, so the Output cost subtotal includes it even though the Output token count does not.')
       const detail=h('div',{class:'project-detail'},
-        h('p',{class:'hint',text:`${number(item.records)} steps · ${number(item.observedTokens)} observed tokens${unknownCache>0?` · ${number(unknownCache)} steps with unknown cache`:''}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${number(item.hostCostMissing)} steps unpriced`:''}. Observed tokens are what the host reported for the step; the parts below are the counters the ledger recorded, priced at the configured or catalog rate.${versionTracked(item)?` Here that is the rate for ${item.value}, not for the version that answered. API equiv. uses the price recorded with each step, so the two can differ.`:''}${assumedSteps(item)?` The version is assumed for ${allAssumed(item)?'every step here':`${number(assumedSteps(item))} of ${number(item.records)} steps`}, because no version was recorded.`:''}`}),
+        h('p',{class:'hint',text:`${stepText(item.records)} · ${number(item.observedTokens)} observed tokens${unknownCache>0?` · ${stepText(unknownCache)} with unknown cache`:''}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${stepText(item.hostCostMissing)} unpriced`:''}. Observed tokens are what the host reported for the step; the parts below are the counters the ledger recorded, priced at the configured or catalog rate.${versionTracked(item)?` Here that is the rate for ${item.value}, not for the version that answered. API equiv. uses the price recorded with each step, so the two can differ.`:''}${assumedSteps(item)?` The version is assumed for ${allAssumed(item)?'every step here':`${number(assumedSteps(item))} of ${stepText(item.records)}`}, because no version was recorded.`:''}`}),
         h('table',{class:'ledger'},
           h('thead',{},h('tr',{},h('th',{scope:'col',text:'Component'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of split'}),h('th',{scope:'col',class:'num',text:'Known subtotal'}))),
           h('tbody',{},
@@ -805,14 +831,13 @@ function paintOverview(){
               h('td',{class:'num',text:key&&costs?money(costs[key]):'—'}))),
             h('tr',{},h('td',{text:'Known subtotal'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:'—'}),h('td',{class:'num',text:priced})))),
         h('p',{class:'hint',text:notes.join(' ')}))
-       return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),...(turnCostOf(item)?[h('p',{class:'hint',text:`Avg API / turn · ${turn.title}`})]:[])))]
+       return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},detail,...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),...(turnCostOf(item)?[h('p',{class:'hint',text:`Avg API / root turn · ${turn.title}`})]:[])))]
     })
     mount('#models-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
-       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first.${split?' A Claude model such as sonnet has one row per version that answered. '+versionBasis(rows.some(assumedSteps)):''} Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost. Avg API / turn is the observed average over completed turns that used only this model, at the same frozen API prices, with the min–max range below; it is not billed and not based on step counts.${split?` ${TURN_COST_VERSION_NOTE}`:''}`}),
+       h('caption',{class:'hint',text:`Observed tokens by provider and model over ${RANGES[activeRange].label}, highest first.${split?' A Claude model such as sonnet has one row per version that answered. '+versionBasis(rows.some(assumedSteps)):''} Expand a row for the token breakdown. Both medians use host measurements and are approximate. Effective output rate uses the time from dispatch to the end of the provider response body, including startup and transport but excluding tool settlement. Time to first output ends when the host sees the first visible output. A dash means unknown. Token share is not quota share. API equivalent prices each recorded step at the API price recorded for it — new records freeze their price when recorded and a missing price stays unknown; no historical backfill. Informational, not a bill, distinct from the host cost. Avg API / root turn is the observed average over completed root turns (single-model, root steps only, excluding spawned subagent spend) at the same frozen API prices, with the min–max range below; it is not billed and not based on step counts.${split?` ${TURN_COST_VERSION_NOTE}`:''}`}),
       h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,text:label,...(title?{title}:{})})))),
       h('tbody',{},...body))))
-    const attention=document.querySelector('#models-attention')
-    if(attention)attention.textContent=`Showing ${number(rows.length)} of ${number(all.length)} ${split?'model and version rows':'provider/model combinations'} across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknown>0?` ${number(unknown)} tokens have no recorded model and are not listed.`:''} Rows are recorded per step, so one session can appear under several models. ${coverageNote()}`
+    if(attention)attention.textContent=`Showing ${number(rows.length)} of ${number(all.length)} ${split?'model and version rows':'provider/model combinations'} across ${number(total)} observed tokens over ${RANGES[activeRange].label}.${unknownText} Rows are recorded per step, so one session can appear under several models. ${coverageNote()}`
   }
  // Same summarizer numbers as the raw compaction rows, rolled up without the effort
   // variant: the compaction ledger keys rows by variant, the model table does not.
@@ -825,12 +850,18 @@ function paintOverview(){
      const estimate=currencies.length===1?currencies[0]:null
     const host=costs.hostReported&&typeof costs.hostReported.amount==='number'?costs.hostReported:null
     const priced=number(costs.pricedRecords), unpriced=number(costs.unpricedRecords)
+    const archivedExcluded=known(costs.archivedExcludedRecords)&&costs.archivedExcludedRecords>0?costs.archivedExcludedRecords:0
+    // Equal incomplete counts can be different steps, so nothing may be missing on either side.
+    // Fallback-priced steps are in neither pricedRecords nor unpricedRecords; the host count catches them.
+    const comparable=!!host&&!!estimate&&estimate.currency===host.currency&&!archivedExcluded&&
+      costs.pricedRecords>0&&costs.unpricedRecords===0&&costs.cacheUnpricedRecords===0&&
+      host.missingRecords===0&&host.records===costs.pricedRecords&&!(currentReport.totals?.partialTokenRecords>0)
     const sources=[...new Set(currencies.map(item=>item.source).filter(value=>typeof value==='string'))]
     const rows=[
        ['Estimated total',byCurrency(item=>`${orZero(item.estimatedAmount).toFixed(2)} ${item.currency}`)],
-      ['Host-reported total',host?`${host.amount.toFixed(2)} ${host.currency}${host.missingRecords>0?` · ${number(host.missingRecords)} steps missing`:''}`:'—'],
-       ['Estimate minus host',host&&estimate?.currency&&estimate.currency===host.currency?`${(orZero(estimate.estimatedAmount)-host.amount).toFixed(2)} ${estimate.currency}`:'—'],
-       ['Cache-read savings',byCurrency(item=>`${orZero(item.estimatedCacheReadSavings).toFixed(2)} ${item.currency} · ${number(orZero(item.cacheSavingsRecords))} steps priced below input`)],
+      ['Host-reported total',host?`${host.amount.toFixed(2)} ${host.currency}${host.missingRecords>0?` · ${stepText(host.missingRecords)} missing`:''}`:'—'],
+       ['Estimate minus host',comparable?`${(orZero(estimate.estimatedAmount)-host.amount).toFixed(2)} ${estimate.currency}`:'—'],
+       ['Cache-read savings',byCurrency(item=>`${orZero(item.estimatedCacheReadSavings).toFixed(2)} ${item.currency} · ${stepText(orZero(item.cacheSavingsRecords))} priced below input`)],
       ['Priced steps',`${priced} of ${number(costs.pricedRecords+costs.unpricedRecords)}`],
       ['Unpriced tokens',known(costs.unpricedTokenPercentage)?`${Math.round(costs.unpricedTokenPercentage)}% · ${number(costs.unpricedTokens)} tokens`:'—'],
       ['Steps with unpriced cache usage',`${number(costs.cacheUnpricedRecords)} priced without cache rates`],
@@ -838,23 +869,25 @@ function paintOverview(){
       ['API-equivalent total',(()=>{const api=apiEquivalentOf(currentReport);return api?(api.amount===null?'price not recorded':`≈ ${api.amount.toFixed(2)} USD`):'—'})()],
       ['API equivalent · newest 90 days',(()=>{const api=apiEquivalentOf(currentReport);return api?(api.retained===null?'price not recorded':`≈ ${api.retained.toFixed(2)} USD`):'—'})()],
       ['Older than 90 days — cumulative',(()=>{const api=apiEquivalentOf(currentReport);if(!api)return '—';if(api.scope!=='selected-range-with-older-cumulative')return '—';return api.archived===null?'price not recorded':`≈ ${api.archived.toFixed(2)} USD${api.archived?` · ${number(api.archivedRecords)} records aggregated`:''}`})()],
-      ['API-equivalent coverage',(()=>{const api=apiEquivalentOf(currentReport);if(!api)return '—';const scope=api.scope==='selected-range-with-older-cumulative'?'recorded API prices across the whole selected range, including older-than-90-day totals':'recorded API prices over the range\'s retained steps';const bits=[`${scope} · ${number(api.priced)} of ${number(api.priced+api.unpriced)} steps priced`];if(api.legacyUnknown>0)bits.push(`${number(api.legacyUnknown)} with historical price not recorded`);if(api.partial>0)bits.push(`${number(api.partial)} partial`);if(api.cacheUnpriced>0)bits.push(`${number(api.cacheUnpriced)} steps without cache rates`);return bits.join(' · ')})()]
+      ['API-equivalent coverage',(()=>{const api=apiEquivalentOf(currentReport);if(!api)return '—';const scope=api.scope==='selected-range-with-older-cumulative'?'recorded API prices across the whole selected range, including older-than-90-day totals':'recorded API prices over the range\'s retained steps';const bits=[`${scope} · ${number(api.priced)} of ${stepText(api.priced+api.unpriced)} priced`];if(api.legacyUnknown>0)bits.push(`${number(api.legacyUnknown)} with historical price not recorded`);if(api.partial>0)bits.push(`${number(api.partial)} partial`);if(api.cacheUnpriced>0)bits.push(`${stepText(api.cacheUnpriced)} without cache rates`);return bits.join(' · ')})()]
     ]
     const table=h('table',{class:'ledger'},
-      h('caption',{class:'hint',text:'Every number below comes from catalog or config rates applied to recorded counters. The host total is what the provider itself reported; they are not the same measure.'}),
+      h('caption',{class:'hint',text:'Estimated amounts come from catalog or config rates applied to recorded counters. The host total is what the provider itself reported; they are not the same measure, and Estimate minus host is shown only when every step in the range has both a host cost and a complete estimate in the same currency.'}),
       h('thead',{},h('tr',{},h('th',{scope:'col',text:'Measure'}),h('th',{scope:'col',text:'Value'}))),
-      h('tbody',{},...rows.map(([label,value])=>h('tr',{},h('td',{text:label}),h('td',{class:'num mono',text:value})))))
+      h('tbody',{},...rows.map(([label,value])=>h('tr',{},h('td',{text:label}),h('td',{class:'num mono prose',text:value})))))
     // Older gateways omit both fields; malformed entries are skipped, never guessed at.
     const modelName=item=>[item.providerID,item.modelID].filter(value=>typeof value==='string'&&value).join('/')||'unknown model'
     const fallback=costs.apiEquivalentFallback&&typeof costs.apiEquivalentFallback==='object'&&costs.apiEquivalentFallback.basis==='api-equivalent-not-plan-cost'?costs.apiEquivalentFallback:null
     const fallbackModels=fallback&&Array.isArray(fallback.models)?fallback.models.filter(item=>item&&typeof item==='object'&&typeof item.providerID==='string'&&known(item.estimatedAmount)):[]
     const unpricedModels=Array.isArray(costs.unpricedModels)?costs.unpricedModels.filter(item=>item&&typeof item==='object'&&typeof item.providerID==='string'):[]
+    const archivedNote=archivedExcluded?`${number(archivedExcluded)} archived record${archivedExcluded===1?' is':'s are'} excluded from the current-rate estimate because per-step prices were not retained. Host-reported total includes their host USD where reported, so Estimate minus host is not compared across these scopes.`:''
     const blocks=[h('div',{class:'ledger-wrap'},table)]
+    if(archivedNote)blocks.push(h('p',{class:'hint','data-role':'archived-scope',text:archivedNote}))
     if(fallback&&fallbackModels.length){
       const cur=typeof fallback.currency==='string'&&fallback.currency?fallback.currency:'USD'
       const amount=(value,currency)=>`≈ ${value.toFixed(2)} ${typeof currency==='string'&&currency?currency:cur}`
       blocks.push(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
-        h('caption',{class:'hint',text:`Subscription models, priced at API rates for comparison only. This is an API-equivalent estimate, not what your plan cost, and it is not added to the estimated total above.${known(fallback.estimatedAmount)?` Estimate across these models: ${amount(fallback.estimatedAmount,cur)} from ${number(fallback.pricedRecords)} steps.`:''}`}),
+        h('caption',{class:'hint',text:`Subscription models, priced at API rates for comparison only. This is an API-equivalent estimate, not what your plan cost, and it is not added to the estimated total above.${known(fallback.estimatedAmount)?` Estimate across these models: ${amount(fallback.estimatedAmount,cur)} from ${stepText(fallback.pricedRecords)}.`:''}`}),
         h('thead',{},h('tr',{},h('th',{scope:'col',text:'Subscription model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'API-equivalent estimate'}))),
         h('tbody',{},...fallbackModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?number(item.tokens):'—'}),h('td',{class:'num mono',text:amount(item.estimatedAmount,item.currency)})))))))
     }
@@ -863,7 +896,7 @@ function paintOverview(){
       blocks.push(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
         h('caption',{class:'hint',text:'Models with no price. Their tokens are counted but add nothing to any estimate.'}),
         h('thead',{},h('tr',{},h('th',{scope:'col',text:'Unpriced model'}),h('th',{scope:'col',text:'Why'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}))),
-        h('tbody',{},...unpricedModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{text:why(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?`${number(item.tokens)}${known(item.unknownTokenRecords)&&item.unknownTokenRecords>0?` · ${number(item.unknownTokenRecords)} steps with unknown tokens`:''}`:'—'})))))))
+        h('tbody',{},...unpricedModels.map(item=>h('tr',{},h('td',{text:modelName(item)}),h('td',{text:why(item)}),h('td',{class:'num',text:known(item.records)?number(item.records):'—'}),h('td',{class:'num',text:known(item.tokens)?`${number(item.tokens)}${known(item.unknownTokenRecords)&&item.unknownTokenRecords>0?` · ${stepText(item.unknownTokenRecords)} with unknown tokens`:''}`:'—'})))))))
     }
     mount('#models-cost',...blocks)
   }
@@ -963,23 +996,26 @@ function paintOverview(){
   function paintModelsCompaction(){
     const usage=currentReport?.compaction
     const items=Array.isArray(usage?.dimensions?.items)?usage.dimensions.items.filter(item=>item&&typeof item==='object'):[]
-    if(!items.length){mount('#models-compaction',empty(currentReport?'No compaction in this range.':'No compaction yet.',currentReport?'A compaction call appears here once the host reports its own token counts.':'Refresh the workspace after a session is compacted.'));return}
+    const failed=known(usage?.failedRecords)&&usage.failedRecords>0?usage.failedRecords:0
+    if(!items.length){
+      mount('#models-compaction',failed?empty('No completed compaction in this range.',`${number(failed)} failed compaction attempt${failed===1?'':'s'} recorded.`):empty(currentReport?'No compaction in this range.':'No compaction yet.',currentReport?'A compaction call appears here once the host reports its own token counts.':'Refresh the workspace after a session is compacted.'))
+      return
+    }
     const groups=new Map()
     // A row without a provider cannot name the summarizer; it stays out of the table
     // and is counted in the note instead.
     let unnamed=0
+    const add=(sum,value)=>sum===null||!known(value)?null:sum+value
     for(const item of items){
-      if(!(typeof item.providerID==='string'&&item.providerID)){unnamed+=1;continue}
+      if(!(typeof item.providerID==='string'&&item.providerID)){unnamed+=known(item.records)?item.records:1;continue}
       const key=[item.providerID,item.modelID].filter(value=>typeof value==='string'&&value).join('/')||'unknown'
-      const row=groups.get(key)??{key,records:0,observedTokens:0,input:0,output:0,reasoning:0,cacheRead:0,cacheWrite:0,unknownCacheRecords:0,lastObservedAt:0,contextPercent:null,contextLimit:null}
+      const row=groups.get(key)??{key,records:0,observedTokens:0,input:0,output:0,reasoning:0,cacheRead:0,cacheWrite:0,covered:true,lastObservedAt:0,contextPercent:null,contextLimit:null}
       row.records+=known(item.records)?item.records:0
       row.observedTokens+=known(item.observedTokens)?item.observedTokens:0
-      row.input+=known(item.input)?item.input:0
-      row.output+=known(item.output)?item.output:0
-      row.reasoning+=known(item.reasoning)?item.reasoning:0
-      row.cacheRead+=known(item.cacheRead)?item.cacheRead:0
-      row.cacheWrite+=known(item.cacheWrite)?item.cacheWrite:0
-      row.unknownCacheRecords+=known(item.unknownCacheRecords)?item.unknownCacheRecords:0
+      for(const field of ['input','output','reasoning','cacheRead','cacheWrite'])row[field]=add(row[field],item[field])
+      // The ledger fills absent counters with 0 and only marks the call partial, so a
+      // share needs both uncertainty counts reported as zero.
+      if(item.partialRecords!==0||item.unknownTokenRecords!==0)row.covered=false
       if(known(item.lastObservedAt)&&item.lastObservedAt>row.lastObservedAt){
         row.lastObservedAt=item.lastObservedAt
         // The context figures belong to one call, so take them from the latest one.
@@ -989,16 +1025,14 @@ function paintOverview(){
       groups.set(key,row)
     }
     const rows=[...groups.values()].sort((a,b)=>b.observedTokens-a.observedTokens)
-    const cols=[['Model',''],['Calls','num'],['Tokens (observed)','num'],['Input','num'],['Output','num'],['Reasoning','num'],['Cached share','num'],['Context','num'],['Last seen','']]
+    const cols=[['Model',''],['Calls','num'],['Tokens (observed)','num'],['Input','num'],['Output','num'],['Reasoning','num'],['Cached share','num',CACHE_HIT_TITLE],['Context','num'],['Last seen','']]
     const body=rows.map(row=>{
-      // cachedShare() is cache read over input plus cache read; mirror it on the sums
-      // so rolled-up rows match the raw per-variant share.
-      const cacheTotal=row.input+row.cacheRead
-      const share=cacheTotal<=0?null:row.cacheRead/cacheTotal*100
+      const complete=row.covered&&row.input!==null&&row.cacheRead!==null&&row.cacheWrite!==null
+      const share=complete?cachedShare(row):null
       const context=row.contextPercent===null?'—':`${Math.round(row.contextPercent)}%${row.contextLimit?` of ${compactCount(row.contextLimit)}`:''}`
-      return h('tr',{},h('td',{class:'mono',text:row.key}),h('td',{class:'num',text:number(row.records)}),h('td',{class:'num',text:number(row.observedTokens)}),h('td',{class:'num',text:number(row.input)}),h('td',{class:'num',text:number(row.output)}),h('td',{class:'num',text:number(row.reasoning)}),h('td',{class:'num',text:share===null?'—':`${Math.round(share)}%`}),h('td',{class:'num',text:context}),h('td',{text:row.lastObservedAt>0?new Date(row.lastObservedAt).toLocaleString():'—'}))
+      return h('tr',{},h('td',{class:'mono',text:row.key}),h('td',{class:'num',text:number(row.records)}),h('td',{class:'num',text:number(row.observedTokens)}),h('td',{class:'num',text:number(row.input)}),h('td',{class:'num',text:number(row.output)}),h('td',{class:'num',text:number(row.reasoning)}),h('td',{class:'num',title:complete?'':'Some calls have missing or partial counters, or this report does not say.',text:!complete?'unknown':share===null?'—':`${Math.round(share)}%`}),h('td',{class:'num',text:context}),h('td',{text:row.lastObservedAt>0?new Date(row.lastObservedAt).toLocaleString():'—'}))
     })
-    mount('#models-compaction',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:'Compaction calls by model, highest observed tokens first. Every effort variant is folded into one row. Not part of the session total.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))),h('p',{class:'chart-foot',text:`${number(usage?.records)} compaction call${usage?.records===1?'':'s'} · ${number(usage?.observedTokens)} observed tokens. Not added to observed session tokens, cost, or budgets.${unnamed?` ${number(unnamed)} call${unnamed===1?'':'s'} named no model and ${unnamed===1?'is':'are'} not listed.`:''}`}))
+    mount('#models-compaction',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:'Compaction calls by model, highest observed tokens first. Every effort variant is folded into one row. Not part of the session total. Cached share is cache read divided by input plus cache read plus cache write.'}),h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,...(title?{title}:{}),text:label})))),h('tbody',{},...body))),h('p',{class:'chart-foot',text:`${number(usage?.records)} compaction call${usage?.records===1?'':'s'} · ${number(usage?.observedTokens)} observed tokens. Not added to observed session tokens, cost, or budgets.${unnamed?` ${number(unnamed)} call${unnamed===1?'':'s'} named no provider and ${unnamed===1?'is':'are'} not listed.`:''}${failed?` ${number(failed)} failed compaction attempt${failed===1?'':'s'} recorded separately, not in these call or token totals.`:''}`}))
   }
   // The plugins tab is the direct-call ledger: which plugin reported which work.
   function paintPlugins(){
@@ -1034,7 +1068,7 @@ function paintOverview(){
     if(known(usage?.records)&&usage.records>0){mount('#overview-direct',h('p',{class:'chart-foot',text:summary}));return}
     mount('#overview-direct',empty(currentReport?'No plugin-reported calls in this range.':'No plugin-reported calls yet.',currentReport?'A plugin can submit counts for a call that never became a host step.':'Refresh the workspace after a plugin reports a direct call.'));return
    }
-   const cols=[['Plugin',''],['Model',''],['Calls','num'],['Tokens (observed)','num'],['Cached share','num'],['API equiv.','num']]
+   const cols=[['Plugin',''],['Model',''],['Calls','num'],['Tokens (observed)','num'],['Cached share','num',CACHE_HIT_TITLE],['API equiv.','num']]
    const body=items.slice(0,25).map(item=>{
     const name=typeof item.pluginName==='string'&&item.pluginName?item.pluginName:(typeof item.pluginID==='string'?item.pluginID:'unknown')
     const model=[item.providerID,item.modelID].filter(value=>typeof value==='string'&&value).join('/')
@@ -1043,7 +1077,7 @@ function paintOverview(){
     const hit=unknownCache?'A reported call left a cache count unknown.':known(item.cacheHitRate)?`Cache hit rate ${Math.round(item.cacheHitRate*100)}%.`:''
     return h('tr',{},h('td',{title:typeof item.pluginID==='string'?item.pluginID:'',text:name}),h('td',{class:'mono',text:model||'—'}),h('td',{class:'num',text:number(item.records)}),h('td',{class:'num',text:number(item.observedTokens)}),h('td',{class:'num',title:hit,text:unknownCache?'unknown':share===null?'—':`${Math.round(share)}%`}),h('td',{class:'num',text:apiCostText(item)}))
    })
-   const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Plugin-reported calls, highest observed tokens first. Not part of the session total. API equivalent prices each call at the API price recorded for it; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))
+   const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Plugin-reported calls, highest observed tokens first. Not part of the session total. API equivalent prices each call at the API price recorded for it; a missing price stays —, never 0. Cached share is cache read divided by input plus cache read plus cache write.'}),h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,...(title?{title}:{}),text:label})))),h('tbody',{},...body))
    mount('#overview-direct',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:summary}))
   }
  // Provider view: same dimension rows the chart draws, with the numbers spelled out.
@@ -1053,27 +1087,32 @@ function paintOverview(){
   const rows=[...providerDimensions()].sort((a,b)=>(b.observedTokens||0)-(a.observedTokens||0))
   const total=rows.reduce((sum,item)=>sum+(item.observedTokens||0),0)
   const top=rows[0]
+  const gaps=rowGaps(total,'provider')
   const share=item=>total>0&&item.observedTokens?Math.round(item.observedTokens/total*100):null
   const errors=Array.isArray(currentReport?.errors?.byProvider)?currentReport.errors.byProvider:[]
   const errorOf=new Map(errors.map(item=>[item.providerID||'',item]))
   const errorTotal=errors.reduce((sum,item)=>sum+(known(item.total)?item.total:0),0)
+  const rowKeys=new Set(rows.map(item=>item.value||'')), strays=errors.filter(item=>known(item.total)&&item.total>0&&!rowKeys.has(item.providerID||''))
+  const strayTotal=strays.reduce((sum,item)=>sum+item.total,0)
+  const strayText=strayTotal?` · includes ${number(strayTotal)} error${strayTotal===1?'':'s'} from ${number(strays.length)} provider${strays.length===1?'':'s'} with no token rows`:''
+  const namedCount=rows.filter(item=>item.value).length
   mount('#providers-stats',
-    stat('Providers in use',rows.length?number(rows.length):'—','Distinct providers in the ledger',true),
+    stat('Providers in use',rows.length?number(namedCount):'—',`Distinct providers in the ledger${namedCount<rows.length?' · unattributed usage listed separately':''}`,true),
     stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
     stat('Top provider',top?providerName(top):'—',top&&share(top)!==null?`${share(top)}% of observed tokens`:'Share unknown'),
-    stat('Reported errors',errorTotal?number(errorTotal):'—',`${number(errors.length)} provider${errors.length===1?'':'s'} · retries the host logged`),
-    stat('API equivalent',apiEquivalentTotal(apiEquivalentOf(currentReport)),'Whole ledger · recorded API prices incl. unattributed · not a bill'))
+    stat('Reported errors',errorTotal?number(errorTotal):'—',`${number(errors.length)} provider${errors.length===1?'':'s'}${strayText} · retries the host logged`),
+    stat('API equivalent',apiEquivalentTotal(apiEquivalentOf(currentReport)),`${apiScopeText()} · not a bill`))
   // Only providers with tokens: an error with no steps belongs to a compatibility
   // probe or a fixture, not to a provider this ledger ever ran work through.
   const all=rows
-  if(!all.length){mount('#providers-table',empty('No provider data yet.','Refresh the workspace to read the ledger.'));return}
+  if(!all.length){mount('#providers-table',gaps.length?empty('No provider rows in this range.',gaps.join(' ')):empty('No provider data yet.','Refresh the workspace to read the ledger.'));return}
   const rowsOf=(item,field)=>Object.entries(errorOf.get(item.value||'')?.[field]||{}).filter(([,count])=>known(count)&&count>0).sort((a,b)=>b[1]-a[1])
   const modelsOf=item=>{
    const prefix=typeof item.value==='string'&&item.value?`${item.value}/`:null
    if(!prefix)return []
    return (currentReport?.dimensions?.items||[]).filter(entry=>entry.dimension==='model'&&typeof entry.value==='string'&&entry.value.startsWith(prefix)&&!timingOnly(entry))
   }
-  const cols=[['Provider',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num'],['Host cost','num'],['API equiv.','num'],['Errors','num'],['Error types',''],['Statuses','']]
+  const cols=[['Provider',''],['Steps','num'],['Tokens','num'],['Share','num'],['Cache hit','num',CACHE_HIT_TITLE],['Host cost','num'],['API equiv.','num'],['Errors','num'],['Error types',''],['Statuses','']]
   const body=all.flatMap(item=>{
     const summary=errorOf.get(item.value||''), key=item.value||'', open=expandedProviders.has(key)
     const types=rowsOf(item,'byClassification'), statuses=rowsOf(item,'byStatus')
@@ -1083,19 +1122,19 @@ function paintOverview(){
       h('td',{class:'num',text:number(item.records)}),
       h('td',{class:'num',text:number(item.observedTokens)}),
       h('td',{class:'num',text:share(item)===null?'—':`${share(item)}%`}),
-      h('td',{class:'num',text:known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'}),
+      cacheHitCell(item),
       h('td',{class:'num',text:typeof item.hostCostUSD==='number'?`${item.hostCostUSD.toFixed(2)} USD`:'—'}),
       h('td',{class:'num',text:apiCostText(item)}),
       h('td',{class:'num',text:summary?number(summary.total):'—'}),
       h('td',{class:'mono',text:types.length?`${number(types.length)} type${types.length===1?'':'s'}`:'—'}),
-      h('td',{class:'mono',text:statuses.length?`${number(statuses.length)} status${statuses.length===1?'':''}es`:'—'}))
+      h('td',{class:'mono',text:statuses.length?`${number(statuses.length)} status${statuses.length===1?'':'es'}`:'—'}))
     if(!open)return [line]
     const counts=[...types.map(([name,count])=>[name,count]),...statuses.map(([code,count])=>[code==='none'?'no status':`HTTP ${code}`,count])]
     const errorTable=counts.length?h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',text:'Error type'}),h('th',{scope:'col',class:'num',text:'Count'}))),h('tbody',{},...counts.map(([name,count])=>h('tr',{},h('td',{class:'mono',text:name}),h('td',{class:'num',text:number(count)}))))):empty('No reported errors.','The host logged no retries for this provider.')
     const models=modelsOf(item)
     const modelTable=models.length?h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',text:'Model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of provider'}))),h('tbody',{},...models.map(entry=>h('tr',{},h('td',{class:'mono',text:entry.value}),h('td',{class:'num',text:number(entry.records)}),h('td',{class:'num',text:number(entry.observedTokens)}),h('td',{class:'num',text:known(item.observedTokens)&&item.observedTokens>0?`${Math.round((entry.observedTokens||0)/item.observedTokens*100)}%`:'—'}))))):empty('No model detail for this provider.','Its tokens predate per-model attribution, so there is nothing truthful to list.')
     const panel=h('div',{class:'project-detail'},
-      h('p',{class:'hint',text:`${number(item.records)} steps · ${number(item.observedTokens)} tokens · ${share(item)===null?'—':`${share(item)}% of observed tokens`}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${number(item.hostCostMissing)} steps unpriced`:''}.`}),
+      h('p',{class:'hint',text:`${stepText(item.records)} · ${number(item.observedTokens)} tokens · ${share(item)===null?'—':`${share(item)}% of observed tokens`}${known(item.hostCostMissing)&&item.hostCostMissing>0?` · ${stepText(item.hostCostMissing)} unpriced`:''}.`}),
       ...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),
       h('p',{class:'hint',text:'Errors the host logged, by classification and HTTP status'}),
       errorTable,
@@ -1105,8 +1144,8 @@ function paintOverview(){
   })
   mount('#providers-table',h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},
     h('caption',{class:'hint',text:`Observed tokens by provider over ${RANGES[activeRange].label}, highest first. A share of observed tokens is not a share of provider quota. Errors are host retries, classified by HTTP status: 429 is a rate limit, 4xx a request error, 5xx a provider error, and no status stays unknown. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.`}),
-    h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),
-    h('tbody',{},...body))),h('p',{class:'chart-foot',text:coverageNote()}))
+    h('thead',{},h('tr',{},...cols.map(([label,cls,title])=>h('th',{scope:'col',class:cls,...(title?{title}:{}),text:label})))),
+    h('tbody',{},...body))),h('p',{class:'chart-foot',text:[...gaps.map(text=>text.replace('no row includes them','no row or total on this tab includes them')),coverageNote()].filter(Boolean).join(' ')}))
  }
 function usd(value){return known(value)?`$${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:value<1?4:2})}`:'unknown'}
 // A lower bound must never round up: $9.999 reads $9.99, not $10.00. Same digits as usd().
@@ -1118,7 +1157,7 @@ function partialUsedText(value){
  return `at least $${value.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:value<1?4:2,roundingMode:'floor'})} used`
 }
 function paintBudgets(){
- if(rangePending()&&dashboardData)return // budgets count all history, so a range switch does not change them
+ if(rangePending()&&dashboardData)return // budgets use the active project and each configured window, so a range switch does not change them
  const mountNode=document.querySelector('#budget-readings');if(!mountNode)return
  const items=Array.isArray(currentReport?.budgets)?currentReport.budgets.filter(item=>item&&typeof item==='object'):[]
  if(!items.length){mountNode.replaceChildren();return}
@@ -1134,7 +1173,7 @@ function paintBudgets(){
   if(!parts.length)parts.push('No limit reading')
   return h('div',{class:'settings-fact'},h('span',{class:'settings-label',text:name}),h('span',{text:parts.join(' · ')}))
  })
- mountNode.replaceChildren(h('div',{class:'plan settings-card'},h('p',{class:'hint',text:'Budget readings count all history and are observed lower bounds, not a bill.'}),...rows))
+ mountNode.replaceChildren(h('div',{class:'plan settings-card'},h('p',{class:'hint',text:'Budget readings cover this active project and each budget\'s configured window, not all history, and are observed lower bounds, not a bill.'}),...rows))
 }
 const RANGES={'24h':{label:'last 24 hours',ms:86400000},'7d':{label:'last 7 days',ms:604800000},'30d':{label:'last 30 days',ms:2592000000},all:{label:'all history',ms:0}}
 // rangeState: idle, loading (no figures yet), updating, failed (kept figures), reverted, unavailable.
@@ -1144,7 +1183,13 @@ const rangePending=()=>rangeState==='loading'||rangeState==='unavailable'
 const expandedProjects=new Set()
 const expandedModels=new Set()
 function compactCount(value){return !known(value)?'':value>=1e6?`${+(value/1e6).toFixed(1)}M`:value>=1e3?`${+(value/1e3).toFixed(1)}k`:String(value)}
-function cachedShare(item){const read=item?.cacheRead, input=item?.input;return known(read)&&known(input)&&input+read>0?read/(input+read)*100:null}
+const CACHE_HIT_TITLE='Cache hit rate is cache read divided by input plus cache read plus cache write. Unknown when a step left a cache count unknown.'
+function cachedShare(item){const read=item?.cacheRead, input=item?.input, write=item?.cacheWrite;const prompt=known(input)&&known(read)&&known(write)?input+read+write:NaN;return known(read)&&known(input)&&known(write)&&prompt>0?read/prompt*100:null}
+ // report.ts leaves cacheHitRate null whenever unknownCacheRecords is above zero.
+ function cacheHitCell(item){
+  const unknown=known(item?.unknownCacheRecords)&&item.unknownCacheRecords>0?item.unknownCacheRecords:0
+  return h('td',{class:'num',...(unknown?{title:`${number(unknown)} of ${stepText(item.records)} left a cache count unknown.`}:{}),text:unknown?'unknown':known(item?.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'})
+ }
  function cacheHitLabel(item){
   if(!item||item.cacheQualityComplete===false)return 'unknown'
   return known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'
@@ -1153,55 +1198,66 @@ function cachedShare(item){const read=item?.cacheRead, input=item?.input;return 
   if(!item||item.cacheQualityComplete===false)return 'A step left a cache count unknown.'
   const after=known(item.cacheWriteAfterCompaction)?number(item.cacheWriteAfterCompaction):'0'
   const other=known(item.cacheWriteOther)?number(item.cacheWriteOther):'0'
-  return `Cache writes: ${after} after a compaction in that session, ${other} other. No other cause is named.`
+  const unclassified=known(item.cacheWriteUnclassified)&&item.cacheWriteUnclassified>0?`, ${number(item.cacheWriteUnclassified)} unclassified`:''
+  return `Cache writes: ${after} after a compaction in that session, ${other} other${unclassified}. No other cause is named.`
  }
 // Steps whose counters were partial or missing can only undercount, so every table
 // that totals them says so.
 function coverageNote(){
  const totals=currentReport?.totals, parts=[]
- if(known(totals?.partialTokenRecords)&&totals.partialTokenRecords>0)parts.push(`${number(totals.partialTokenRecords)} steps reported partial counters, so their totals may undercount.`)
- if(known(totals?.unknownTokenRecords)&&totals.unknownTokenRecords>0)parts.push(`${number(totals.unknownTokenRecords)} steps reported no token counts and stay out of the totals.`)
+ if(known(totals?.partialTokenRecords)&&totals.partialTokenRecords>0)parts.push(`${stepText(totals.partialTokenRecords)} reported partial counters, so the totals may undercount.`)
+ if(known(totals?.unknownTokenRecords)&&totals.unknownTokenRecords>0)parts.push(`${stepText(totals.unknownTokenRecords)} reported no token counts and ${totals.unknownTokenRecords===1?'is':'are'} not in the totals.`)
  return parts.join(' ')
 }
 // Only tracked tokens attributed to in-range delivered turns pair with counted turns;
 // full-history observedTokens would overstate sessions that predate turn tracking.
-const SESSION_TURN_COUNT_TITLE='Retained live-delivered user prompts in this range (up to 90 days / 10k per project; not steps or retries), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Pre-tracking and unobserved deliveries are excluded.'
-const SESSION_TURN_RATIO_TITLE='Estimated tracked tokens per retained live-delivered user prompt (up to 90 days / 10k per project; not steps, retries, or completed turns), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Steps map by completion time to the latest known turn, not exact linkage; pre-tracking and unobserved deliveries excluded; — means unavailable.'
+const SESSION_MESSAGES_TITLE='Retained message ids only; archived records have no message identity.'
+const SESSION_TURN_COUNT_TITLE='Root-only: retained live-delivered user prompts in this range (up to 90 days / 10k per project; not steps or retries), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Child-session dispatches are excluded; pre-tracking and unobserved deliveries are excluded.'
+const SESSION_TURN_RATIO_TITLE='Root-only tokens (child-session spend excluded): estimated tracked tokens per retained live-delivered user prompt (up to 90 days / 10k per project; not steps, retries, or completed turns), including in-flight, zero-step, and unknown-agent deliveries on shown sessions. Steps map by completion time to the latest known turn, not exact linkage; pre-tracking and unobserved deliveries excluded; — means unavailable.'
 const AGENT_TURN_COUNT_TITLE='Retained live-delivered user prompts in this range (up to 90 days / 10k per project), including each prompt to a reused subagent and in-flight or zero-step deliveries on shown usage rows—not steps or retries. Pre-tracking, unobserved, and ambiguous-agent deliveries are excluded.'
 const AGENT_TURN_RATIO_TITLE='Estimated tracked tokens per retained live-delivered user prompt (up to 90 days / 10k per project; includes each prompt to a reused subagent and in-flight or zero-step deliveries on shown rows; not steps, retries, or completed turns). Steps map by completion time to the latest known turn, not exact linkage; pre-tracking, unobserved, and ambiguous-agent turns excluded; — means unavailable.'
 function tokensPerTurn(item){return known(item.prompts)&&item.prompts>=1&&known(item.trackedTokens)&&item.trackedTokens>0?number(item.trackedTokens/item.prompts):'—'}
 // A project or agent row opens its own sessions. The report carries one row per
-// root session, tagged with the project it was recorded under and its dominant
-// agent, so this is a join over what the report already returned.
+// root session, tagged with the project it was recorded under; an agent matches any
+// agentIDs entry (the dominant agentID is only a fallback for older payloads).
 function sessionBlock(kind,id){
- const items=Array.isArray(currentReport?.sessions?.items)?currentReport.sessions.items:[]
- const rows=items.filter(item=>kind==='project'?item.projectID===id:item.agentID===id)
- if(!rows.length)return h('p',{class:'hint',text:`Sessions for this ${kind} are outside the ${number(items.length)} session rows this report carries.`})
- const cols=['Session','Messages','Turns','Tokens','Tok/turn','Cache hit','Context','Child tokens','Cache write','Last seen']
+ const sessionReport=currentReport?.sessions,items=Array.isArray(sessionReport?.items)?sessionReport.items:[]
+ const rows=items.filter(item=>kind==='project'?item.projectID===id:(Array.isArray(item.agentIDs)?item.agentIDs.includes(id):item.agentID===id))
+ const archived=known(sessionReport?.archivedUnlinkedRecords)&&sessionReport.archivedUnlinkedRecords>0?sessionReport.archivedUnlinkedRecords:0
+ const total=known(sessionReport?.total)?sessionReport.total:items.length
+ const lost=archived>0?` Across the whole report, ${number(archived)} archived record${archived===1?' has':'s have'} no retained session link and cannot be listed by session.`:''
+ const beyond=total>items.length?` The report carries ${number(items.length)} of ${number(total)} session rows.`:''
+ if(!rows.length)return h('p',{class:'hint',text:`Sessions for this ${kind} are not in the ${number(items.length)} session rows this report carries.${beyond}${lost}`})
+ const cols=['Session','Messages','Turns (root)','Tokens','Tok/turn (root)','Cache hit','Context','Child tokens','Cache write','Last seen']
  const body=rows.slice(0,25).map(item=>{
   const name=typeof item.sessionTitle==='string'&&item.sessionTitle?item.sessionTitle:`${String(item.sessionKey).slice(0,8)}…`
   const context=known(item.contextPercent)?`${Math.round(item.contextPercent)}%${item.contextLimit?` of ${compactCount(item.contextLimit)}`:''}`:'—'
+  const contextAt=known(item.lastContextObservedAt)&&item.lastContextObservedAt>0?item.lastContextObservedAt:null
   const child=known(item.childTokenShare)?`${Math.round(item.childTokenShare*100)}%`:'—'
+  const archivedRecords=known(item.archivedRecords)&&item.archivedRecords>0?item.archivedRecords:0
+  const messages=archivedRecords>0?(known(item.messages)&&item.messages>0?`${number(item.messages)} retained`:'—'):number(item.messages)
+  const unclassified=known(item.cacheWriteUnclassified)&&item.cacheWriteUnclassified>0?item.cacheWriteUnclassified:0
+  const cacheWrite=`${number(item.cacheWriteAfterCompaction)} + ${number(item.cacheWriteOther)}${unclassified?` + ${number(unclassified)} unclassified`:''}`
   return h('tr',{},
    h('td',{class:'mono',title:String(item.sessionKey)},h('span',{text:name})),
-    h('td',{class:'num',text:number(item.messages)}),
+    h('td',{class:'num',title:archivedRecords>0?`${number(archivedRecords)} archived record${archivedRecords===1?'':'s'} have no message identity.`:''},h('span',{text:messages})),
     h('td',{class:'num',text:number(item.prompts)}),
     h('td',{class:'num',text:number(item.observedTokens)}),
     h('td',{class:'num',text:tokensPerTurn(item)}),
    h('td',{class:'num',text:cacheHitLabel(item)}),
-   h('td',{class:'num',text:context}),
+   h('td',{class:'num',title:contextAt?`Context last observed ${new Date(contextAt).toLocaleString()}`:''},h('span',{text:context}),contextAt&&context!=='—'?h('span',{class:'cell-sub',text:ageText(contextAt)}):null),
    h('td',{class:'num',text:child}),
-   h('td',{class:'num',title:cacheHitTitle(item),text:`${number(item.cacheWriteAfterCompaction)} + ${number(item.cacheWriteOther)}`}),
+   h('td',{class:'num',title:cacheHitTitle(item),text:cacheWrite}),
    h('td',{text:known(item.lastObservedAt)&&item.lastObservedAt>0?new Date(item.lastObservedAt).toLocaleString():'—'}))
  })
  const shown=Math.min(rows.length,25)
  return h('div',{class:'project-session-detail'},
-  h('p',{class:'hint',text:`Sessions in this ${kind} · ${number(shown)} of ${number(rows.length)} the report carries. Cache write reads after-compaction + other.`}),
-  h('table',{class:'ledger'},h('thead',{},h('tr',{},...cols.map((label,index)=>h('th',{scope:'col',class:index>0&&index<cols.length-1?'num':'',...(label==='Turns'?{title:SESSION_TURN_COUNT_TITLE}:label==='Tok/turn'?{title:SESSION_TURN_RATIO_TITLE}:{}),text:label})))),h('tbody',{},...body)))
+  h('p',{class:'hint',text:`Sessions in this ${kind} · ${number(shown)} of ${number(rows.length)} the report carries. Cache write reads after-compaction + other + unclassified. Turns, Tok/turn and the context age are for the root session only; Tokens include child sessions.${lost}${beyond}`}),
+  h('table',{class:'ledger'},h('thead',{},h('tr',{},...cols.map((label,index)=>h('th',{scope:'col',class:index>0&&index<cols.length-1?'num':'',...(label==='Messages'?{title:SESSION_MESSAGES_TITLE}:label==='Turns (root)'?{title:SESSION_TURN_COUNT_TITLE}:label==='Tok/turn (root)'?{title:SESSION_TURN_RATIO_TITLE}:label==='Cache hit'?{title:CACHE_HIT_TITLE}:label==='Context'?{title:'Latest retained context observation for this root session; archived records have no context.'}:{}),text:label})))),h('tbody',{},...body)))
 }
 function paintRange(){
  for(const button of document.querySelectorAll?.('#range-presets button[data-range]') ?? [])button.setAttribute('aria-pressed',String(button.getAttribute('data-range')===activeRange))
- const range=currentReport?.range, note=typeof range?.budgets==='string'&&range.budgets==='all-history'?' Budgets always count all history.':''
+ const range=currentReport?.range, note=typeof range?.budgets==='string'&&range.budgets==='all-history'?' Budget readings cover the active project and each budget\'s configured window, regardless of range.':''
  const active=document.querySelector('#range-active');if(active)active.textContent=`Range: ${RANGES[activeRange].label}.${note}${rangeNote()}`
 }
 function rangeNote(){
@@ -1229,7 +1285,7 @@ function paintProjects(){
   stat('Projects',number(all.length),'Distinct host projects in the ledger',true),
   stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
   stat('Top project',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of observed tokens`),
-  stat('API equivalent',apiComponentTotal(projects),projApi?`Host usage only · ${number(projApi.priced)} of ${number(projApi.priced+projApi.unpriced)} steps priced at recorded API prices · not a bill`:'Host usage only · recorded API prices not reported for this range · not a bill'))
+  stat('API equivalent',apiComponentTotal(projects),projApi?`${apiScopeText()} · ${number(projApi.priced)} of ${stepText(projApi.priced+projApi.unpriced)} priced · not a bill`:`${apiScopeText()} · recorded API prices not reported · not a bill`))
  const cols=[['Project',''],['Sessions','num'],['Steps','num'],['Tokens (observed)','num'],['API equiv.','num'],['Models',''],['Last seen','']]
  const body=rows.flatMap(item=>{
   const id=typeof item.projectID==='string'&&item.projectID?item.projectID:'unknown'
@@ -1248,7 +1304,7 @@ function paintProjects(){
   if(!open)return [line]
   const full=models.map(model=>h('tr',{},h('td',{class:'mono',text:`${model.providerID}/${model.modelID}`}),h('td',{class:'num',text:number(model.records)}),h('td',{class:'num',text:number(model.observedTokens)}),h('td',{class:'num',text:shareOf(model)===null?'—':`${shareOf(model)}%`})))
   const projectShare=total>0&&known(item.observedTokens)?Math.round(item.observedTokens/total*100):null
-  const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${number(item.records)} steps`,`${number(item.observedTokens)} tokens${projectShare===null?'':` · ${projectShare}% of all projects`}`,item.unknownTokenRecords?`${number(item.unknownTokenRecords)} steps with unknown tokens`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
+  const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${stepText(item.records)}`,`${number(item.observedTokens)} tokens${projectShare===null?'':` · ${projectShare}% of all projects`}`,item.unknownTokenRecords?`${stepText(item.unknownTokenRecords)} with unknown tokens`:null,known(item.archivedUnlinkedRecords)&&item.archivedUnlinkedRecords>0?`${number(item.archivedUnlinkedRecords)} archived record${item.archivedUnlinkedRecords===1?' has':'s have'} no retained session link`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
   const panel=h('div',{class:'project-detail'},h('p',{class:'hint',text:summary}),
    ...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),
    models.length?h('table',{class:'ledger'},h('thead',{},h('tr',{},h('th',{scope:'col',text:'Model'}),h('th',{scope:'col',class:'num',text:'Steps'}),h('th',{scope:'col',class:'num',text:'Tokens'}),h('th',{scope:'col',class:'num',text:'Share of project'}))),h('tbody',{},...full)):empty('No model detail for this project.','Its tokens predate per-model attribution, so there is nothing truthful to list.'),
@@ -1256,9 +1312,8 @@ function paintProjects(){
   return [line,h('tr',{class:'project-detail-row'},h('td',{colspan:String(cols.length)},panel))]
  })
  const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Observed tokens by host project, highest first. A checkout registered again after a restart is a separate project id. Expand a row for that project\'s models. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))
- const partial=(Number(currentReport?.archived?.observedTokens)>0?` ${number(currentReport.archived.observedTokens)} archived tokens predate per-project attribution.`:'')
  const foot=all.length>rows.length?`Showing the top ${rows.length} of ${number(all.length)} projects by observed tokens.`:`Showing all ${rows.length} project${rows.length===1?'':'s'}.`
- mount('#projects-table',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:`${foot} Steps the host never named a project for stay under Unattributed; ids it no longer lists are grouped under Unlisted projects.${partial} The API equivalent total is the host-usage recorded-price subtotal for this whole range, not a bill. ${coverageNote()}`}))
+ mount('#projects-table',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:`${foot} Steps the host never named a project for stay under Unattributed; ids it no longer lists are grouped under Unlisted projects. The API equivalent total is the host-usage recorded-price subtotal for this whole range, not a bill. ${coverageNote()}`}))
 }
 const expandedAgents=new Set()
 const expandedProviders=new Set()
@@ -1270,15 +1325,22 @@ function paintAgents(){
  const unattributed=usage?.unattributed
  const hasUnattributed=!!(unattributed&&Number(unattributed.records)>0)
  if(!rows.length&&!hasUnattributed){mount('#agents-table',empty(currentReport?'No agents in this range.':'No agent data yet.',currentReport?'Pick a wider range, or refresh once the host has observed work.':'Refresh the workspace to see agents.'));mount('#agents-stats');return}
- const total=all.reduce((sum,item)=>sum+(known(item.observedTokens)?item.observedTokens:0),0)
+ const unattributedTokens=hasUnattributed&&known(unattributed.observedTokens)?unattributed.observedTokens:0
+ // dimensions.items is one page; dimensions.total and report totals cover the whole range.
+ // Older payloads without them fall back to what is loaded, and say so when that is partial.
+ const loadedTokens=all.reduce((sum,item)=>sum+(known(item.observedTokens)?item.observedTokens:0),0)+unattributedTokens
+ const agentCount=Number.isSafeInteger(usage?.dimensions?.total)?Math.max(all.length,usage.dimensions.total):all.length
+ const rangeTokens=known(currentReport?.totals?.observedTokens)?currentReport.totals.observedTokens:undefined
+ const total=Math.max(loadedTokens,rangeTokens??0), missingTokens=total-loadedTokens
+ const loadedOnly=rangeTokens===undefined&&agentCount>all.length
  const label=item=>typeof item.agentID==='string'&&item.agentID?item.agentID:'Unnamed agent'
  const top=rows[0], topShare=top&&total>0?Math.round((top.observedTokens||0)/total*100):null
  mount('#agents-stats',
-  stat('Agents',number(all.length),'Distinct agents in the ledger',true),
-  stat('Observed tokens',number(total),`All token classes · ${RANGES[activeRange].label}`),
-  stat('Top agent',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of observed tokens`),
-  stat('API equivalent',apiComponentTotal(usage),'All agents incl. unattributed · recorded API prices · not a bill'))
- const cols=[['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]
+  stat('Agents',number(agentCount),agentCount>all.length?`Distinct agents in the ledger · ${number(all.length)} loaded`:'Distinct agents in the ledger',true),
+  stat('Observed tokens',number(total),`All token classes · includes unattributed usage · ${loadedOnly?'loaded agents only · ':''}${RANGES[activeRange].label}`),
+  stat('Top agent',top?label(top):'—',topShare===null?'Share unknown':`${topShare}% of ${loadedOnly?'loaded':'observed'} tokens`),
+  stat('API equivalent',apiComponentTotal(usage),`${apiScopeText()} · not a bill`))
+ const cols=[['Agent',''],['Sessions','num'],['Steps','num'],['Turns','num'],['Tokens (observed)','num'],['Tracked tok/turn','num'],['API equiv.','num'],['Models',''],['Last seen','']]
  const body=rows.flatMap(item=>{
   const id=typeof item.agentID==='string'&&item.agentID?item.agentID:'unknown'
   const name=label(item)
@@ -1300,7 +1362,7 @@ function paintAgents(){
    })
    const agentShare=total>0&&known(item.observedTokens)?Math.round(item.observedTokens/total*100):null
    const share=known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}% cached`:null
-   const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${number(item.records)} steps`,`Tracked turns: ${number(turns)}`,`${number(item.observedTokens)} tokens${agentShare===null?'':` · ${agentShare}% of all agents`}`,share,item.unknownTokenRecords?`${number(item.unknownTokenRecords)} steps with unknown tokens`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
+   const summary=[`${number(item.sessions)} session${item.sessions===1?'':'s'}`,`${stepText(item.records)}`,`Tracked turns: ${number(turns)}`,`${number(item.observedTokens)} tokens${agentShare===null?'':` · ${agentShare}% of ${loadedOnly?'loaded tokens':'all observed'}`}`,share,item.unknownTokenRecords?`${stepText(item.unknownTokenRecords)} with unknown tokens`:null,known(item.archivedUnlinkedRecords)&&item.archivedUnlinkedRecords>0?`${number(item.archivedUnlinkedRecords)} archived record${item.archivedUnlinkedRecords===1?' has':'s have'} no retained session link`:null,known(item.lastObservedAt)&&item.lastObservedAt>0?`last seen ${new Date(item.lastObservedAt).toLocaleString()}`:null].filter(Boolean).join(' · ')
    const panel=h('div',{class:'project-detail'},h('p',{class:'hint',text:summary}),
     ...(apiCostCoverage(item)?[h('p',{class:'hint',text:apiCostCoverage(item)})]:[]),
     models.length?h('table',{class:'ledger'},
@@ -1319,9 +1381,11 @@ function paintAgents(){
    h('td',{class:'num',text:number(unattributed.sessions)}),h('td',{class:'num',text:number(unattributed.records)}),h('td',{class:'num',text:number(unattributed.prompts)}),h('td',{class:'num',text:number(unattributed.observedTokens)}),h('td',{class:'num',text:tokensPerTurn(unattributed)}),h('td',{class:'num',text:apiCostText(unattributed)}),
    h('td',{class:'mono models-cell',text:chips}),h('td',{text:known(unattributed.lastObservedAt)&&unattributed.lastObservedAt>0?new Date(unattributed.lastObservedAt).toLocaleString():'—'})))
  }
- const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Observed tokens by agent, highest first. A dispatched subagent is named by its own session; a root session is named by the assistant message that spent the tokens, so it can span several agents. Expand a row for its models. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,...(label==='Turns'?{title:AGENT_TURN_COUNT_TITLE}:label==='Tok/turn'?{title:AGENT_TURN_RATIO_TITLE}:{}),text:label})))),h('tbody',{},...body))
- const foot=all.length>rows.length?`Showing the top ${rows.length} of ${number(all.length)} agents by observed tokens.`:all.length?`Showing all ${rows.length} agent${rows.length===1?'':'s'}.`:'No named agents in this range; steps that named no agent are listed as unattributed.'
- mount('#agents-table',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:`${foot} ${coverageNote()}`}))
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Observed tokens by agent, highest first. A dispatched subagent is named by its own session; a root session is named by the assistant message that spent the tokens, so it can span several agents. Tracked tok/turn is tokens tracked since turn counting began, divided by Turns; it is not Tokens ÷ Turns, because Tokens also covers earlier usage. Expand a row for its models. API equivalent prices each step at its recorded API price; a missing price stays —, never 0.'}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,...(label==='Turns'?{title:AGENT_TURN_COUNT_TITLE}:label==='Tracked tok/turn'?{title:AGENT_TURN_RATIO_TITLE}:{}),text:label})))),h('tbody',{},...body))
+ const foot=agentCount>rows.length?`Showing the top ${rows.length} of ${number(agentCount)} agents by observed tokens${agentCount>all.length?`; this report loaded ${number(all.length)}`:''}.`:all.length?`Showing all ${rows.length} agent${rows.length===1?'':'s'}.`:'No named agents in this range; steps that named no agent are listed as unattributed.'
+ const shareNote=unattributedTokens>0?` Observed tokens include ${number(unattributedTokens)} from unattributed usage; agent shares use that total.`:''
+ const missingNote=missingTokens>0?agentCount>all.length?` ${number(missingTokens)} tokens in the total are outside the loaded agents.`:` ${number(missingTokens)} tokens in the total are not in any agent row.`:''
+ mount('#agents-table',h('div',{class:'ledger-wrap'},table),h('p',{class:'chart-foot',text:`${foot}${shareNote}${missingNote} ${coverageNote()}`}))
 }
 function csvCell(value){
  if(value===null||value===undefined)return ''
@@ -1482,11 +1546,13 @@ function apiCostText(item){
 // Observed average API-equivalent cost per completed single-model turn. Accept only
 // the backend shape; anything else renders as unavailable, never as 0 USD.
 const TURN_COST_BASIS='observed-completed-turns-frozen-api-price'
-const TURN_COST_TITLE='Average API-equivalent cost per completed turn, from observed turns that used only this model, priced at the API price frozen on each step. Not billed, not the host cost, and not based on step counts. Turns without a price are left out of the average; turns that used several models are counted separately and left out.'
+const TURN_COST_TITLE='Average API-equivalent cost per completed root turn (root steps only, excluding spawned subagent spend), from observed turns that used only this model, priced at the API price frozen on each step. Not billed, not the host cost, and not based on step counts. Turns without a price are left out of the average; turns that used several models are counted separately and left out.'
 const TURN_COST_VERSION_NOTE='For a model split by version, each row averages only turns that stayed on that row. A turn that used several versions, or had both known and Unknown steps, counts as mixed on each row it touched, so version rows do not add up to the whole model.'
 function turnCostOf(item){
   const tc=item?.turnCost
   if(!tc||typeof tc!=='object'||tc.basis!==TURN_COST_BASIS)return undefined
+  // Newer payloads state the scope; older ones omit it. A different scope cannot be labelled root-only.
+  if(tc.scope!==undefined&&tc.scope!=='root-steps-only')return undefined
   const count=value=>Number.isSafeInteger(value)&&value>=0
   if(![tc.turns,tc.pricedTurns,tc.unpricedTurns,tc.mixedModelTurns].every(count)||tc.turns!==tc.pricedTurns+tc.unpricedTurns)return undefined
   const usd=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0
@@ -1515,7 +1581,7 @@ function turnCostCell(item){
 function apiCostCoverage(item){
   const api=apiCostOf(item)
   if(!api)return ''
-  const parts=[`${number(api.priced)} of ${number(api.priced+api.unpriced)} steps priced at recorded API prices`]
+  const parts=[`${number(api.priced)} of ${stepText(api.priced+api.unpriced)} priced at recorded API prices`]
   if(api.partial>0)parts.push(`${number(api.partial)} partial`)
    if(api.cacheUnpriced>0)parts.push(`${number(api.cacheUnpriced)} step${api.cacheUnpriced===1?'':'s'} without cache rates`)
   if(!(api.priced>0))parts.push('known subtotal unavailable')
@@ -1572,6 +1638,7 @@ function apiEquivalentTotal(api){
   if(!api)return '—'
   return api.amount===null?'price not recorded':`≈ ${api.amount.toFixed(2)} USD`
 }
+function apiScopeText(){return `Host steps incl. unattributed · excludes plugin calls · ${RANGES[activeRange].label}`}
 function apiComponentTotal(item){
   // Section aggregate in the component shape (e.g. directUsage.apiCosts); unknown prices never read as 0.
   const api=apiCostOf(item)
@@ -1952,31 +2019,72 @@ function modelRatesBlock(window,entry){
   body)))
  return block
 }
-async function modelRatesWindow(sourceID,windowName){
- const key=modelRatesKey(sourceID,windowName)
- const cached=modelRatesCache.get(key)
- if(cached&&Date.now()-cached.at<MODEL_RATES_TTL_MS)return cached
- const generation=modelRatesGeneration
- const entry={at:Date.now(),analysis:null,error:null}
+// One analysis can take most of a minute, so at most two run at once across all cards.
+const MODEL_RATES_PARALLEL=2, MODEL_RATES_TIMEOUT_MS=180000
+const modelRatesPending=new Map(), modelRatesQueue=[]
+let modelRatesActive=0
+function modelRatesPump(){
+ while(modelRatesActive<MODEL_RATES_PARALLEL&&modelRatesQueue.length){
+  modelRatesActive++
+  void modelRatesQueue.shift()().finally(()=>{modelRatesActive--;modelRatesPump()})
+ }
+}
+// Never rejects: a failed or timed-out request becomes an entry with an error.
+async function modelRatesFetch(sourceID,windowName,generation){
+ const entry={at:0,analysis:null,error:null}
+ if(generation!==modelRatesGeneration)return entry
  try{
   const query=`kind=model-rates&sourceID=${encodeURIComponent(sourceID)}&windowName=${encodeURIComponent(windowName)}`
-  const response=await fetch(`/api/quota-history?${query}`,{cache:'no-store',credentials:'same-origin'})
+  const signal=globalThis.AbortSignal?.timeout?.(MODEL_RATES_TIMEOUT_MS)
+  const response=await fetch(`/api/quota-history?${query}`,{cache:'no-store',credentials:'same-origin',...(signal?{signal}:{})})
   const payload=await response.json().catch(()=>null)
   const analysis=response.ok&&payload?.status==='ok'?modelRatesView(payload.analysis):null
   if(analysis)entry.analysis=analysis
   else entry.error=payload&&typeof payload.error==='string'?payload.error:'Quota efficiency unavailable.'
  }catch{entry.error='Quota efficiency unavailable.'}
-  if(generation===modelRatesGeneration)modelRatesCache.set(key,entry)
+ // Age counts from arrival; from the start, a slow analysis would expire before it is shown.
+ entry.at=Date.now()
  return entry
 }
+// The page repaints every 30 seconds, so a repaint joins the request already under way.
+function modelRatesWindow(sourceID,windowName){
+ const key=modelRatesKey(sourceID,windowName), generation=modelRatesGeneration
+ const cached=modelRatesCache.get(key)
+ if(cached&&Date.now()-cached.at<MODEL_RATES_TTL_MS)return Promise.resolve(cached)
+ const pending=modelRatesPending.get(key)
+ if(pending?.generation===generation)return pending.promise
+ const request={generation}
+ request.promise=new Promise(resolve=>{
+  modelRatesQueue.push(async()=>{
+   const entry=await modelRatesFetch(sourceID,windowName,generation)
+   if(generation===modelRatesGeneration)modelRatesCache.set(key,entry)
+   if(modelRatesPending.get(key)===request)modelRatesPending.delete(key)
+   resolve(entry)
+  })
+ })
+ modelRatesPending.set(key,request)
+ modelRatesPump()
+ return request.promise
+}
+function modelRatesResult(window,entry){
+ try{return modelRatesBlock(window,entry)}catch{return modelRatesBlock(window,{analysis:null,error:'Quota efficiency could not be shown.'})}
+}
 async function loadModelRates(source,body){
-  const generation=modelRatesGeneration
-  const windows=orderedWindows((source.windows||[]).filter(window=>typeof window.name==='string'&&window.name),window=>window.name,()=>source.sourceID)
+ const generation=modelRatesGeneration
+ const windows=orderedWindows((source.windows||[]).filter(window=>typeof window.name==='string'&&window.name),window=>window.name,()=>source.sourceID)
  if(!windows.length){body.replaceChildren(h('p',{class:'hint',text:'No quota window to analyse.'}));return}
- body.replaceChildren(h('p',{class:'hint',text:'Reading archived quota observations…'}))
- const entries=await Promise.all(windows.map(window=>modelRatesWindow(source.sourceID,window.name)))
-  if(generation!==modelRatesGeneration||body.isConnected===false)return
- body.replaceChildren(...entries.map((entry,index)=>modelRatesBlock(windows[index],entry)))
+ const current=()=>generation===modelRatesGeneration&&body.isConnected!==false
+ // An expired result stays up while its replacement loads.
+ const slots=windows.map(window=>{
+  const old=modelRatesCache.get(modelRatesKey(source.sourceID,window.name))
+  return h('div',{},old?.analysis?modelRatesResult(window,old):h('div',{class:'quota-window'},h('p',{class:'hint'},h('strong',{text:windowLabel(window.name)}),h('span',{text:' · waiting for its analysis…'}))))
+ })
+ body.replaceChildren(h('p',{class:'hint',role:'status',text:'Reading archived quota observations. This can take about a minute; each window appears when it is ready.'}),...slots)
+ await Promise.all(windows.map(async(window,index)=>{
+  const entry=await modelRatesWindow(source.sourceID,window.name)
+  if(current())slots[index].replaceChildren(modelRatesResult(window,entry))
+ }))
+ if(current())body.replaceChildren(...slots)
 }
 // The Efficiency tab is the only caller, so a repaint there re-renders from the
 // TTL cache and only a new generation (or an expired cache) asks the gateway again.
@@ -2025,7 +2133,9 @@ const BANKED_MIN_GAP_MS={weekly:24*3600000,'5h':2*3600000}
 // This close to expiry a reset is worth using whatever the quota looks like. Separate from
 // the configurable horizon, which only controls the "expiring soon" highlight.
 const BANKED_LAST_CALL_MS=24*3600000
+const BANKED_SCOPED_WINDOWS=new Set(['7d_opus','7d_sonnet','7d_overage_included','seven_day_overage_included'])
 function bankedSpendSuggestion(item,source,now,horizon){
+ const windows=source.windows.filter(window=>!BANKED_SCOPED_WINDOWS.has(String(window.name).toLowerCase()))
  const expiry=item.expiresAt
  if(known(expiry)&&expiry<=now)return ''
  if(bankedResetExpiring(item,now,BANKED_LAST_CALL_MS))return `Use now either way — this reset expires ${ageText(expiry,now)} and lapses if unused.`
@@ -2035,10 +2145,10 @@ function bankedSpendSuggestion(item,source,now,horizon){
  if(!target||source.cached||!estimateFresh(source,now))return fallback
  const limited=window=>window.state==='rate-limited'
  const high=window=>limited(window)||window.percent>=BANKED_HIGH_PERCENT
- if(source.windows.some(window=>windowFamily(window.name)&&windowRank(window.name)===windowRank(target)&&high(window)))return fallback
- if(target==='5h'&&source.windows.some(window=>windowLabel(window.name)==='weekly'&&(limited(window)||window.percent>=100)))
+ if(windows.some(window=>windowFamily(window.name)&&windowRank(window.name)===windowRank(target)&&high(window)))return fallback
+ if(target==='5h'&&windows.some(window=>windowLabel(window.name)==='weekly'&&(limited(window)||window.percent>=100)))
   return 'Hold this reset — it only refills the 5h quota. The weekly limit still applies.'
- const matches=source.windows.filter(window=>windowLabel(window.name)===target)
+ const matches=windows.filter(window=>windowLabel(window.name)===target)
  if(matches.length!==1)return fallback
  const {percent,resetsAt}=matches[0]
  if(known(resetsAt)&&resetsAt<=now)return fallback
@@ -2191,7 +2301,7 @@ function historyKey(sourceID,windowName){return JSON.stringify([sourceID,windowN
 // Providers name their windows differently; the page shows one scheme. This label is display
 // text only: the raw name stays the key for history requests, expand state and fixed-budget
 // matching, and two raw names may share a label without becoming one row.
-const WINDOW_LABELS=new Map([['primary_5h','5h'],['secondary_5h','5h'],['rolling','5h rolling'],['secondary_7d','weekly'],['primary_7d','weekly']])
+const WINDOW_LABELS=new Map([['primary_5h','5h'],['secondary_5h','5h'],['rolling','5h rolling'],['secondary_7d','weekly'],['primary_7d','weekly'],['primary_weekly','weekly'],['7d_overage_included','weekly'],['seven_day_overage_included','weekly'],['7d_opus','opus · weekly'],['7d_sonnet','sonnet · weekly']])
 // Standard durations. A bare duration is its own label; a family-prefixed name (gemini_5h,
 // claude_gpt_weekly) keeps its family and appends the standard duration.
 const WINDOW_DURATIONS=new Map([['5h','5h'],['7d','weekly'],['weekly','weekly'],['30d','monthly'],['monthly','monthly'],['1d','daily'],['daily','daily']])
@@ -2236,14 +2346,22 @@ function orderedWindows(windows,keyOf=window=>window?.label||window?.name,source
  }
  return [...(windows||[])].sort((left,right)=>group(left)-group(right)||windowOrder(keyOf(left),keyOf(right)))
 }
+function sourceClock(source){return source?epoch(source.observedAt)??epoch(source.checkedAt):undefined}
+// While a usage drop waits to be confirmed, the gateway keeps the dollars of an earlier reading
+// and names that reading's clock. The marker counts only when it matches the value exactly.
+function apiValueHeldAt(window,source){
+ const at=window?.apiValueHeldFrom,sourceAt=sourceClock(source)
+ return at!==undefined&&at===window.apiValue?.observedAt&&sourceAt!==undefined&&at<sourceAt?at:undefined
+}
+function heldText(at,now){return `from an earlier reading, ${ageText(at,now)}`}
 function apiValueStale(window,source){
  // Backend proves currency-dollar freshness by exact clock equality with the quota observation;
- // anything unequal — older or future — is suppressed, never presented as current.
+ // anything unequal — older or future — is suppressed, unless the gateway marks it as held.
  const value=window?.apiValue
  if(!value)return false
  const valueAt=epoch(value.observedAt)
- const sourceAt=source?epoch(source.observedAt)??epoch(source.checkedAt):undefined
- return valueAt===undefined||sourceAt===undefined||valueAt!==sourceAt
+ const sourceAt=sourceClock(source)
+ return valueAt===undefined||sourceAt===undefined||(valueAt!==sourceAt&&apiValueHeldAt(window,source)===undefined)
 }
 // The single current figure for an open window: measured spend when the value
 // carries it, otherwise the reason there is no measurement. The projection is
@@ -2254,13 +2372,26 @@ function currentEstimate(window,source,now=Date.now()){
  if(!estimateFresh(source,now))return {state:'unavailable',reason:'Stale quota reading, so no current estimate is shown. Saved windows below are unaffected.'}
  if(!value)return {state:'unavailable',reason:'Not tracked yet.'}
  if(apiValueStale(window,source))return {state:'unavailable',reason:'The estimate does not match the latest quota reading.'}
- if(incompleteZero(value))return {state:'unavailable',reason:'No priced spend measured in this window.',value}
- if(known(value.measuredUSD))return {state:'measured',amount:value.measuredUSD,since:value.measuredSince,complete:value.measuredComplete,value}
+ const heldAt=apiValueHeldAt(window,source),held=heldAt===undefined?{}:{heldAt}
+ if(incompleteZero(value))return {state:'unavailable',reason:'No priced spend measured in this window.',value,...held}
+ if(known(value.measuredUSD))return {state:'measured',amount:value.measuredUSD,since:value.measuredSince,complete:value.measuredComplete,value,...held}
  if(value.projectionStatus==='estimated'&&known(value.projectedFullUSD))
-  return {state:'unavailable',reason:'Measured spend unavailable. The full-window projection is in the details.',value}
+  return {state:'unavailable',reason:'Measured spend unavailable. The full-window projection is in the details.',value,...held}
  return {state:'unavailable',reason:value.reason||'No estimate recorded yet.'}
 }
 function windowRowClock(value){return Number.isSafeInteger(value)&&value>=0&&value<=8640000000000000}
+// Upper bound on the time between the last quota reading and the close: to a reported deadline
+// that was crossed, otherwise to the next reading. Older gateways omit it; a malformed
+// value is dropped so the row keeps its other figures instead of inventing precision.
+function unobservedSpan(ms){
+ if(!known(ms)||ms<=0)return ''
+ const minutes=ms/60000
+ if(minutes<1)return '<1m'
+ if(minutes<60)return `${Math.round(minutes)}m`
+ if(minutes<1440)return `${+(minutes/60).toFixed(1)}h`
+ return `${+(minutes/1440).toFixed(1)}d`
+}
+function unobservedNote(row){const span=unobservedSpan(row?.unobservedMs);return span?`Last quota reading was up to ${span} before close. Usage after it is unknown, so used may be too low and unused too high.`:''}
 // A closed window's measured spend. Optional and additive: a malformed block is
 // dropped and the row keeps its projection fields.
 function windowMeasured(raw,lastObservedAt){
@@ -2290,7 +2421,8 @@ function windowHistoryRow(raw,sourceID,windowName){
  const reason=!finalEstimate&&typeof rawReason==='string'&&rawReason.trim()&&rawReason.length<=160&&!/[\u0000-\u001f\u007f]/.test(rawReason)?rawReason:undefined
  const anchor=windowRowClock(raw.instanceAnchorAt)&&raw.instanceAnchorAt<=raw.lastObservedAt?raw.instanceAnchorAt:undefined
   const measured=windowMeasured(raw.measured,raw.lastObservedAt)
- return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,lastPercent:raw.lastPercent,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{}),...(measured?{measured}:{})}
+  const unobserved=windowRowClock(raw.unobservedMs)&&raw.unobservedMs<=raw.nextObservedAt-raw.lastObservedAt?raw.unobservedMs:undefined
+ return {sourceID,windowName,lastObservedAt:raw.lastObservedAt,nextObservedAt:raw.nextObservedAt,lastPercent:raw.lastPercent,resetEstimated:raw.resetEstimated,deadlineCrossed:raw.deadlineCrossed,...(unobserved!==undefined?{unobservedMs:unobserved}:{}),...(finalEstimate?{finalEstimate}:{}),...(reason?{reason}:{}),...(anchor!==undefined?{instanceAnchorAt:anchor}:{}),...(measured?{measured}:{})}
 }
 // The open window's saved projection, mirrored from the gateway contract. It is not a
 // QuotaApiValue: a short or slow interval may fail the live thresholds, while its counts must
@@ -2379,7 +2511,7 @@ function windowHistoryRequest(entry,more=false,force=false){
 // no stored projection: measured spend scaled by the quota it did not use is exactly the
 // projection minus the spend. Without a usable measurement or quota share there is no figure,
 // and a zero is a gap rather than "USD 0".
-function fixedBudgetWindow(name){return /^(weekly|monthly|7d|30d)$/i.test(String(name??''))}
+function fixedBudgetWindow(name){const rank=windowRank(name);return rank===WINDOW_ORDER.get('weekly')||rank===WINDOW_ORDER.get('monthly')}
 function unusedClose(row){
  if(!row||!fixedBudgetWindow(row.windowName))return undefined
  const percent=row.lastPercent,usd=row.measured?.usd
@@ -2387,7 +2519,7 @@ function unusedClose(row){
  if(!known(usd)||usd<0)return undefined
  const unusedPercent=100-percent,unusedUSD=usd*(100-percent)/percent
  if(!(unusedPercent>0)||!known(unusedUSD)||!(unusedUSD>0))return undefined
- return {percent:unusedPercent,usd:unusedUSD,lowerBound:row.measured.complete===false}
+ return {percent:unusedPercent,usd:unusedUSD,lowerBound:row.measured.complete===false,...(known(row.unobservedMs)?{unobservedMs:row.unobservedMs}:{})}
 }
 // How the window closed, in the page's own two cases. A validated row always reports
 // deadlineCrossed; the neutral sentence is only a fallback.
@@ -2395,17 +2527,20 @@ function unusedCloseNote(row){
  return row.deadlineCrossed?'This budget expired unused; it does not roll forward.':'This budget was discarded by an early reset; it does not roll forward.'
 }
 function unusedAmountText(unused){
- return `Unused at close ${number(unused.percent)}% · ≈ USD ${money(unused.usd)}${unused.lowerBound?' · lower bound':''}`
+ const span=unobservedSpan(unused.unobservedMs)
+ return `Unused at close ${number(unused.percent)}% · ≈ USD ${money(unused.usd)}${unused.lowerBound?span?' · partial pricing':' · lower bound':''}${span?` · last reading up to ${span} before close`:''}`
 }
 function windowRowDetail(row){
  const date=at=>new Date(at).toLocaleString()
  const boundary=row.deadlineCrossed?(row.resetEstimated?'estimated reset':'reported reset'):'inferred reset'
  const value=row.finalEstimate?.projectedFullUSD
  const parts=[`Window closed between the quota observations at ${date(row.lastObservedAt)} and ${date(row.nextObservedAt)} (${boundary}; the exact end is not known).`]
+ const unobserved=unobservedNote(row)
+ if(unobserved)parts.push(`${unobserved} The used-at-close figure is the last reading, not the exact close.`)
  if(row.measured)parts.push(`Measured spend ≈ USD ${money(row.measured.usd)} from priced telemetry between ${date(row.measured.since)} and ${date(row.measured.through)}${row.measured.complete?'':' (lower bound: some records could not be priced)'}. API-equivalent, not billed.`)
  const unused=unusedClose(row)
- if(unused)parts.push(`${unusedAmountText(unused)}${unused.lowerBound?' (a lower bound on the value left unspent)':''}.`)
- parts.push(known(value)?`Saved projection ≈ USD ${money(value)}, taken from the observation at ${date(row.finalEstimate.observedAt)}. API-equivalent, not billed.`:`No estimate saved${row.reason?`: ${row.reason}`:' (no estimate was recorded for this window)'}.`)
+ if(unused)parts.push(`${unusedAmountText(unused)}${unused.lowerBound&&!unobserved?' (a lower bound on the value left unspent)':''}.`)
+ parts.push(known(value)?`Saved projection ≈ USD ${money(value)}, an earlier short-sample estimate from the observation at ${date(row.finalEstimate.observedAt)}. API-equivalent, not billed.`:`No estimate saved${row.reason?`: ${row.reason}`:' (no estimate was recorded for this window)'}.`)
  if(row.instanceAnchorAt!==undefined)parts.push(`Tracked from ${date(row.instanceAnchorAt)}, the first observation of this window, not the provider's start time.`)
  return parts.join(' ')
 }
@@ -2505,11 +2640,11 @@ function windowHistoryBody(entry){
   const measured=h('td',{class:'num'},h('span',{text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}))
   if(unused){
    measured.append(h('span',{class:'wh-unused','data-role':'unused-amount',text:unusedAmountText(unused)}))
-   measured.append(h('span',{class:'wh-unused','data-role':'unused-note',text:`${unusedCloseNote(row)}${unused.lowerBound?' Coverage may be incomplete, so this is a lower bound on the value left unspent.':''}`}))
+   measured.append(h('span',{class:'wh-unused','data-role':'unused-note',text:`${unusedCloseNote(row)}${unused.lowerBound?unobservedNote(row)?' Coverage may be incomplete, and usage after the last reading is unknown.':' Coverage may be incomplete, so this is a lower bound on the value left unspent.':''}`}))
   }
   return h('tr',{},h('td',{text:`${new Date(row.lastObservedAt).toLocaleString()} – ${new Date(row.nextObservedAt).toLocaleString()}`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'No estimate'}),h('td',{text:known(value)?new Date(row.finalEstimate.observedAt).toLocaleString():row.reason||'—'}),measured)
  })
- const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Saved projection'}),h('th',{scope:'col',text:'Estimated at / reason'}),h('th',{scope:'col',class:'num',text:'Measured spend'}))),h('tbody',{},...body))
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed. Saved projection is an earlier estimate of the full window, extrapolated from a short sample before it closed, so it can differ from measured spend.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num'},h('span',{text:'Saved projection'}),h('span',{class:'cell-sub',text:'earlier short-sample estimate'})),h('th',{scope:'col',text:'Estimated at / reason'}),h('th',{scope:'col',class:'num',text:'Measured spend'}))),h('tbody',{},...body))
  const details=h('details',{class:'wh-details'},h('summary',{'data-wh-focus':'details',text:`Window details (${number(rows.length)})`}),h('div',{class:'ledger-wrap'},table))
  if(entry.detailsOpen)details.open=true
  details.addEventListener('toggle',()=>{entry.detailsOpen=details.open})
@@ -2572,22 +2707,23 @@ function savedMeasurementFallback(entry,current,window,now){
  return saved
 }
 // The collapsed row's second figure: the full-window projection for the window's current
-// cycle. The row's own measured spend, scaled by the quota it used, wins; a live projection
-// fills in only when nothing was measured, the open window's saved projection is a labelled
+// cycle. The row's own measured spend, scaled by the quota it used, wins, but only when both come
+// from the same reading (measured.matched): older spend over a newer percentage is not a rate. A
+// live projection, which carries its own reading's math, fills in when that is not possible, the open window's saved projection is a labelled
 // fallback, and with none the figure names why instead of showing a zero.
 function projectionSummary(current,measured,usedPercent,saved,now=Date.now()){
- const live=current.value,amount=measured?measured.amount:undefined
+ const live=current.value,amount=measured?measured.amount:undefined,unmatched=measured?.matched===false
  const usable=known(usedPercent)&&usedPercent>0&&usedPercent<=100
- if(known(amount)&&amount>0&&usable)
+ if(known(amount)&&amount>0&&usable&&!unmatched)
   return {state:'measured',text:`USD ${money(amount*100/usedPercent)}`,note:`Projected from measured spend at ${number(usedPercent)}% used.${measured.complete===false?' · lower bound':''}`}
  // A measured zero projects to zero, which says nothing: name the gap instead.
  if(amount===0||(!measured&&incompleteZero(current.value)))
   return {state:'none',text:'No projection',note:current.reason||'No priced spend measured in this window yet.'}
- if(!measured&&live&&live.projectionStatus==='estimated'&&known(live.projectedFullUSD)&&live.projectedFullUSD>0)
-  return {state:'live',text:`USD ${money(live.projectedFullUSD)}`,note:'Live projection for this window · not measured.'}
+ if((!measured||unmatched)&&live&&live.projectionStatus==='estimated'&&known(live.projectedFullUSD)&&live.projectedFullUSD>0)
+  return {state:'live',text:`USD ${money(live.projectedFullUSD)}`,note:current.heldAt===undefined?'Live projection for this window · not measured.':`Projection ${heldText(current.heldAt,now)} · not measured.`}
  if(saved&&known(saved.projectedFullUSD)&&saved.projectedFullUSD>0)
   return {state:'saved',text:`USD ${money(saved.projectedFullUSD)}`,note:`Saved projection observed ${ageText(saved.observedAt,now)}${saved.partial?' · short sample':''} · not measured.`}
- const reason=live&&live.projectionStatus==='estimated'?'The latest reading has no usable full-window figure.':current.reason||'No estimate recorded yet.'
+ const reason=unmatched?'The spend is from an earlier reading than the percentage, so it is not projected.':live&&live.projectionStatus==='estimated'?'The latest reading has no usable full-window figure.':current.reason||'No estimate recorded yet.'
  return {state:'none',text:'No projection',note:reason}
 }
 function windowRowSummary(card,entry,now=Date.now()){
@@ -2601,18 +2737,21 @@ function windowRowSummary(card,entry,now=Date.now()){
  const amount=savedMeasurement?savedMeasurement.measuredUSD:current.state==='measured'?current.amount:undefined
  const measuredSince=savedMeasurement?savedMeasurement.measuredSince:current.state==='measured'?current.since:undefined
  const measuredComplete=savedMeasurement?savedMeasurement.measuredComplete:current.state==='measured'?current.complete:undefined
- // Projected follows the measured Current, scaled by the quota this window has used.
- const projected=projectionSummary(current,amount===undefined?undefined:{amount,complete:measuredComplete},card.window.percent,saved,now)
+ // Projected scales the measured Current only when it was read together with the percentage.
+ const amountAt=savedMeasurement?savedMeasurement.observedAt:current.value?.observedAt
+ const matched=amountAt===sourceClock(card.source)
+ const heldAge=!savedMeasurement&&amount!==undefined&&current.heldAt!==undefined?heldText(current.heldAt,now):undefined
+ const projected=projectionSummary(current,amount===undefined?undefined:{amount,complete:measuredComplete,matched},card.window.percent,saved,now)
  const hasProjection=(known(current.value?.projectedFullUSD)&&current.value?.projectionStatus==='estimated')||(saved&&known(saved.projectedFullUSD))
  const text=amount!==undefined?`USD ${money(amount)}`:(hasProjection||incompleteZero(current.value)||incompleteZero(sample))?'No measurement':'No estimate'
- const age=measuredSince!==undefined?`since ${ageText(measuredSince,now)}`:undefined
+ const age=measuredSince!==undefined?`measured since ${ageText(measuredSince,now)}`:undefined
  // Observation age and tracking-start age are different facts; the saved fallback shows both.
  const observedAge=savedMeasurement?`observed ${ageText(savedMeasurement.observedAt,now)}`:undefined
  const state=savedMeasurement?'saved':current.state
  const complete=measuredSince!==undefined?String(measuredComplete!==false):undefined
  return h('summary',{class:'wh-row-summary','data-wh-focus':'row'},
   h('span',{class:'wh-row-window'},h('strong',{text:windowLabel(card.window.label)||'Quota window'}),h('span',{class:'mono',text:`${source} · ${known(card.window.percent)?`${number(card.window.percent)}%\u00a0used`:'usage\u00a0unknown'}`})),
-  h('span',{class:'wh-row-figure wh-row-current','data-current-state':state,...(complete===undefined?{}:{'data-measured-complete':complete})},h('span',{class:'eyebrow',text:'Current'}),h('span',{class:`wh-row-value${amount!==undefined?'':' wh-none'}`,'data-role':'current-amount',text}),...(age?[h('span',{class:'wh-row-age','data-role':savedMeasurement?'saved-age':'measured-age',text:age})]:[]),...(observedAge?[h('span',{class:'wh-row-age','data-role':'saved-observed-age',text:observedAge})]:[])),
+  h('span',{class:'wh-row-figure wh-row-current','data-current-state':state,...(complete===undefined?{}:{'data-measured-complete':complete})},h('span',{class:'eyebrow',text:'Current'}),h('span',{class:`wh-row-value${amount!==undefined?'':' wh-none'}`,'data-role':'current-amount',text}),...(age?[h('span',{class:'wh-row-age','data-role':savedMeasurement?'saved-age':'measured-age',text:age})]:[]),...(observedAge?[h('span',{class:'wh-row-age','data-role':'saved-observed-age',text:observedAge})]:[]),...(heldAge?[h('span',{class:'wh-row-age','data-role':'held-age',text:heldAge})]:[])),
   h('span',{class:'wh-row-figure wh-row-projected','data-projection-state':projected.state},h('span',{class:'eyebrow',text:'Projected'}),h('span',{class:`wh-row-value${projected.state==='none'?' wh-none':''}`,'data-role':'projected-amount',text:projected.text})),
   h('span',{class:'wh-row-note','data-role':'projected-note',text:projected.note}),
   h('span',{class:'caret','aria-hidden':'true',text:'▸'}))
@@ -2629,6 +2768,7 @@ function windowRowBody(card,entry,now=Date.now()){
   if(!value||value.projectionStatus!=='estimated'||!known(value.projectedFullUSD))return undefined
   return h('p',{class:'hint','data-role':'projection',text:`Projection (full window, not measured): USD ${money(value.projectedFullUSD)}. Extrapolated from tracked spend; approximate and not billed.`})
  }
+ if(current.heldAt!==undefined)block.append(h('p',{class:'hint','data-role':'held-note',text:`Dollar figures are ${heldText(current.heldAt,now)}. The latest reading shows lower usage and is waiting to be confirmed, so they are not scaled by the current percentage.`}))
  if(current.state==='measured'){
   block.append(h('p',{class:'hint','data-role':'measured-context',text:`Measured API-equivalent spend since ${timeText(current.since,now)}. ${current.complete===false?'Coverage may be incomplete, so this is a lower bound.':'Every observed record in this span was priced.'} Not billed.`}))
   const value=current.value,facts=[]
@@ -2733,7 +2873,7 @@ function providerTiles(){
 function windowTileNode(tile){
  const cards=orderedWindows(tile.windows.values(),card=>card.windowName||card.window.label,card=>card.sourceID)
  const fresh=cards.map(card=>estimateFresh(card.source))
- const badge=fresh.every(Boolean)?{tone:'neutral',text:'Fresh quota'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
+ const badge=fresh.every(Boolean)?{tone:'neutral',text:'Quota reading current'}:fresh.some(Boolean)?{tone:'amber',text:'Mixed freshness'}:{tone:'amber',text:'Stale quota'}
  const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:tile.providerName}),h('p',{class:'mono',text:tile.providerID})),h('span',{class:`badge ${badge.tone}`,text:badge.text}))
  const rowsNode=h('div',{class:'wh-rows'},...cards.map(windowRowNode))
  // The unused total reads the loaded closed windows, so it is filled now and refreshed
@@ -2761,8 +2901,10 @@ function unusedTotalText(tile){
  if(!unused.length)return undefined
  const average=unused.reduce((sum,value)=>sum+value.percent,0)/unused.length
  const usd=unused.reduce((sum,value)=>sum+value.usd,0)
- const lower=unused.some(value=>value.lowerBound)?' · includes lower bounds':''
- return `Unused at close: ${number(average)}% average · ≈ USD ${money(usd)} across ${number(unused.length)} fixed-budget window${unused.length===1?'':'s'}${lower}`
+ const gap=unused.some(value=>unobservedSpan(value.unobservedMs))
+ const lower=unused.some(value=>value.lowerBound)?gap?' · includes partial pricing':' · includes lower bounds':''
+ const stale=gap?' · from last readings before close':''
+ return `Unused at close: ${number(average)}% average · ≈ USD ${money(usd)} across ${number(unused.length)} fixed-budget window${unused.length===1?'':'s'}${lower}${stale}`
 }
 function paintUnusedTotal(tile){
  const target=tile?.unusedTotal,text=target?unusedTotalText(tile):undefined
@@ -2791,7 +2933,7 @@ function windowUsageChart(entry){
  const x0=L+8,x1=W-R-8,slot=(x1-x0)/rows.length
  const barW=Math.max(3,Math.min(32,slot*0.68))
  const y=value=>T+(1-value/100)*(H-T-B)
- const label=`Share of each window used at close for ${windowLabel(entry.windowName)} on ${entry.sourceID}: ${number(rows.length)} loaded closed windows. Y axis: percent of the window used, 0 to 100. X axis: closed windows, oldest first.`
+ const label=`Share of each window used at close for ${windowLabel(entry.windowName)} on ${entry.sourceID}: ${number(rows.length)} loaded closed windows; each is the last quota reading before close, not the exact close. Y axis: percent of the window used, 0 to 100. X axis: closed windows, oldest first.`
  const svg=svgNode('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':label,class:'wh-svg'})
  const muted={'font-size':10,fill:'var(--muted)'}
  svg.append(svgNode('line',{x1:L,y1:H-B,x2:W-R,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:T,x2:L,y2:H-B,stroke:'var(--line)'}),svgNode('line',{x1:L,y1:y(50),x2:W-R,y2:y(50),stroke:'var(--line)','stroke-dasharray':'2 4'}))
@@ -2806,7 +2948,7 @@ function windowUsageChart(entry){
   selected=Math.min(rows.length-1,Math.max(0,index))
   entry.usageSelected=rows[selected].lastObservedAt
   const row=rows[selected]
-  readout.textContent=`Window ${number(selected+1)} of ${number(rows.length)} loaded: ${number(row.lastPercent)}% used at its last reading before close. ${windowRowDetail(row)}`
+  readout.textContent=`Window ${number(selected+1)} of ${number(rows.length)} loaded: ${number(row.lastPercent)}% used at its last reading before close${unobservedSpan(row.unobservedMs)?` (up to ${unobservedSpan(row.unobservedMs)} before close)`:''}. ${windowRowDetail(row)}`
   marks.forEach((mark,i)=>{mark.setAttribute('data-selected',String(i===selected));mark.firstChild?.setAttribute?.('stroke-width',i===selected?2.5:0)})
  }
  rows.forEach((row,index)=>{
@@ -2816,7 +2958,7 @@ function windowUsageChart(entry){
   const top=y(row.lastPercent)
   mark.append(svgNode('rect',{x:(cx-barW/2).toFixed(1),y:top.toFixed(1),width:barW.toFixed(1),height:Math.max(row.lastPercent>0?1.5:0,H-B-top).toFixed(1),fill:full?'var(--ink)':'var(--accent)',stroke:'var(--ink)','stroke-width':0}))
   mark.append(svgNode('rect',{x:(cx-slot/2).toFixed(1),y:T,width:slot.toFixed(1),height:H-T-B,fill:'transparent'}))
-  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${number(row.lastPercent)}% used at close`))
+  mark.append(svgNode('title',{},`${new Date(row.lastObservedAt).toLocaleString()} · ${number(row.lastPercent)}% used at last reading${unobservedSpan(row.unobservedMs)?` · last reading up to ${unobservedSpan(row.unobservedMs)} before close`:''}`))
   mark.addEventListener('click',()=>select(index))
   marks.push(mark);svg.append(mark)
  })
@@ -2847,7 +2989,7 @@ function windowUsageBody(entry){
   cell('headroom',`${number(stats.headroom,1)}%`,'Average unused'))]
  nodes.push(...windowUsageChart(entry))
  const date=at=>new Date(at).toLocaleDateString()
- const status=[`Showing ${number(rows.length)} closed window${rows.length===1?'':'s'}, oldest first (${date(rows[0].lastObservedAt)} to ${date(rows[rows.length-1].nextObservedAt)}). Figures cover only these loaded windows.`]
+ const status=[`Showing ${number(rows.length)} closed window${rows.length===1?'':'s'}, oldest first (${date(rows[0].lastObservedAt)} to ${date(rows[rows.length-1].nextObservedAt)}). Used-at-close figures are the last quota reading before close, not the exact close. Figures cover only these loaded windows.`]
  if(entry.nextCursor)status.push('Newer windows are not loaded yet.')
  if(entry.skipped>0)status.push(`${number(entry.skipped)} saved item${entry.skipped===1?'':'s'} could not be shown.`)
  nodes.push(h('p',{class:'hint wh-status',role:'status',text:status.join(' ')}))
@@ -2858,9 +3000,10 @@ function windowUsageBody(entry){
  const when=at=>new Date(at).toLocaleString()
  const body=rows.map(row=>{
   const value=row.finalEstimate?.projectedFullUSD
-  return h('tr',{},h('td',{text:`${when(row.lastObservedAt)} – ${when(row.nextObservedAt)}`}),h('td',{class:'num',text:`${number(row.lastPercent)}%`}),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'—'}))
+  const gap=unobservedSpan(row.unobservedMs)
+  return h('tr',{},h('td',{text:`${when(row.lastObservedAt)} – ${when(row.nextObservedAt)}`}),h('td',{class:'num',title:gap?`Last quota reading up to ${gap} before close` : ''},h('span',{text:`${number(row.lastPercent)}%`}),gap?h('span',{class:'cell-sub',text:`up to ${gap} before close`}):null),h('td',{text:row.deadlineCrossed?(row.resetEstimated?'Estimated reset':'Reported reset'):'Inferred reset'}),h('td',{class:'num',text:row.measured?`USD ${money(row.measured.usd)}${row.measured.complete?'':' (lower bound)'}`:'—'}),h('td',{class:'num',text:known(value)?`USD ${money(value)}`:'—'}))
  })
- const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed. Spend is API-equivalent, not billed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',class:'num',text:'Used at close'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Measured spend'}),h('th',{scope:'col',class:'num',text:'Saved projection'}))),h('tbody',{},...body))
+ const table=h('table',{class:'ledger'},h('caption',{class:'hint',text:'Closed windows, oldest first. The close falls somewhere between the two quota observations listed; Used at close is the last reading before it. Saved projection is an earlier estimate of the full window, extrapolated from a short sample before it closed, so it can differ from measured spend. Spend is API-equivalent, not billed.'}),h('thead',{},h('tr',{},h('th',{scope:'col',text:'Closed between'}),h('th',{scope:'col',class:'num',text:'Used at close'}),h('th',{scope:'col',text:'Boundary'}),h('th',{scope:'col',class:'num',text:'Measured spend'}),h('th',{scope:'col',class:'num'},h('span',{text:'Saved projection'}),h('span',{class:'cell-sub',text:'earlier short-sample estimate'})))),h('tbody',{},...body))
  const details=h('details',{class:'wh-details'},h('summary',{'data-wu-focus':`details:${key}`,text:`Window details (${number(rows.length)})`}),h('div',{class:'ledger-wrap'},table))
  if(entry.usageDetailsOpen)details.open=true
  details.addEventListener('toggle',()=>{entry.usageDetailsOpen=details.open})
@@ -3032,14 +3175,26 @@ function quotaGroup(row,source){
  }
  const windows=source?.windows||[], families=new Set(windows.map(familyOf).filter(Boolean))
  const tokens=new Set(row.modelID.toLowerCase().split(/[-._:]/).filter(Boolean))
- const own=families.size<2?undefined:[...families].find(family=>family.split('_').some(token=>token&&tokens.has(token)))
- return own?{key:`${row.providerID}:${own}`,windows:windows.filter(window=>familyOf(window)===own)}:{key:row.providerID,windows}
+ const matches=family=>family.split('_').some(token=>token&&tokens.has(token))
+ const matched=[...families].filter(matches)
+ // Mirror eligibility.modelWindows. Claude suffixes narrow evidence, not draw groups.
+ let scoped=windows
+ if(!families.size)scoped=windows.filter(window=>{
+  const model=/^7d_(opus|sonnet)$/i.exec(window.name??window.label)?.[1]?.toLowerCase()
+  return !model||tokens.has(model)
+ })
+ else if(families.size===1&&!matched.length&&windows.some(window=>!familyOf(window)))scoped=windows.filter(window=>!familyOf(window))
+ else if(families.size>=2&&matched.length)scoped=windows.filter(window=>matched.includes(familyOf(window)))
+ return {key:families.size>=2&&matched.length?`${row.providerID}:${matched[0]}`:row.providerID,windows:scoped}
 }
 function routingOrder(category){
  const pick=categoryPickOf(category), path=Array.isArray(pick.path)?pick.path:[], sources=routingSources()
  const preferred=Array.isArray(saved?.providerPriority)?saved.providerPriority.filter(entry=>typeof entry==='string'):[]
  const boosted=new Map(currentBoosts().map(item=>[`${item.providerID}/${item.modelID}`,item.expiresAt]))
- const rows=categoryModelsOf(category).map((entry,index)=>{const parts=modelParts(entry);return {...parts,entry,index,clock:providerClock(sources.get(parts.providerID)),place:preferredPlace(parts,preferred),boost:boosted.get(parts.id)}})
+ const rows=categoryModelsOf(category).map((entry,index)=>{
+  const parts=modelParts(entry),source=sources.get(parts.providerID),group=quotaGroup(parts,source)
+  return {...parts,entry,index,group:group.key,clock:providerClock(source&&{...source,windows:group.windows}),place:preferredPlace(parts,preferred),boost:boosted.get(parts.id)}
+ })
  const rank=id=>{const at=path.indexOf(id);return at<0?path.length:at}
  const byPlace=(left,right)=>(left.place??preferred.length)-(right.place??preferred.length)
  const tail=(left,right)=>rank(left.providerID)-rank(right.providerID)||left.index-right.index
@@ -3051,11 +3206,9 @@ function routingOrder(category){
  else if(routingWeighted(pick)){
   // The draw between quota groups stays the gateway's, so each group keeps its declared slots; only
   // the models sharing a group are put in the router's order.
-  const groups=rows.map(row=>quotaGroup(row,sources.get(row.providerID)))
-  for(const key of new Set(groups.map(group=>group.key))){
-   const slots=groups.flatMap((group,index)=>group.key===key?[index]:[])
-   const source=sources.get(rows[slots[0]].providerID), room=source&&providerClock({...source,windows:groups[slots[0]].windows}).freshHeadroom?.value
-   const members=slots.map(index=>rows[index]).sort((left,right)=>(room>0?routingWeight(pick,right)-routingWeight(pick,left):0)||byPlace(left,right)||left.index-right.index)
+  for(const key of new Set(rows.map(row=>row.group))){
+   const slots=rows.flatMap((row,index)=>row.group===key?[index]:[])
+   const members=slots.map(index=>rows[index]).sort((left,right)=>(pick.by==='weighted-priority'?routingProduct(pick,right)-routingProduct(pick,left):0)||byPlace(left,right)||left.index-right.index)
    slots.forEach((slot,index)=>{rows[slot]=members[index]})
   }
  }
@@ -3066,6 +3219,10 @@ function routingOrder(category){
 function routingWeighted(pick){return pick.by==='weighted-pace'||pick.by==='weighted-priority'}
 // Position weights count from the declared order, not from where a boost moves the model.
 function routingWeight(pick,row){return pick.by!=='weighted-priority'?1:pick.weights?pick.weights[row.id]??1:0.5**row.index}
+function routingProduct(pick,row){
+ const value=Math.sqrt(row.clock.freshHeadroom?.value)*routingWeight(pick,row)*(1+(row.clock.monthlyDeficit??0)/25)
+ return known(value)&&value>0?value:0
+}
 function routingTime(timestamp){
  const text=timeText(timestamp)
  const at=text.lastIndexOf(' · ')
@@ -3189,21 +3346,14 @@ function routingCategoryCard(name,category){
  const head=h('div',{class:'panel-head'},h('div',{},h('h2',{text:`@${name}`}),h('p',{class:'mono',text:Array.isArray(pick.path)&&pick.path.length?`path · ${pick.path.join(' → ')}`:'no provider path'})),h('span',{class:'badge neutral',text:policy}))
  const card=h('section',{class:'panel'},head)
  if(!rows.length){card.append(empty('No models in this category.','Add one on the Plans page.'));return card}
- // Weighted pace previews each provider's slice of the fresh headroom; one provider's weight
+ // Weighted pace previews each quota group's slice of the fresh headroom; one group's weight
  // is counted once no matter how many of its models or variants the category lists.
  const weighted=routingWeighted(pick), boosted=rows.some(row=>row.boost!==undefined)
  if(boosted)card.append(h('p',{class:'hint',text:`Models marked reset priority hold a banked reset and go first for new sessions, soonest expiry first, behind any sticky session or manual pin.${weighted?' This overrides the weighted draw, so the shares show the split without it.':''}`}))
  const weightProducts=[]
  if(weighted)for(const row of rows){
-  const value=row.clock.freshHeadroom?.value
-  if(!known(value)||value<=0)continue
-  const priority=routingWeight(pick,row)
-  // The router weighs sqrt(headroom), boosted by 1 + monthlyDeficit / 25 while the
-  // provider is behind its monthly reserve line, so one provider's lead does not dominate.
-  const product=Math.sqrt(value)*priority*(1+(row.clock.monthlyDeficit??0)/25)
-  // The router drops non-finite products; the preview must not invent a slice from them.
-  if(!known(product)||product<=0)continue
-  weightProducts.push([row.providerID,product])
+  const product=routingProduct(pick,row)
+  if(product)weightProducts.push([row.group,product])
  }
  // Scale by the largest weight before summing: a huge but finite priority weight must not
  // overflow the total and turn every share into 0% or NaN%.
@@ -3213,7 +3363,7 @@ function routingCategoryCard(name,category){
  const weightTotal=weighted?[...weights.values()].reduce((sum,value)=>sum+value,0):0
  const shareOfProvider=id=>{const weight=weights.get(id);return weight!==undefined&&weightTotal>0?Math.round(weight/weightTotal*100):undefined}
  const cols=[['#','num'],['Model',''],['Earliest reset','num'],[weighted?'Headroom %':'Pace %/min','num']]
- if(weighted)cols.push([boosted?'Share (overridden)':'Share','num'])
+ if(weighted)cols.push([boosted?'Quota group share (overridden)':'Quota group share','num'])
  if(pick.by==='window-protection')cols.push(['Risk','num'],['Adjusted %/min','num'])
  const body=rows.map((row,position)=>{
    const window=weighted?row.clock.freshHeadroom||row.clock.soonest:row.clock.pace||row.clock.soonest
@@ -3228,14 +3378,14 @@ function routingCategoryCard(name,category){
   const label=row.variant?`${row.id} · ${row.variant}`:row.id
     const shownPace=weighted?row.clock.freshHeadroom:pick.by==='window-protection'?row.clock.freshPace||row.clock.pace:row.clock.pace
    const cells=[h('td',{class:'num',text:String(position+1)}),h('td',{},h('div',{},h('span',{class:'mono',text:label})),row.boost!==undefined?h('div',{class:'boost-row'},h('span',{class:'badge amber',title:boostTitle(row.boost),text:`reset priority · ${boostExpiry(row.boost)}`})):null,h('div',{class:'hint',text:line||'no window'})),h('td',{class:'num',text:row.clock.soonest?routingTime(row.clock.soonest.resetsAt):'—',title:row.clock.soonest?timeText(row.clock.soonest.resetsAt):''}),h('td',{class:'num mono',text:known(shownPace?.value)?(weighted?number(shownPace.value):shownPace.value.toFixed(3)):'—'})]
-   if(weighted){const share=shareOfProvider(row.providerID);cells.push(h('td',{class:boosted?'num muted':'num',text:share===undefined?'—':`${share}%`}))}
+   if(weighted){const share=shareOfProvider(row.group);cells.push(h('td',{class:boosted?'num muted':'num',text:share===undefined?'—':`${share}%`}))}
   if(pick.by==='window-protection'){
    const risk=row.clock.freshPace?row.clock.factor:undefined, score=protectionScore(row.clock)
    cells.push(h('td',{class:'num mono',text:risk===undefined?'—':`×${Number(risk.toPrecision(3))}`}),h('td',{class:'num mono',text:score===undefined?'—':score.toFixed(3)}))
   }
   return h('tr',row.boost!==undefined?{class:'reset-imminent'}:{},...cells)
  })
-  card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:(rows.some(row=>row.place!==undefined)?weighted||pick.by==='window-protection'?'Preferred providers from Settings only break ties here. ':'Preferred providers from Settings come first; the rest of the order follows. ':'')+(pick.by==='pace'?'Ordered by remaining room per minute of the tightest window, most first. Pace is percent of a window per minute.':pick.by==='reset-soonest'?'Ordered by the window that resets first. Ties fall to used quota, then the provider path, then file order.':pick.by==='weighted-priority'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage) multiplied by its strongest model’s priority weight, which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. Without explicit weights, each position halves the weight; with any explicit weights, unlisted models use 1. The gateway draws the winner.':pick.by==='weighted-pace'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal. One provider counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. The reproducible draw is per session, agent, plan and hour, and a session idle under an hour keeps its provider; the drawn winner is the gateway’s, not shown here. Models sharing one provider quota keep the declared order unless preferred providers in Settings rank them.':pick.by==='window-protection'?'Ranks by sustainable pace times a risk factor from usable fresh forecasts; missing or unusable forecasts keep the neutral ×1, and rows without fresh pace sort last. Full evidence is on the Window protection card above.':'Ordered as listed. Nothing is reordered by quota, so models on one provider stay in the order you wrote.')}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))))
+  card.append(h('div',{class:'ledger-wrap'},h('table',{class:'ledger'},h('caption',{class:'hint',text:(rows.some(row=>row.place!==undefined)?weighted||pick.by==='window-protection'?'Preferred providers from Settings only break ties here. ':'Preferred providers from Settings come first; the rest of the order follows. ':'')+(pick.by==='pace'?'Ordered by remaining room per minute of the tightest window, most first. Pace is percent of a window per minute.':pick.by==='reset-soonest'?'Ordered by the window that resets first. Ties fall to used quota, then the provider path, then file order.':pick.by==='weighted-priority'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage) multiplied by its strongest model’s priority weight, which pulls the split toward equal. Quota group share is the share for all models on the same quota: rows in one group repeat it, and it is not a separate chance for each model. One quota group counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. Without explicit weights, each position halves the weight; with any explicit weights, unlisted models use 1. The gateway draws the winner.':pick.by==='weighted-pace'?'Assignments are drawn in proportion to the square root of each provider’s remaining headroom (100 minus the most-used window’s percentage), which pulls the split toward equal. Quota group share is the share for all models on the same quota: rows in one group repeat it, and it is not a separate chance for each model. One quota group counts once; short windows get no extra weight. A provider behind its monthly allowance — about twice a weekly one, so 50% must be spent with a week to go — gets extra share. The reproducible draw is per session, agent, plan and hour, and a session idle under an hour keeps its provider; the drawn winner is the gateway’s, not shown here. Models sharing one provider quota keep the declared order unless preferred providers in Settings rank them.':pick.by==='window-protection'?'Ranks by sustainable pace times a risk factor from usable fresh forecasts; missing or unusable forecasts keep the neutral ×1, and rows without fresh pace sort last. Full evidence is on the Window protection card above.':'Ordered as listed. Nothing is reordered by quota, so models on one provider stay in the order you wrote.')}),h('thead',{},h('tr',{},...cols.map(([label,cls])=>h('th',{scope:'col',class:cls,text:label})))),h('tbody',{},...body))))
  return card
 }
 function paintRouting(){
@@ -3370,7 +3520,7 @@ function usageWindows(windows){
     const resetsAt=epoch(item?.resetsAt)
     const estimate=usageEstimate(item)
     const apiValue=usageApiValue(item)
-    return {label:typeof item?.label==='string'?item.label:typeof item?.name==='string'?item.name:'Quota window',...(typeof item?.name==='string'?{name:item.name}:{}),...(percent===undefined?{}:{percent}),...(resetsAt===undefined?{}:{resetsAt}),...(item?.resetEstimated===true?{resetEstimated:true}:{}),...(windowRowClock(item?.instanceAnchorAt)?{instanceAnchorAt:item.instanceAnchorAt}:{}),...(finite(item?.used)!==undefined?{used:item.used}:{}),...(finite(item?.remaining)!==undefined?{remaining:item.remaining}:{}),...(finite(item?.limit)!==undefined?{limit:item.limit}:{}),...(typeof item?.unit==='string'?{unit:item.unit}:{}),...(typeof item?.state==='string'?{state:item.state}:{}),...(estimate?{estimate}:{}),...(apiValue?{apiValue}:{})}
+    return {label:typeof item?.label==='string'?item.label:typeof item?.name==='string'?item.name:'Quota window',...(typeof item?.name==='string'?{name:item.name}:{}),...(percent===undefined?{}:{percent}),...(resetsAt===undefined?{}:{resetsAt}),...(item?.resetEstimated===true?{resetEstimated:true}:{}),...(windowRowClock(item?.instanceAnchorAt)?{instanceAnchorAt:item.instanceAnchorAt}:{}),...(finite(item?.used)!==undefined?{used:item.used}:{}),...(finite(item?.remaining)!==undefined?{remaining:item.remaining}:{}),...(finite(item?.limit)!==undefined?{limit:item.limit}:{}),...(typeof item?.unit==='string'?{unit:item.unit}:{}),...(typeof item?.state==='string'?{state:item.state}:{}),...(estimate?{estimate}:{}),...(apiValue?{apiValue}:{}),...(apiValue&&windowRowClock(item.apiValueHeldFrom)?{apiValueHeldFrom:item.apiValueHeldFrom}:{})}
   })
 }
 // Banked limit resets: a read-only inventory from the provider. Absent stays absent (not checked);

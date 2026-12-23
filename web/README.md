@@ -42,17 +42,45 @@ figure; the catalog estimate is the fallback.
 the URL hash. If a reload fails, the previous snapshot stays and the status line
 says so. Models shows cost quality, a by-model table (split by concrete Claude
 version where known), the models behind each alias, and **Compaction by model**
-(the summarizer's own tokens, outside the session total, cost, and budgets).
-Opening a project or agent row lists up to 25 of its root sessions, with
-subagents rolled in: messages, turns, tokens, cache hit rate, context occupancy,
-child token share, cache writes (after a compaction and other), and last seen.
+(the summarizer's own tokens, outside the session total, cost, and budgets;
+failed compaction attempts are counted separately). Cache hit rate and cached
+share mean cache read divided by input plus cache read plus cache write, and are
+unknown when a step left cache unknown. Output cost includes reasoning at the
+output rate, though the Output token count does not. Compaction
+cached share is unknown unless every call reported complete counters. The model
+denominator is the report's total observed tokens. Archived usage that names a
+model is in that model's row; the page counts separately the tokens with no
+recorded model, the archived tokens saved before usage was split by model, and
+any tokens missing from the loaded rows. Current-rate cost components exclude
+archived records whose per-step prices were not kept; frozen API-equivalent
+amounts stay in their own columns. Estimate minus host shows only when every
+step has both a host cost and a complete estimate in the same currency. Avg API / root turn covers completed
+single-model root turns from root steps only, excluding spawned subagent spend.
+Cache hit reads "unknown" when any step in the row left a cache count unknown.
+Providers lists archived tokens that no provider row holds, and says how many
+errors came from providers with no token rows. API equivalent on Projects,
+Agents and Providers covers host steps including unattributed ones, not plugin
+calls. **Tracked tok/turn** on Agents divides the tokens tracked since turn
+counting began by Turns; it is not Tokens divided by Turns.
+Agents' observed total covers the whole range, includes unattributed usage and
+says so; the agent count also covers the range, and the table names how many
+agents were loaded when that is fewer, and shows at most 50. Opening a
+project or agent row lists up to 25 matching root sessions; agent rows match
+any `agentIDs` entry, not only the dominant agent, and older payloads fall back
+to `agentID`. Sessions show messages (retained message ids only; archived
+records have no message identity), root-only turns and Tok/turn (the Tokens
+column includes child sessions), cache hit rate, context occupancy with its own
+`lastContextObservedAt` age, child token share, cache writes (after a
+compaction, other, and unclassified), and last seen; `archivedUnlinkedRecords`
+is named separately from rows beyond the report page.
 **Export usage CSV** on Projects saves the project rows shown, without a request.
 **Plugin-reported calls** on Plugins are counts a plugin submitted for requests
 that never became a host step; they stay separate from session totals.
 
 In Settings, a budget with a USD limit shows used, limit and remaining. If the
-cost cannot be fully priced, it says unknown instead of a number. Budgets always
-count all history, whatever range is selected.
+cost cannot be fully priced, it says unknown instead of a number. Budget
+readings cover the active project and each budget's configured window, not all
+history.
 
 The gateway listens on IPv4 loopback and accepts only a loopback upstream. It
 keeps credentials server-side, using Basic authentication.
@@ -83,7 +111,7 @@ at the end of that category and assigns it there. Choosing a category in the
 filter shows that group. Categories do
 not change routing or the saved file. Plans has three tabs: Plans for chains, Agent bindings for agent assignments, and Modules for each module's ordered chain and cooldowns. Modules use the same browser-only category panel as Plans: filter, collapsed headings, and a create row under New category. These categories do not change the saved file. Each agent binding is a text field that opens a dropdown of existing plan names. Typing filters that dropdown. A name that is not listed yet stays marked until that plan exists. Agents can be grouped with categories kept in this browser, separate from plan categories. Those headings start collapsed. Expand a heading to show the agents under it during the session, and both agents and category headings can be dragged by their `⋮⋮` handle to reorder; the heading arrows move a category without a mouse. Dropping an agent on another agent moves it before that agent, and dropping one on a category heading puts it at the end of that category and assigns it there. Choosing a category in the filter shows that group. Agent categories do not change routing or the saved file. Work-type bindings are not edited on this page; a loaded file still keeps them.
 
-**Routing** has Strategies and Categories tabs; category edits join the same draft. Strategies previews each strategy against the newest quota snapshot. Like the router, the preview paces no window over more than seven days, leaves unreadable windows out of fresh pace and headroom, counts a window with no reset time toward headroom, and treats Antigravity Gemini windows as full from 99.5%. Reset soonest and Balanced pace sort only on fresh quota (cached or out-of-date figures are still shown but rank last), and a reset time that has passed is ignored. Category previews put preferred providers from Settings where the router does: first on In order, Reset soonest and Balanced pace, and only as a tie-break on the others. When `preferExpiringBankedResets` is on, the router puts eligible models with a usable banked reset first, however far away its expiry is, so the current window is used up sooner. The soonest expiry leads; resets with no reported expiry come after dated ones. Affected rows are highlighted and labelled **reset priority** with the expiry time, or "no expiry reported", across every strategy card and category preview. On provider-ranking cards the provider row stays in its strategy rank and names the affected model(s); on In order and Categories the affected models move to the front and weighted shares are marked as overridden. This comes from `boostedModels` in the newest `GET /api/workspace-status` or `GET /api/dashboard` response and disappears when the model is no longer listed there (it became ineligible, for example full or rate-limited, or the reset was used), when the reset expires, or when no read has succeeded for five minutes. `bankedResetExpiryHorizonMs` only sets when a reset is flagged as expiring soon. A session's current model or a manual pin can still come first. **Refresh routing** reads the quota status again; it does not read the report.
+**Routing** has Strategies and Categories tabs; category edits join the same draft. Strategies previews each strategy against the newest quota snapshot. Like the router, the preview paces no window over more than seven days, leaves unreadable windows out of fresh pace and headroom, counts a window with no reset time toward headroom, and treats Antigravity Gemini windows as full from 99.5%. Reset soonest and Balanced pace sort only on fresh quota (cached or out-of-date figures are still shown but rank last), and a reset time that has passed is ignored. In weighted category previews, **Quota group share** is the share for all models on the same quota, so those rows repeat one figure; it is not a separate chance for each model. Category previews put preferred providers from Settings where the router does: first on In order, Reset soonest and Balanced pace, and only as a tie-break on the others. Candidate rows scope quota windows by model and family as the router does: a Gemini model reads Antigravity's `gemini_*` windows and a Claude/GPT model reads `claude_gpt_*`, while a model matching no family keeps every window; Claude's `7d_opus`/`7d_sonnet` limits apply only to their named model while sharing the provider's group; provider strategy cards still rank each provider from its whole source. When `preferExpiringBankedResets` is on, the router puts eligible models with a usable banked reset first, however far away its expiry is, so the current window is used up sooner. The soonest expiry leads; resets with no reported expiry come after dated ones. Affected rows are highlighted and labelled **reset priority** with the expiry time, or "no expiry reported", across every strategy card and category preview. On provider-ranking cards the provider row stays in its strategy rank and names the affected model(s); on In order and Categories the affected models move to the front and weighted shares are marked as overridden. This comes from `boostedModels` in the newest `GET /api/workspace-status` or `GET /api/dashboard` response and disappears when the model is no longer listed there (it became ineligible, for example full or rate-limited, or the reset was used), when the reset expires, or when no read has succeeded for five minutes. `bankedResetExpiryHorizonMs` only sets when a reset is flagged as expiring soon. A session's current model or a manual pin can still come first. **Refresh routing** reads the quota status again; it does not read the report.
 
 The separate **Settings** page holds general workspace and routing options, including the cooldown floor. Plans and Settings share one draft; Apply changes or Cancel edits on either page acts on the whole draft. Shared pools and recovery probes stay on Providers & models, below the catalog, and edit that same draft.
 
@@ -147,9 +175,25 @@ card keeps the ordered chain visible and can be opened independently.
 Quota has four tabs. **Usage** lists provider windows (name, percent used, window
 state, and provider reset) with banked resets and their history. **Estimates**
 shows forecasts and API-equivalent dollar estimates per window, **Efficiency**
-compares models' quota use, and **Window usage** charts how much of each closed
-window was used. Quota does not show observed token totals, catalog providers
-that have no quota source, or Quartermaster cooldowns.
+compares models' quota use (two windows are analysed at a time, which can take
+about a minute; each appears when it is ready), and **Window usage** charts how much of each closed
+window was used. Closed-window figures are the last quota reading before close;
+when the gateway reports `unobservedMs`, used-at-close, unused-at-close, chart
+titles and details say that reading was up to that long before close. It is an
+upper bound: to the reported reset when that passed, otherwise to the next
+reading. When a drop in usage is waiting to be confirmed, Estimates keeps the
+dollars "from an earlier reading" and says how old they are. Spend is projected
+to a full window only when it was read together with the percentage shown;
+otherwise the row uses a projection made at its own reading, or shows none.
+**Saved projection** is an earlier estimate from a short sample, not
+measured spend. Usage in the gap is unknown, so used can be too low and unused too
+high. Window
+labels treat `secondary_7d`, `gemini_weekly`, `claude_gpt_weekly`,
+`primary_weekly`, `7d_opus`, `7d_sonnet`, `7d_overage_included` and
+`seven_day_overage_included` as weekly durations for ordering, fixed-budget
+unused calculations and long-window display, while the raw name remains the
+history and expand key. Quota does not show observed token totals, catalog
+providers that have no quota source, or Quartermaster cooldowns.
 Reset timestamps include both local absolute time and relative time;
 they describe the loaded snapshot, not a countdown. Unknown, stale, unsupported,
 and missing readings stay explicit. No missing quota percentage or reset is guessed.

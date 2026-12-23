@@ -8,6 +8,8 @@ import test from "node:test"
 import plugin, { startCheckoutLocalUi } from "../src/index.ts"
 import { MODULE_COOLDOWN_STORAGE_KEY, type ModuleSelection } from "../src/modules.ts"
 import { TokenLedger } from "../src/telemetry/ledger.ts"
+import { resetModelsDevCache } from "../src/telemetry/models-dev.ts"
+import { resetPriceCache } from "../src/telemetry/prices.ts"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 
 function fakeRpc(status = async () => ({})) {
@@ -524,4 +526,50 @@ test("checkout UI notes a process without a loopback serve endpoint", async () =
   }
   assert.equal(lines.length, 1)
   assert.match(lines[0], /no loopback serve endpoint/)
+})
+
+test("a saved step waits for the fetched price list instead of freezing a price without it", async () => {
+  resetModelsDevCache()
+  resetPriceCache()
+  const original = globalThis.fetch
+  globalThis.fetch = (async () => {
+    await new Promise((done) => setTimeout(done, 50))
+    return new Response(JSON.stringify({ openai: { models: { "gpt-new": { id: "gpt-new", cost: { input: 3, output: 9 } } } } }))
+  }) as typeof fetch
+  const values = new Map<string, unknown>()
+  let saved!: (value: unknown) => void
+  const stored = new Promise<unknown>((done) => { saved = done })
+  const event = {
+    id: "event-price", type: "session.step.ended", created: Date.now(),
+    data: { sessionID: "session", assistantMessageID: "message", tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+  }
+  let cleanup: unknown
+  try {
+    cleanup = await plugin.setup(fakeContext({
+      rpc: fakeRpc(),
+      event: { subscribe: () => (async function* () { yield event })() },
+      session: {
+        get: async () => { throw new Error("not used") },
+        hook: async () => ({ dispose() {} }),
+        context: async () => [{ type: "assistant", id: "message", model: { providerID: "openai", id: "gpt-new" } }],
+      },
+      model: { list: async () => ({ data: [{ providerID: "openai", modelID: "gpt-new", cost: [{ input: 0, output: 0 }] }] }) },
+      storage: {
+        get: async (key: string) => values.get(key),
+        set: async (key: string, value: unknown) => {
+          values.set(key, value)
+          if (key === "quartermaster:telemetry:v1:event-price") saved(value)
+        },
+        remove: async (key: string) => { values.delete(key) },
+        scan: async () => ({ entries: [] }),
+      },
+    }) as never)
+    const row = await stored as { apiPrice?: { prices: Array<{ input: number; output: number }> } }
+    assert.deepEqual(row.apiPrice?.prices.map(({ input, output }) => [input, output]), [[3, 9]])
+  } finally {
+    if (typeof cleanup === "function") await cleanup()
+    globalThis.fetch = original
+    resetModelsDevCache()
+    resetPriceCache()
+  }
 })

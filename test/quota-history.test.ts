@@ -207,6 +207,8 @@ test("marks a new cycle only on a drop or a crossed deadline, not on a moving de
     { at: t0 + 10 * MIN, percent: 45, resetsAt: reset + 10 * MIN, resetEstimated: true },
     // A percentage drop is a new cycle.
     { at: t0 + 15 * MIN, percent: 30, resetsAt: reset + 10 * MIN },
+    // Recorded only once the drop has held: the deadline alone does not prove it.
+    { at: t0 + 25 * MIN, percent: 31, resetsAt: reset + 10 * MIN },
     // The one observation that crosses the previous deadline is a new cycle.
     { at: t0 + 71 * MIN, percent: 36, resetsAt: reset + 10 * MIN },
     // Later reads still carrying that now-past deadline are not new cycles.
@@ -987,6 +989,48 @@ test("status suppresses frozen dollars when a newer observation could not be arc
   }
 })
 
+test("status marks dollars held from an earlier reading without restamping them", async () => {
+  const { storage } = fakeStorage()
+  const config = parseConfig({ usageSources: { openai: "codex" } })
+  const now = Date.now()
+  const [firstAt, secondAt] = [now - 2_000, now - 1_000]
+  const resetsAt = now + DAY
+  const rawUsage = (at: number, percent: number) => ({
+    schemaVersion: 1,
+    updatedAt: new Date(at).toISOString(),
+    models: { go: {} },
+    sources: Object.fromEntries(["go", "codex", "cursor"].map((id) => [id, {
+      authenticated: true, checkedAt: new Date(at).toISOString(), stale: false, error: null,
+      windows: id === "codex" ? [{ name: "weekly", usedPercent: percent, state: "ok", resetsAt: new Date(resetsAt).toISOString() }] : [],
+      nextAvailableAt: null, availability: "available",
+    }])),
+  })
+  let raw = rawUsage(firstAt, 50)
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: [{ providerID: "openai", id: "model-a", enabled: true }] }) },
+    storage,
+    rpc: () => ({ status: async () => raw }),
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+  } as never, config, usageAt(firstAt, 50, { sourceID: "codex", resetsAt }), undefined, undefined, new QuotaValueTracker(config))
+  assert.ok(routing)
+  type Status = { sources: Record<string, { checkedAt: number; windows: Array<{ apiValue?: { observedAt: number }; apiValueHeldFrom?: number }> }> }
+  try {
+    const first = (await routing.status() as Status).sources.openai!.windows[0]!
+    assert.equal(first.apiValue?.observedAt, firstAt)
+    assert.equal("apiValueHeldFrom" in first, false)
+
+    // An unproven drop under the same deadline is held, not recorded.
+    raw = rawUsage(secondAt, 10)
+    await routing.refresh()
+    const source = (await routing.status() as Status).sources.openai!
+    assert.equal(source.checkedAt, secondAt)
+    assert.equal(source.windows[0]!.apiValue?.observedAt, firstAt)
+    assert.equal(source.windows[0]!.apiValueHeldFrom, firstAt)
+  } finally {
+    await routing.dispose()
+  }
+})
+
 const claudeWindows = (percent: number): UsageWindow[] => [
   { name: "5h", usedPercent: percent, state: "ok", resetsAt: null },
   { name: "7d", usedPercent: 47, state: "ok", resetsAt: null },
@@ -1174,7 +1218,7 @@ test("one durable current checkpoint retains its observed anchor through moves, 
   assert.equal([...map.keys()].filter((key) => key.startsWith("routing/quota-history-v1/series/")).length, 1)
   assert.equal(await history.currentCheckpoint("codex", "weekly", t0 + 19 * MIN), undefined)
   assert.equal(await history.currentCheckpoint("go", "weekly", t0), undefined)
-  await rec(history, t0 + 20 * MIN, 1)
+  await rec(history, t0 + 20 * MIN, 1, { resetsAt: t0 + 2 * DAY })
   const row = (await windows(history)).windows![0]
   assert.equal(row.instanceAnchorAt, t0)
   assert.equal((await history.currentCheckpoint("go", "weekly", t0 + 20 * MIN))?.instanceAnchorAt, t0 + 20 * MIN)
@@ -1366,6 +1410,25 @@ function windowHarness(storage: never, snapshots: Record<number, unknown[]> = {}
   return { record, windows, storage }
 }
 
+test("stored closures that only rounded down are not served as closed windows", async () => {
+  const { storage, map } = fakeStorage()
+  const row = (at: number, lastPercent: number, nextPercent: number, deadlineCrossed = false) =>
+    map.set(windowKeyFor("go", "weekly", at), {
+      version: 1, sourceID: "go", windowName: "weekly", lastObservedAt: at, nextObservedAt: at + 1,
+      lastPercent, nextPercent, resetsAt: deadlineCrossed ? at + 1 : null, resetEstimated: false,
+      nextResetsAt: null, deadlineCrossed,
+    })
+  row(t0, 38.77, 38)
+  row(t0 + MIN, 39.02, 39)
+  row(t0 + 2 * MIN, 40, 38)
+  row(t0 + 3 * MIN, 1, 0, true)
+  const page = await new QuotaHistory(storage, () => t0 + 60 * MIN)
+    .query({ kind: "windows", sourceID: "go", windowName: "weekly", limit: 2 }) as QuotaHistoryResult
+  assert.deepEqual(page.windows!.map((entry) => entry.lastObservedAt), [t0 + 2 * MIN, t0 + 3 * MIN])
+  assert.equal(page.nextCursor, null)
+  assert.equal(map.size, 4, "hidden rows are never deleted")
+})
+
 test("family windows do not reuse pre-split projections when an open window closes", async () => {
   const sourceID = "antigravity"
   const windowName = "gemini_weekly"
@@ -1410,7 +1473,7 @@ test("family windows do not reuse pre-split projections when an open window clos
     assert.equal(newlyClosed.finalEstimate, undefined)
     assert.equal(newlyClosed.finalEstimateReason, "No estimate recorded")
     assert.equal(newlyClosed.apiValue, undefined)
-    assert.deepEqual(rows.find((row) => row.lastObservedAt === oldAt), oldClosed)
+    assert.deepEqual(rows.find((row) => row.lastObservedAt === oldAt), { ...oldClosed, unobservedMs: MIN })
     assert.deepEqual(map.get(oldKey), oldClosed, "already-closed rows aren't changed")
   }
 })
@@ -1849,7 +1912,7 @@ test("a row survives a failed boundary point and a newer retry without being rew
   assert.equal(await rec(history, t0 + 2 * MIN, 55), true)
   await rec(history, t0 + 3 * MIN, 60)
   assert.deepEqual(map.get(windowKeyFor("go", "weekly", t0)), frozen)
-  assert.deepEqual((await windows(history)).windows, [frozen])
+  assert.deepEqual((await windows(history)).windows, [{ ...frozen as object, unobservedMs: MIN }])
   assert.equal((frozen as { nextObservedAt: number }).nextObservedAt, t0 + MIN, "the failed observation proved it")
   const points = await history.query({ sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult
   assert.deepEqual(points.points.map((point) => [point.observedAt, point.cycleBoundary]),
@@ -1962,10 +2025,11 @@ test("a closed window survives a restart and the 90-day fold exactly once, with 
   await rec(history, old, 40, { resetsAt: old + 60 * MIN })
   assert.equal(windowKeys(map).length, 0, "the first observation closes nothing")
   // A bare percentage drop: inferred, a rolling window does this without any reset.
-  assert.equal(await rec(history, old + 10 * MIN, 30, { resetsAt: old + 60 * MIN }), true)
-  history = new QuotaHistory(storage, () => clock) // restart
-  assert.equal(await rec(history, old + 10 * MIN, 30, { resetsAt: old + 60 * MIN }), false)
-  assert.equal(await rec(history, old + 20 * MIN, 35, { resetsAt: old + 60 * MIN }), true)
+  assert.equal(await rec(history, old + 10 * MIN, 30, { resetsAt: old + 60 * MIN }), false, "held, not yet proven")
+  history = new QuotaHistory(storage, () => clock) // restart keeps the held drop
+  assert.equal(await rec(history, old + 20 * MIN, 30, { resetsAt: old + 60 * MIN }), true)
+  assert.equal(await rec(history, old + 20 * MIN, 30, { resetsAt: old + 60 * MIN }), false)
+  assert.equal(await rec(history, old + 30 * MIN, 35, { resetsAt: old + 60 * MIN }), true)
   // The reported deadline falls between two observations with no drop: real evidence.
   assert.equal(await rec(history, old + 70 * MIN, 36, { resetsAt: old + 120 * MIN, resetEstimated: true }), true)
   assert.equal(await rec(history, old + 71 * MIN, 37, { resetsAt: old + 120 * MIN, resetEstimated: true }), true)
@@ -1989,17 +2053,20 @@ test("a closed window survives a restart and the 90-day fold exactly once, with 
     lastPercent: 40, nextPercent: 30,
     resetsAt: old + 60 * MIN, resetEstimated: false, nextResetsAt: old + 60 * MIN,
     deadlineCrossed: false,
+    confirmed: true,
+    unobservedMs: 10 * MIN,
     apiValue: apiAt(old, usdAt(old)),
     finalEstimate: apiAt(old, usdAt(old)),
   })
   assert.equal(crossed.deadlineCrossed, true)
+  assert.equal(crossed.unobservedMs, 30 * MIN, "a crossed reported deadline ends the uncovered span")
   assert.equal(crossed.resetEstimated, false, "the closed window's own deadline was not estimated")
-  assert.equal(crossed.lastObservedAt, old + 20 * MIN)
+  assert.equal(crossed.lastObservedAt, old + 30 * MIN)
   assert.equal(crossed.nextObservedAt, old + 70 * MIN)
   assert.equal(crossed.resetsAt, old + 60 * MIN)
   assert.equal(crossed.nextResetsAt, old + 120 * MIN)
   assert.equal(crossed.nextPercent, 36)
-  assert.equal(crossed.apiValue?.observedUSD, usdAt(old + 20 * MIN))
+  assert.equal(crossed.apiValue?.observedUSD, usdAt(old + 30 * MIN))
 
   // Everything raw is now older than 90 days: points fold, closed windows stay.
   const rows = windowKeys(map).map((key) => structuredClone(map.get(key)))
@@ -2947,4 +3014,158 @@ test("pruneWindows preserves a pending closure row matching head.lastObservedAt 
   assert.equal(map.has(oldKey), false, "expired closed window is pruned")
   assert.equal(map.has(pendingKey), true, "pending closure row matching head.lastObservedAt is preserved")
   assert.equal(map.has(badKey), true, "malformed closed-window row is skipped without deletion")
+})
+
+/** Two plugin instances on one store, each with its own recorder and forecast state. */
+function twoInstances() {
+  const { storage, map } = fakeStorage()
+  const instances = [0, 1].map(() => ({ history: new QuotaHistory(storage, () => t0 + DAY), estimates: new QuotaEstimates() }))
+  const read = (instance: number, at: number, percent: number, resetsAt: number | null) =>
+    record(instances[instance]!.history, instances[instance]!.estimates, usageAt(at, percent, { resetsAt }), at)
+  const served = async () => (await instances[0]!.history.query({ kind: "windows", sourceID: "go", windowName: "weekly" }) as QuotaHistoryResult).windows!
+  return { storage, map, read, served }
+}
+
+test("a stale reader replaying a superseded cycle cannot close it again", async () => {
+  const { map, read, served } = twoInstances()
+  const old = t0 + 3 * DAY
+  await read(0, t0, 100, old)
+  // The reset is real; the second instance keeps serving the old cycle for nine minutes.
+  for (let i = 1; i <= 9; i++) {
+    const sliding = t0 + i * MIN + 7 * DAY
+    await Promise.all([read(0, t0 + i * MIN, 0, sliding), read(1, t0 + i * MIN + 8, 100, old)])
+  }
+  assert.equal(windowKeys(map).length, 1)
+  const [row] = await served()
+  assert.deepEqual([row!.lastPercent, row!.nextPercent, row!.resetsAt], [100, 0, old])
+})
+
+test("lower readings under an unchanged deadline close nothing while a higher one keeps answering", async () => {
+  const { map, read } = twoInstances()
+  const deadline = t0 + DAY
+  await read(0, t0, 84, deadline)
+  for (let i = 1; i <= 30; i += 2) {
+    await read(1, t0 + i * MIN, 24, deadline)
+    await read(0, t0 + (i + 1) * MIN, 84, deadline)
+  }
+  assert.equal(windowKeys(map).length, 0)
+})
+
+test("an early reset that keeps its deadline closes once after it holds, dated to its first reading", async () => {
+  const { map, read, served } = twoInstances()
+  const deadline = t0 + DAY
+  await read(0, t0, 94, deadline)
+  assert.equal(await read(0, t0 + MIN, 0, deadline), false)
+  assert.equal(await read(1, t0 + 6 * MIN, 1, deadline), false)
+  assert.equal(windowKeys(map).length, 0)
+  assert.equal(await read(1, t0 + 11 * MIN, 2, deadline), true)
+  const [row] = await served()
+  assert.deepEqual([row!.lastObservedAt, row!.nextObservedAt, row!.lastPercent, row!.nextPercent], [t0, t0 + MIN, 94, 0])
+})
+
+test("stored replayed closes are hidden without hiding early resets or deleting rows", async () => {
+  const { storage, map } = fakeStorage()
+  const d = t0 + 3 * DAY
+  const e = t0 + 9 * DAY
+  const f = t0 + 20 * DAY
+  const rows: Array<[number, number, number, number | null, number | null]> = [
+    // lastPercent, nextPercent, resetsAt, nextResetsAt
+    [1, 100, 0, d, d + 4 * DAY],      // the real close
+    [2, 100, 0, d, d + 4 * DAY + 1],  // the same superseded cycle again
+    [3, 100, 0, d, null],             // and again
+    [4, 84, 24, e, e],                // a lower reading; the level comes back
+    [5, 70, 24, e, e],                // likewise
+    [6, 94, 0, e, e],                 // early reset to zero, deadline unchanged
+    [7, 89, 0, f, f + 3 * DAY],       // early reset that moved the deadline
+    [8, 50, 20, f + 3 * DAY, f + 3 * DAY], // a partial drop that nothing contradicts
+  ]
+  for (const [minute, lastPercent, nextPercent, resetsAt, nextResetsAt] of rows) {
+    const at = t0 + minute * MIN
+    map.set(windowKeyFor("go", "weekly", at), {
+      version: 1, sourceID: "go", windowName: "weekly", lastObservedAt: at, nextObservedAt: at + 1_000,
+      lastPercent, nextPercent, resetsAt, nextResetsAt, resetEstimated: false, deadlineCrossed: false,
+    })
+  }
+  const history = new QuotaHistory(storage, () => t0 + DAY)
+  const query = (extra: object) =>
+    history.query({ kind: "windows", sourceID: "go", windowName: "weekly", ...extra }) as Promise<QuotaHistoryResult>
+  const minutes = (result: QuotaHistoryResult) => result.windows!.map((row) => (row.lastObservedAt - t0) / MIN)
+  assert.deepEqual(minutes(await query({})), [1, 6, 7, 8])
+  const first = await query({ limit: 2 })
+  assert.deepEqual(minutes(first), [1, 6])
+  assert.deepEqual(minutes(await query({ limit: 2, cursor: first.nextCursor! })), [7, 8])
+  assert.equal(windowKeys(map).length, rows.length)
+})
+test("a held drop first seen above zero stays listed after the window refills and closes again", async () => {
+  const { map, read, served, storage } = twoInstances()
+  const deadline = t0 + DAY
+  await read(0, t0, 94, deadline)
+  await read(0, t0 + MIN, 30, deadline)
+  await read(1, t0 + 11 * MIN, 31, deadline)
+  await read(0, t0 + 20 * MIN, 95, deadline)
+  await read(0, deadline + MIN, 0, deadline + 7 * DAY)
+  assert.equal(windowKeys(map).length, 2)
+  const rows = await served()
+  assert.deepEqual(rows.map((row) => [row.lastPercent, row.nextPercent, row.confirmed]), [[94, 30, true], [95, 0, undefined]])
+  const history = new QuotaHistory(storage, () => t0 + DAY)
+  const query = (extra: object) =>
+    history.query({ kind: "windows", sourceID: "go", windowName: "weekly", limit: 1, ...extra }) as Promise<QuotaHistoryResult>
+  const first = await query({})
+  assert.equal(first.windows![0]!.confirmed, true)
+  assert.equal((await query({ cursor: first.nextCursor! })).windows![0]!.lastPercent, 95)
+})
+
+test("a checkpoint is served at a held reading's clock and at an ignored one", async () => {
+  const { storage, map } = fakeStorage()
+  const { record: rec, windows } = windowHarness(storage)
+  const history = new QuotaHistory(storage, () => t0 + DAY)
+  const deadline = t0 + 3 * DAY
+  const at = (minute: number) => history.currentCheckpoint("go", "weekly", t0 + minute * MIN)
+  await rec(history, t0, 94, { resetsAt: deadline })
+
+  assert.equal(await rec(history, t0 + MIN, 30, { resetsAt: deadline }), false)
+  const held = await at(1)
+  assert.equal(held?.instanceAnchorAt, t0)
+  assert.equal(held?.observedAt, t0 + MIN)
+  assert.deepEqual(held?.apiValue, apiAt(t0, usdAt(t0)), "the head's value, still dated to its own reading")
+  assert.deepEqual(await at(0), { instanceAnchorAt: t0, observedAt: t0, apiValue: apiAt(t0, usdAt(t0)) })
+  assert.equal(await at(5), undefined, "a clock no reading had")
+
+  // An earlier deadline: ignored, but its reader still gets the current cycle.
+  assert.equal(await rec(history, t0 + 2 * MIN, 100, { resetsAt: deadline - DAY }), false)
+  assert.equal((await at(2))?.instanceAnchorAt, t0)
+  // A newer recorded reading keeps the ignored reader's clock answerable.
+  assert.equal(await rec(history, t0 + 3 * MIN, 95, { resetsAt: deadline }), true)
+  assert.deepEqual((await at(2))?.apiValue, apiAt(t0 + 3 * MIN, usdAt(t0 + 3 * MIN)))
+  assert.equal((await windows(history)).windows!.length, 0)
+  // A close ends it.
+  await rec(history, t0 + 4 * MIN, 0, { resetsAt: deadline + DAY })
+  assert.equal(await at(2), undefined)
+  assert.equal(windowKeys(map).length, 1)
+})
+
+test("a held newer cycle still counts as being read against an older deadline", async () => {
+  const { map, read } = twoInstances()
+  const deadline = t0 + 3 * DAY
+  await read(0, t0, 40, deadline)
+  await read(0, t0 + 5 * MIN, 2, deadline)
+  assert.equal(await read(1, t0 + 11 * MIN, 100, deadline - DAY), false)
+  assert.equal(await read(0, t0 + 15 * MIN, 3, deadline), true, "the hold survived and confirms")
+  assert.equal(windowKeys(map).length, 1)
+})
+
+test("a crossed or later deadline ends a held drop with one close dated to that reading", async () => {
+  for (const crossed of [true, false]) {
+    const { map, read, served } = twoInstances()
+    const deadline = crossed ? t0 + 4 * MIN : t0 + DAY
+    await read(0, t0, 94, deadline)
+    assert.equal(await read(0, t0 + MIN, 3, deadline), false)
+    assert.equal(await read(1, t0 + 5 * MIN, 4, crossed ? deadline + DAY : deadline + 2 * 3_600_000), true)
+    const [row] = await served()
+    assert.deepEqual([row!.lastPercent, row!.nextPercent, row!.nextObservedAt, row!.deadlineCrossed, row!.confirmed],
+      [94, 4, t0 + 5 * MIN, crossed, undefined])
+    // No hold is left behind to confirm a second close.
+    await read(0, t0 + 20 * MIN, 5, crossed ? deadline + DAY : deadline + 2 * 3_600_000)
+    assert.equal(windowKeys(map).length, 1)
+  }
 })

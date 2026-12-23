@@ -55,9 +55,14 @@ export interface TokenTelemetryRecord {
   hostProjectID: string | null
   parentSessionID: string | null
   hostAgentID: string | null
+  // This instance's project or an assistant agent without a resolved session.
+  projectFallback?: true
+  agentFallback?: true
   providerID: string | null
   modelID: string | null
   variant: string | null
+  // No matching step start; do not replace a model resolved from one.
+  modelFallback?: true
   // Concrete model that answered, observed on the response. Absent = unknown;
   // never inferred from the selected id and never backfilled.
   servedModel?: string

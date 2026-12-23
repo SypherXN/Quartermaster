@@ -61,12 +61,22 @@ export function pricesFromModels(models: readonly CatalogModelLike[]): Map<strin
   return table
 }
 
+// An all-zero row is subscription metadata, not a $0 price.
+const isPricedRow = (row: CatalogPrice): boolean =>
+  row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0
+
+/**
+ * The priced row for a prompt of `contextTokens` (input + cache read + cache
+ * write, as the host counts it). A tier applies only above its size. All-zero
+ * rows are never selected; a configured zero rate does not come through here.
+ */
 export function selectPrice(rows: readonly CatalogPrice[] | undefined, contextTokens: number): CatalogPrice | undefined {
   if (!rows?.length) return undefined
   let best: CatalogPrice | undefined
   for (const row of rows) {
+    if (!isPricedRow(row)) continue
     if (row.tierSize === null) { best ??= row; continue }
-    if (row.tierSize > contextTokens) continue
+    if (row.tierSize >= contextTokens) continue
     if (!best || best.tierSize === null || row.tierSize > best.tierSize) best = row
   }
   return best
@@ -152,7 +162,7 @@ const ROLLING_CLAUDE_FAMILIES: ReadonlyMap<string, string> = new Map(
 const AGY_EFFORT_SUFFIX = /-(?:low|medium|high|xhigh)$/
 
 const hasPositivePrice = (rows: readonly CatalogPrice[] | undefined): rows is readonly CatalogPrice[] =>
-  rows !== undefined && rows.some((row) => row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0)
+  rows !== undefined && rows.some(isPricedRow)
 
 /**
  * API-equivalent prices for quota and usage comparison only. Ordinary cost

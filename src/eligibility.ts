@@ -1,6 +1,6 @@
 import type { ModelRef, QuartermasterConfig } from "./config.ts"
 import type { QuotaClock } from "./decision.ts"
-import { QUOTA_BLOCK_PERCENT, freshObservationAt, isMonthlyWindow, modelMatchesFamily, parseWindowName, quotaBlockPercent, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
+import { QUOTA_BLOCK_PERCENT, claudeWindowModel, freshObservationAt, isMonthlyWindow, modelMatchesFamily, parseWindowName, quotaBlockPercent, windowFamily, type QuotaEstimates } from "./quota-estimates.ts"
 import { modelKey, type ModelEligibility } from "./select.ts"
 import type { BankedReset, UsageReadResult, UsageSource, UsageSourceID, UsageWindow } from "./usage.ts"
 
@@ -34,7 +34,13 @@ function modelWindows(source: UsageSource, modelID: string): readonly UsageWindo
     if (family !== undefined) families.add(family)
     return family
   })
-  if (families.size === 0) return source.windows
+  if (families.size === 0) {
+    const own = source.windows.filter((window) => {
+      const scoped = claudeWindowModel(window.name)
+      return scoped === undefined || modelMatchesFamily(modelID, scoped)
+    })
+    return own.length === source.windows.length ? source.windows : own
+  }
 
   const matched = new Set<string>()
   for (const family of families) {
@@ -479,6 +485,8 @@ function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, model
   return families.size < 2
 }
 
+const CLAUDE_OVERAGE_WINDOWS: ReadonlySet<string> = new Set(["7d_overage_included", "seven_day_overage_included"])
+
 /**
  * Quota windows that a banked reset of `entry`'s kind/model would have refreshed
  * on `sourceID`, reusing the same family and `WEEKLY_RESET_SOURCES` scoping as
@@ -488,7 +496,8 @@ function generalResetApplies(sourceID: UsageSourceID, source: UsageSource, model
  * - `weekly`: `weekly`/`7d` window(s), only for `WEEKLY_RESET_SOURCES`
  * - `general`: `weekly`/`7d` window(s)
  * - `model`: window(s) matching `entry.model`'s family (fails closed when the
- *   source has multiple families and none matches `entry.model`)
+ *   source has multiple families and none matches `entry.model`); on
+ *   `claude-agent` without families, the overage-included window
  */
 export function bankedResetWindows<T extends Pick<UsageWindow, "name">>(
   entry: Pick<BankedReset, "kind" | "model">,
@@ -511,9 +520,10 @@ export function bankedResetWindows<T extends Pick<UsageWindow, "name">>(
     const modelID = slash >= 0 ? rawModel.slice(slash + 1) : rawModel
     if (!modelID) return []
     if (families.size === 0) {
-      // opencode-usage emits a Claude model reset only for `seven_day_overage_included`.
+      // opencode-usage emits a Claude model reset only for `seven_day_overage_included`,
+      // and its passive path names that window by the raw rate-limit type.
       return sourceID === "claude-agent"
-        ? windows.filter((window) => window.name === "7d_overage_included")
+        ? windows.filter((window) => CLAUDE_OVERAGE_WINDOWS.has(window.name))
         : []
     }
     const matched = new Set<string>()

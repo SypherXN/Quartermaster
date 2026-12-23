@@ -131,7 +131,9 @@ test("stale, unauthenticated, errored and future observations cannot build confi
 
   const errored = recorded([{ at: t0, percent: 40 }])
   errored.observe(usageAt(t0 + 5 * MIN, 50, { error: "authentication failed" }), t0 + 5 * MIN)
-  assert.equal(errored.estimate("go", usageWindow(50), t0 + 5 * MIN)?.sampleCount, 0)
+  assert.equal(errored.estimate("go", usageWindow(50), t0 + 5 * MIN)?.sampleCount, 1, "a failed poll adds nothing and drops nothing")
+  errored.observe(usageAt(t0 + 15 * MIN, 50), t0 + 15 * MIN)
+  assert.equal(errored.estimate("go", usageWindow(50), t0 + 15 * MIN)?.status, "estimated", "the forecast resumes on recovery")
 
   const future = new QuotaEstimates()
   future.observe(usageAt(t0 + 5 * MIN, 40), t0)
@@ -142,6 +144,19 @@ test("stale, unauthenticated, errored and future observations cannot build confi
   const cached = new QuotaEstimates()
   cached.observe(usageAt(t0 - 6 * MIN, 40, { stale: false }), t0)
   assert.equal(cached.estimate("go", usageWindow(40), t0)?.sampleCount, 0)
+})
+
+test("a stale snapshot that omits a window keeps the source's existing series", () => {
+  const estimates = new QuotaEstimates()
+  estimates.observe(usageAt(t0, 40, {
+    windows: [usageWindow(40), { name: "5h", usedPercent: 20, state: "ok", resetsAt: null }],
+  }), t0)
+  const before = estimates.snapshot().series
+  assert.ok(before["go::weekly"])
+  assert.ok(before["go::5h"])
+  const stale = usageAt(t0 + 5 * MIN, 50, { stale: true, windows: [usageWindow(50)] })
+  assert.equal(estimates.observe(stale, t0 + 5 * MIN), false)
+  assert.deepEqual(estimates.snapshot().series, before)
 })
 
 test("clockless sources preserve history while clocked authentication failures still drop it", () => {
@@ -170,8 +185,12 @@ test("clockless sources preserve history while clocked authentication failures s
   next.snapshot.sources.codex.checkedAt = t0 + MIN
   next.snapshot.sources.codex.authenticated = true
   next.snapshot.sources.codex.error = "provider unavailable"
+  assert.equal(estimates.observe(next, t0 + MIN), false)
+  assert.deepEqual(estimates.snapshot().series["codex::weekly"], codexBefore, "a failed poll keeps history")
+
+  next.snapshot.sources.codex.authenticated = false
   assert.equal(estimates.observe(next, t0 + MIN), true)
-  assert.equal(estimates.snapshot().series["codex::weekly"], undefined, "a clocked error remains evidence to drop history")
+  assert.equal(estimates.snapshot().series["codex::weekly"], undefined, "a clocked sign-out drops history")
 })
 
 test("expired history is pruned and a positive history with no fresh observation stays stale", () => {
@@ -316,6 +335,25 @@ test("quota-only routing keeps the router and attaches estimates to copied statu
   } finally {
     await routing.dispose()
   }
+})
+
+test("Claude per-model weekly windows limit only their own model", () => {
+  const config = parseConfig({ usageSources: { "claude-agent": "claude-agent" } })
+  const registry = ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"]
+    .map((modelID) => ({ providerID: "claude-agent", modelID }))
+  const window = (name: string, usedPercent: number): UsageWindow =>
+    ({ name, usedPercent, state: usedPercent >= 100 ? "rate-limited" : "ok", resetsAt: t0 + 30 * MIN })
+  const usage = usageAt(t0, 0, {
+    sourceID: "claude-agent",
+    windows: [window("5h", 10), window("7d", 20), window("7d_opus", 100), window("7d_sonnet", 30)],
+  })
+  assert.equal(usage.status, "ok")
+  if (usage.status !== "ok") return
+  usage.snapshot.sources["claude-agent"]!.availability = "limited"
+  assert.deepEqual(
+    [...buildQuotaEligibility(registry, config.usageSources, [], usage, t0).values()].map((entry) => entry.status),
+    ["limited", "available", "available"],
+  )
 })
 
 test("window names parse into one cadence plus an optional family prefix", () => {

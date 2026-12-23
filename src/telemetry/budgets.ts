@@ -35,12 +35,10 @@ export interface TokenBudgetReading {
 function matches(
   budget: TokenBudgetConfig,
   record: TokenTelemetryRecord,
-  projectID: string | undefined,
 ): boolean | undefined {
   switch (budget.dimension) {
     case "project":
-      if (!projectID || !record.hostProjectID) return undefined
-      return record.hostProjectID === projectID
+      return true
     case "provider":
       if (!record.providerID) return undefined
       return record.providerID === budget.target
@@ -149,11 +147,14 @@ export function evaluateTokenBudgets(
 
     for (const record of records) {
       if (record.completedAt < windowStart || record.completedAt > now) continue
-      const match = matches(budget, record, projectID)
-      if (match === false) continue
-      if (match === undefined) possibleRecords += 1
-      else windowRecords.push(record)
-      if (match === undefined || record.counts === null) {
+      if (projectID !== undefined && record.hostProjectID !== null && record.hostProjectID !== projectID) continue
+      const dimensionMatch = matches(budget, record)
+      if (dimensionMatch === false) continue
+      // An unresolved project is a possible match, never spend for this project.
+      const definite = dimensionMatch === true && record.hostProjectID === projectID
+      if (definite) windowRecords.push(record)
+      else possibleRecords += 1
+      if (!definite || record.counts === null) {
         unknownRecords += 1
         continue
       }

@@ -1,4 +1,5 @@
 import type { Context } from "@opencode/plugin/promise/plugin"
+import { setTimeout as delay } from "node:timers/promises"
 import { CompactionLedger, projectCompactionEvent } from "./compaction.ts"
 import { TokenLedger } from "./ledger.ts"
 import { servedModelFor, SERVED_MODEL_PROVIDER } from "./served-model.ts"
@@ -23,11 +24,21 @@ export function startTokenCollector(
   turnLedger = new TurnLedger(ctx.storage),
 ) {
   const controller = new AbortController()
+  const { signal } = controller
   const task = (async () => {
-    try {
-      await consumeTokenEvents(ctx, ledger, ctx.event.subscribe({ signal: controller.signal }), controller.signal, onRecord, compactionLedger, windowLedger, new StepModelClaims(), fallbackProjectID, onPersist, turnLedger)
-    } catch {
-      if (!controller.signal.aborted) console.warn("[quartermaster] token event subscription failed")
+    let backoff = 250
+    const subscribe = async function* () {
+      for await (const event of ctx.event.subscribe({ signal })) {
+        backoff = 250
+        yield event
+      }
+    }
+    while (!signal.aborted) {
+      // Pairing state cannot be trusted across a gap; the resumed live stream
+      // starts fresh and does not invent any events missed during the outage.
+      await consumeTokenEvents(ctx, ledger, subscribe(), signal, onRecord, compactionLedger, windowLedger, new StepModelClaims(), fallbackProjectID, onPersist, turnLedger)
+      await delay(backoff, undefined, { signal }).catch(() => {})
+      backoff = Math.min(5_000, backoff * 2)
     }
   })()
   return {
@@ -119,9 +130,13 @@ export async function consumeTokenEvents(
       let context: { projectID?: string; parentSessionID?: string } | undefined =
         fallbackProjectID === undefined ? undefined : { projectID: fallbackProjectID }
       let sessionAgent: string | undefined
+      let sessionKnown = false
+      let projectFallback = fallbackProjectID !== undefined
       try {
         const session = await ctx.session.get({ sessionID: candidate.hostSessionID })
-        context = { projectID: session.projectID ?? fallbackProjectID, parentSessionID: session.parentID }
+        sessionKnown = true
+        projectFallback = !session.projectID && fallbackProjectID !== undefined
+        context = { projectID: session.projectID || fallbackProjectID, parentSessionID: session.parentID }
         // A child session is a dispatched subagent: its own assistant messages
         // still name the invoking agent, so the session record is the only place
         // the subagent is named. A root session keeps its per-step message agent.
@@ -138,7 +153,7 @@ export async function consumeTokenEvents(
         messages = contextMessages
         const message = contextMessages.find((item) => item.type === "assistant" && item.id === candidate.hostMessageID)
         if (message?.type === "assistant") {
-          if (typeof message.agent === "string" && message.agent.length > 0) {
+          if (!context?.parentSessionID && typeof message.agent === "string" && message.agent.length > 0) {
             agentID ??= message.agent
           }
           // The assistant message names its own model, which is the fallback for a
@@ -182,6 +197,9 @@ export async function consumeTokenEvents(
         turnTracker?.markStepLost(candidate.hostSessionID)
         continue
       }
+      if (projectFallback) record.projectFallback = true
+      if (!sessionKnown) record.agentFallback = true
+      if (!claim.model) record.modelFallback = true
       if (claim.performance) record.performance = claim.performance
       if (claim.dispatched !== undefined && record.providerID === SERVED_MODEL_PROVIDER && record.modelID) {
         const served = servedModelFor(record.hostSessionID, record.modelID, claim.dispatched, record.completedAt)
@@ -199,13 +217,11 @@ export async function consumeTokenEvents(
           continue
         }
       }
-      if (turnTracker) {
-        const persisted = await ledger.get(record.hostEventID).catch(() => undefined)
-        if (persisted) turnTracker.recordStep(persisted)
-        else turnTracker.markStepLost(record.hostSessionID)
-      }
+      const persisted = turnTracker || onPersist ? await ledger.get(record.hostEventID).catch(() => undefined) : undefined
+      if (persisted) turnTracker?.recordStep(persisted)
+      else turnTracker?.markStepLost(record.hostSessionID)
       try {
-        onPersist?.(record)
+        if (persisted) onPersist?.(persisted)
       } catch {
         // Valuation is advisory; a buffer problem must not stop ingestion.
       }

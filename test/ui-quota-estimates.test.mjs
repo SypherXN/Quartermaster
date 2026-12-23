@@ -389,7 +389,7 @@ test("the current slot shows measured unavailable while the projection stays in 
   assert.match(textOf(roleNodes(row, "projection")[0]), /Projection \(full window, not measured\): USD 45[.,]6/)
   assert.match(textOf(row), /10 of 10 records priced/)
   assert.match(textOf(row), /47 min tracked/)
-  assert.match(textOf(tileFor(h, "fixture/prov")), /Fresh quota/)
+  assert.match(textOf(tileFor(h, "fixture/prov")), /Quota reading current/)
   assert.match(textOf(row), /not billed/)
 })
 
@@ -673,12 +673,12 @@ test("a successful page without a fallback drops it, and the TTL refresh is not 
   const second = { ...closedRow(1), finalEstimate: finalAt(closedRow(1), { projectedFullUSD: 32 }) }
   ctl.pages[0].resolve(okPage([first], "c1", { savedMeasurement: savedMeasurementAt(h.clock.now - 10 * MIN, { measuredUSD: 3.5, measuredSince: h.clock.now - 40 * MIN }) }))
   await settle()
-  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^since 40m ago$/)
+  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^measured since 40m ago$/)
   assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-observed-age")[0]), /^observed 10m ago$/, "the observation age is distinct from the tracking start")
   assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "current-amount")[0]), /USD 3[.,]5/, "a saved measurement fills the current slot")
   h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows }) })
   await settle()
-  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^since 40m ago$/, "a repaint keeps the loaded fallback")
+  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^measured since 40m ago$/, "a repaint keeps the loaded fallback")
   assert.equal(ctl.pages.length, 1, "a repaint inside the cache window asks for nothing")
 
   // The next page reports no eligible fallback, so the cached one is dropped.
@@ -699,7 +699,7 @@ test("a successful page without a fallback drops it, and the TTL refresh is not 
   assert.equal(new URL(ctl.pages[2].url, "http://local").searchParams.get("cursor"), "c1", "the refresh re-reads the loaded tail, not the next page")
   ctl.pages[2].resolve(okPage([first, second], "c2", { savedMeasurement: savedMeasurementAt(h.clock.now - 10 * MIN, { measuredUSD: 4.8, measuredSince: h.clock.now - 50 * MIN }) }))
   await settle()
-  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^since 50m ago$/, "the refresh restores a new fallback")
+  assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "saved-age")[0]), /^measured since 50m ago$/, "the refresh restores a new fallback")
   assert.match(textOf(roleNodes(rowFor(h, "src-a", "Daily"), "current-amount")[0]), /USD 4[.,]8/)
 
   // A later refresh that reports none clears it again, so a cached fallback cannot outlive the head.
@@ -734,7 +734,7 @@ test("a fallback from before the window's reset deadline is not shown after it",
   current.renderSources({ "fixture/prov": sourceFixture(current.clock, { windows: [quotaWindow(current.clock, "Daily", { resetsAt: at - 2 * MIN })] }) })
   await settle()
   const fresh = rowFor(current, "src-a", "Daily")
-  assert.match(textOf(roleNodes(fresh, "saved-age")[0]), /^since 40m ago$/, "an observation after the reset belongs to the new instance")
+  assert.match(textOf(roleNodes(fresh, "saved-age")[0]), /^measured since 40m ago$/, "an observation after the reset belongs to the new instance")
   assert.match(textOf(roleNodes(fresh, "current-amount")[0]), /USD 2[.,]4/)
 })
 
@@ -1259,7 +1259,7 @@ test("measured spend is the headline, the projection fills Projected, and the av
   assert.match(textOf(roleNodes(row, "projected-amount")[0]), /USD 0[.,]88/, "Projected scales the measured spend, not the segment")
   assert.equal(figureState(summaryOf(row), "data-projection-state").attributes["data-projection-state"], "measured")
   assert.match(textOf(roleNodes(row, "projected-note")[0]), /^Projected from measured spend at 42% used\.$/)
-  assert.match(textOf(roleNodes(row, "measured-age")[0]), /^since 2h ago$/)
+  assert.match(textOf(roleNodes(row, "measured-age")[0]), /^measured since 2h ago$/)
   assert.match(textOf(row), /Projection \(full window, not measured\): USD 9[.,]29/, "the projection is labelled in the body")
 
   const measuredRow = (index, usd) => ({
@@ -1289,7 +1289,7 @@ test("a saved measurement fills the current slot and a malformed live block drop
   assert.equal(figureState(summaryOf(row), "data-current-state").attributes["data-current-state"], "saved")
   assert.equal(figureState(summaryOf(row), "data-current-state").attributes["data-measured-complete"], "false")
   assert.match(textOf(roleNodes(row, "current-amount")[0]), /USD 4[.,]2/)
-  assert.match(textOf(roleNodes(row, "saved-age")[0]), /^since 30m ago$/)
+  assert.match(textOf(roleNodes(row, "saved-age")[0]), /^measured since 30m ago$/)
   assert.match(textOf(row), /lower bound/)
 
   const malformed = await renderHarness({ estimates: true })
@@ -1316,7 +1316,7 @@ test("the independent saved measurement needs no projection and respects its cyc
   assert.equal(monthlyFigure.attributes["data-current-state"], "saved")
   assert.equal(monthlyFigure.attributes["data-measured-complete"], "false", "the partial marker follows completeness")
   assert.match(textOf(roleNodes(monthlyRow, "current-amount")[0]), /USD 12[.,]34/)
-  assert.match(textOf(roleNodes(monthlyRow, "saved-age")[0]), /^since 45m ago$/)
+  assert.match(textOf(roleNodes(monthlyRow, "saved-age")[0]), /^measured since 45m ago$/)
   assert.match(textOf(roleNodes(monthlyRow, "saved-observed-age")[0]), /^observed 5m ago$/, "observation age is separate from tracking start")
   assert.match(textOf(monthlyRow), /lower bound/)
   assert.equal(roleNodes(monthlyRow, "saved-projection").length, 0, "no qualifying projection is required")
@@ -1335,8 +1335,8 @@ test("the independent saved measurement needs no projection and respects its cyc
   const movedRow = rowFor(movedAnchor, "src-a", "Weekly")
   assert.equal(figureState(summaryOf(movedRow), "data-current-state").attributes["data-current-state"], "saved", "an older saved anchor is still current")
   assert.match(textOf(roleNodes(movedRow, "current-amount")[0]), /USD 7[.,]5/)
-  assert.match(textOf(roleNodes(movedRow, "projected-amount")[0]), /USD 17[.,]86/, "a moved anchor keeps the saved measurement, scaled to the full window")
-  assert.equal(figureState(summaryOf(movedRow), "data-projection-state").attributes["data-projection-state"], "measured")
+  assert.match(textOf(roleNodes(movedRow, "projected-amount")[0]), /USD 61[.,]7/, "a 5-minute-old saved amount is not divided by the current percentage")
+  assert.equal(figureState(summaryOf(movedRow), "data-projection-state").attributes["data-projection-state"], "saved")
 
   // A reset that passed between the observation and now still invalidates it.
   const reset = T0 + 2 * HOUR - 2 * MIN
@@ -1987,4 +1987,101 @@ test("saving changed allowances invalidates warm and in-flight efficiency result
   h.renderSources(source)
   await settle()
   assert.match(textOf(modelRateSection(h)), /9.00 USD/, "pre-save response did not restore the cache")
+})
+
+test("efficiency windows appear as they finish, two at a time, and repaints share the request", async () => {
+  const ctl = controlled()
+  const h = await renderHarness({ modelRatesFetch: ctl.handler })
+  const windows = ["5h", "weekly", "monthly"].map(name => ({ ...quotaWindow(h.clock, name, { percent: 40 }), name }))
+  const source = { openai: sourceFixture(h.clock, { windows }) }
+  h.renderSources(source)
+  h.selectView("efficiency")
+  await settle()
+  const text = () => textOf(modelRateSection(h))
+  assert.equal(ctl.pages.length, 2, "only two analyses run at once")
+  assert.match(text(), /This can take about a minute/)
+
+  h.clock.now += 30000
+  h.renderSources(source)
+  await settle()
+  assert.equal(ctl.pages.length, 2, "a repaint joins the requests under way")
+
+  h.clock.now += 40000
+  ctl.pages[0].resolve(modelRatesPage(ratesAnalysis({ windowName: "5h" })))
+  await settle()
+  assert.equal(ctl.pages.length, 3, "a finished request frees its place")
+  assert.match(text(), /Pooled 4[.,]?16/, "the first window shows before the others")
+  assert.equal(text().match(/waiting for its analysis/g).length, 2)
+
+  ctl.pages[1].reject(new Error("offline"))
+  ctl.pages[2].resolve({ ok: true, status: 200, json: async () => { throw new Error("bad body") } })
+  await settle()
+  assert.equal(text().match(/Quota efficiency unavailable\./g).length, 2, "failed windows say so")
+  assert.doesNotMatch(text(), /waiting|about a minute/)
+
+  h.renderSources(source)
+  await settle()
+  assert.equal(ctl.pages.length, 3, "a slow result is fresh from when it arrived")
+  h.clock.now += 61000
+  h.renderSources(source)
+  await settle()
+  assert.match(text(), /Pooled 4[.,]?16/, "the old figures stay while a refresh runs")
+})
+
+test("saved projections are labelled as earlier short-sample estimates", async () => {
+  const page = await readFile(new URL("../web/index.html", import.meta.url), "utf8")
+  assert.equal(page.split("text:'earlier short-sample estimate'").length - 1, 2, "both closed-window tables")
+  assert.match(page, /Saved projection ≈ USD \$\{money\(value\)\}, an earlier short-sample estimate/)
+})
+
+test("held dollars show their own age and are never scaled by the newer percentage", async () => {
+  const show = async (value, over = {}, history = {}) => {
+    const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([], null, history) })
+    const heldAt = h.clock.now - 10 * MIN
+    h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [
+      quotaWindow(h.clock, "Daily", { percent: 2, apiValue: valueAt(heldAt, value), apiValueHeldFrom: heldAt, ...over }),
+    ] }) })
+    await settle()
+    const row = rowFor(h, "src-a", "Daily")
+    const role = name => roleNodes(row, name).map(textOf).join(" ")
+    return { role, state: name => figureState(summaryOf(row), name).attributes[name] }
+  }
+  const measured = { measuredUSD: 9, measuredSince: T0 + HOUR, measuredComplete: true }
+  const unpriced = { ...measured, projectionStatus: "unavailable", projectedFullUSD: null, reason: "Too short" }
+
+  const held = await show(measured)
+  assert.equal(held.state("data-current-state"), "measured")
+  assert.equal(held.role("current-amount"), "USD 9")
+  assert.equal(held.role("held-age"), "from an earlier reading, 10m ago")
+  assert.match(held.role("held-note"), /from an earlier reading, 10m ago\. The latest reading shows lower usage/)
+  assert.equal(held.role("projected-amount"), "USD 40", "the held reading's own projection, not 9 / 2% = 450")
+  assert.equal(held.role("projected-note"), "Projection from an earlier reading, 10m ago · not measured.")
+
+  const saved = await show(unpriced, {}, { savedEstimate: savedEstimateAt(T0 + 2 * HOUR - 10 * MIN) })
+  assert.equal(saved.role("projected-amount"), "USD 61.7", "then the saved projection")
+  const none = await show(unpriced)
+  assert.equal(none.role("projected-amount"), "No projection")
+  assert.match(none.role("projected-note"), /earlier reading than the percentage, so it is not projected/)
+
+  const at = T0 + 2 * HOUR
+  for (const [name, marker] of [["missing", undefined], ["another clock", at - 9 * MIN], ["not an integer", at - 10 * MIN + 0.5], ["text", String(at - 10 * MIN)]]) {
+    const rejected = await show(measured, { apiValueHeldFrom: marker })
+    assert.equal(rejected.state("data-current-state"), "unavailable", name)
+    assert.match(rejected.role("current-reason"), /does not match the latest quota reading/, name)
+    assert.equal(rejected.role("held-age"), "", name)
+  }
+  const future = await show(measured, { apiValue: valueAt(at + MIN, measured), apiValueHeldFrom: at + MIN })
+  assert.equal(future.state("data-current-state"), "unavailable", "a later value is never held")
+})
+
+test("a saved measurement is scaled only when it was read with the current percentage", async () => {
+  const show = async observedAt => {
+    const h = await renderHarness({ estimates: true, historyFetch: async () => okPage([], null, { savedMeasurement: savedMeasurementAt(observedAt) }) })
+    h.renderSources({ "fixture/prov": sourceFixture(h.clock, { windows: [quotaWindow(h.clock)] }) })
+    await settle()
+    const row = rowFor(h, "src-a", "Daily")
+    return ["current-amount", "projected-amount"].map(name => textOf(roleNodes(row, name)[0]))
+  }
+  assert.deepEqual(await show(T0 + 2 * HOUR), ["USD 4.2", "USD 10"], "same reading: 4.2 / 42%")
+  assert.deepEqual(await show(T0 + 2 * HOUR - MIN), ["USD 4.2", "No projection"])
 })

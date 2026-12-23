@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { evaluateTokenBudgets } from "../../src/telemetry/budgets.ts"
 import { estimateComponentCosts, estimateTokenCosts, frozenApiCost } from "../../src/telemetry/costs.ts"
 import { pricesFromModels, type CatalogPrice } from "../../src/telemetry/prices.ts"
 import type { TokenTelemetryRecord } from "../../src/telemetry/types.ts"
@@ -61,15 +62,16 @@ test("cache coverage uses the selected catalog tier unless a config rate wins", 
       { tier: { type: "context", size: 2_000_000 }, input: 3, output: 5, cache: { write: 2 } },
     ],
   }])
+  // A prompt exactly at the tier size stays on the base price.
   const short = row("short", "model-a", null, {
-    ...counts(1_000_000), cacheRead: 500_000, cacheWrite: 1_000_000,
+    ...counts(1_000_000), cacheRead: 500_000, cacheWrite: 500_000,
   })
   const long = row("long", "model-a", null, {
     ...counts(1_000_000), cacheRead: 1_000_000, cacheWrite: 1_000_000,
   })
   const catalog = estimateTokenCosts([short, long], [], prices)
   assert.equal(catalog.cacheUnpricedRecords, 1)
-  assert.equal(catalog.currencies[0].estimatedAmount, 8.25)
+  assert.equal(catalog.currencies[0].estimatedAmount, 7.75)
 
   const configured = estimateTokenCosts([short, long], [{
     providerID: "provider-a", modelID: "model-a", inputPerMillion: 1, outputPerMillion: 0,
@@ -181,7 +183,7 @@ test("estimated costs require an exact model variant and separate currencies", (
   assert.equal(costs.unknownTokenRecords, 1)
   assert.deepEqual(costs.currencies.map(({ currency, estimatedAmount, rates }) => ({ currency, estimatedAmount, rates })), [
     { currency: "EUR", estimatedAmount: 1, rates: [{ providerID: "provider-a", modelID: "model-b", inputPerMillion: 1, outputPerMillion: 0, currency: "EUR", source: "rate card", asOf: 150 }] },
-    { currency: "USD", estimatedAmount: 10, rates: [{ providerID: "provider-a", modelID: "model-a", variant: "fast", inputPerMillion: 2, outputPerMillion: 4, currency: "USD", source: "rate card v2", asOf: 200 }] },
+    { currency: "USD", estimatedAmount: 18, rates: [{ providerID: "provider-a", modelID: "model-a", variant: "fast", inputPerMillion: 2, outputPerMillion: 4, currency: "USD", source: "rate card v2", asOf: 200 }] },
   ])
 })
 
@@ -258,7 +260,7 @@ test("a repeated frozen cost matches the first and picks the tier of its own rec
   const apiPrice = { recordedAt: 100, source: "catalog" as const, prices: [price(null, 1), price(1_000, 2), price(null, 0)] }
   const small = { ...row("small", "model-a", null, { input: 1_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }), apiPrice }
   const large = { ...row("large", "model-a", null, { input: 1_000_000, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }), apiPrice }
-  for (const [record, total] of [[small, 0.002], [large, 2], [small, 0.002]] as const) {
+  for (const [record, total] of [[small, 0.001], [large, 2], [small, 0.001]] as const) {
     assert.equal(frozenApiCost(record)?.total, total)
     assert.deepEqual(frozenApiCost(record), frozenApiCost(structuredClone(record)))
   }
@@ -281,4 +283,75 @@ test("frozen cost leaves bad counts, overflow and unidentified rows unpriced", (
   assert.deepEqual(frozen(row("unsafe", "model-a", null, use(2 ** 53, 0))), { ...unpriced, unknownTokenRecords: 1 })
   assert.deepEqual(frozen(row("overflow", "model-a", null, use(2_000_000, 0)), Number.MAX_VALUE), known(2_000_000))
   assert.deepEqual(frozen(row("unidentified", null, null, use(10, 5, 100))), known(15))
+})
+
+test("reasoning is billed at the output rate on every pricing path, and token totals stay input + output", () => {
+  const usage = { input: 1_000_000, output: 1_000_000, reasoning: 2_000_000, cacheRead: 0, cacheWrite: 0 }
+  const rows: CatalogPrice[] = [{ tierSize: null, input: 1, output: 10, cacheRead: 0, cacheWrite: 0 }]
+  const prices = new Map([["provider-a/model-a", rows]])
+  const record = row("thinking", "model-a", null, usage)
+
+  const catalog = estimateTokenCosts([record], [], prices)
+  assert.equal(catalog.currencies[0].estimatedAmount, 31)
+  assert.equal(catalog.pricedTokens, 2_000_000)
+
+  const component = estimateComponentCosts([record], [], prices).get("provider-a/model-a")
+  assert.equal(component?.output, 30)
+  assert.equal(component?.total, 31)
+
+  const configured = estimateTokenCosts([record], [{
+    providerID: "provider-a", modelID: "model-a", inputPerMillion: 0, outputPerMillion: 2,
+    currency: "USD", source: "fixture", asOf: 100,
+  }])
+  assert.equal(configured.currencies[0].estimatedAmount, 6)
+
+  const fallback = estimateTokenCosts([record], [], undefined, { fallbackPrices: prices })
+  assert.equal(fallback.apiEquivalentFallback?.estimatedAmount, 31)
+
+  // A retained row priced before reasoning counted is corrected when read.
+  const frozen = frozenApiCost({ ...record, apiPrice: { recordedAt: 100, source: "catalog", prices: rows } })
+  assert.equal(frozen?.output, 30)
+  assert.equal(frozen?.total, 31)
+  assert.equal(frozen?.pricedTokens, 2_000_000)
+
+  const [budget] = evaluateTokenBudgets(
+    [{ id: "usd", dimension: "project", limitUSD: 20, windowMs: 1_000 }], [record], 100, "project", { prices },
+  )
+  assert.equal(budget.usedUSD, 31)
+  assert.equal(budget.limitReached, true)
+  assert.equal(budget.observedTokens, 2_000_000)
+})
+
+test("an all-zero catalog row is unpriced, while a configured zero rate is a real price", () => {
+  const zero = pricesFromModels([{ providerID: "provider-a", modelID: "model-a", cost: [{ input: 0, output: 0, cache: { read: 0, write: 0 } }] }])
+  const record = row("free", "model-a", null, counts(1_000))
+
+  const catalog = estimateTokenCosts([record], [], zero)
+  assert.deepEqual(catalog.currencies, [])
+  assert.equal(catalog.unpricedRecords, 1)
+  assert.equal(estimateComponentCosts([record], [], zero).get("provider-a/model-a")?.pricedRecords, 0)
+  assert.equal(frozenApiCost({ ...record, apiPrice: { recordedAt: 100, source: "catalog", prices: zero.get("provider-a/model-a")! } })?.pricedRecords, 0)
+
+  const equivalent = new Map<string, CatalogPrice[]>([["provider-a/model-a", [{ tierSize: null, input: 1_000, output: 0, cacheRead: 0, cacheWrite: 0 }]]])
+  assert.equal(estimateTokenCosts([record], [], zero, { fallbackPrices: equivalent }).apiEquivalentFallback?.estimatedAmount, 1)
+  assert.equal(estimateTokenCosts([record], [], zero, { fallbackPrices: zero }).unpricedRecords, 1)
+
+  const configured = estimateTokenCosts([record], [{
+    providerID: "provider-a", modelID: "model-a", inputPerMillion: 0, outputPerMillion: 0,
+    currency: "USD", source: "fixture", asOf: 100,
+  }], zero)
+  assert.equal(configured.pricedRecords, 1)
+  assert.equal(configured.currencies[0].estimatedAmount, 0)
+})
+
+test("cache writes count toward the price tier, which starts above its size", () => {
+  const prices = new Map<string, CatalogPrice[]>([["provider-a/model-a", [
+    { tierSize: null, input: 1, output: 0, cacheRead: 0, cacheWrite: 0 },
+    { tierSize: 200_000, input: 2, output: 0, cacheRead: 0, cacheWrite: 0 },
+  ]]])
+  const at = (cacheWrite: number) => estimateTokenCosts(
+    [row("prompt", "model-a", null, { ...counts(100_000), cacheWrite })], [], prices,
+  ).currencies[0].estimatedAmount
+  assert.equal(at(100_000), 0.1)
+  assert.equal(at(100_001), 0.2)
 })

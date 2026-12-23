@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { applyProjectQuartermasterOptions, parseProjectConfig, readProjectQuartermasterOptions } from "../src/project-options.ts"
 import { createServer } from "node:http"
@@ -1416,7 +1417,7 @@ async function dashboardFixture(t, handle, options = {}) {
       for await (const chunk of request) chunks.push(chunk)
       const answer = (status, body) => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)) }
       if (url.pathname === "/api/location") return answer(200, locationBody())
-      handle({ host: hosts.indexOf(host), path: url.pathname, input: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()).input : undefined, answer })
+      handle({ host: hosts.indexOf(host), path: url.pathname, search: url.searchParams, input: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()).input : undefined, answer })
     })
     hosts.push(host)
     await new Promise((resolve) => host.listen(0, "127.0.0.1", resolve))
@@ -1431,6 +1432,31 @@ async function dashboardFixture(t, handle, options = {}) {
   const origin = `http://127.0.0.1:${local.address().port}`
   return () => fetch(`${origin}/api/dashboard`, { headers: { origin, "sec-fetch-site": "same-origin" }, signal: AbortSignal.timeout(5_000) })
 }
+
+test("dashboard joins titles beyond the first host session page and stops on a repeated cursor", async (t) => {
+  const key = (id) => createHash("sha256").update(id).digest("hex").slice(0, 12)
+  const cursors = []
+  const fetchDashboard = await dashboardFixture(t, ({ path, search, answer }) => {
+    if (path.endsWith("/status")) return answer(200, { output: plans })
+    if (path.endsWith("/report")) return answer(200, { output: {
+      ...report, sessions: { items: ["older", "deleted"].map((id) => ({ sessionKey: key(id) })) },
+    } })
+    if (path === "/api/session") {
+      assert.equal(search.get("limit"), "200")
+      const cursor = search.get("cursor")
+      cursors.push(cursor)
+      return answer(200, {
+        data: cursor ? [{ id: "older", title: "Older session" }] : [{ id: "unrelated", title: "Do not return me" }],
+        cursor: { next: "page + 2" },
+      })
+    }
+    return answer(200, [])
+  })
+  const body = await (await fetchDashboard()).json()
+  assert.deepEqual(cursors, [null, "page + 2"])
+  assert.deepEqual(body.report.sessions.items.map((item) => item.sessionTitle), ["Older session", undefined])
+  assert.doesNotMatch(JSON.stringify(body), /Do not return me/)
+})
 
 test("a failed or invalid status answers 502 without waiting for a stalled report", async (t) => {
   let status = [500, { message: "status broke" }]

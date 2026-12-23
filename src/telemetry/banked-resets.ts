@@ -85,7 +85,15 @@ interface InventoryEntry {
   kind: BankedResetKind
   model?: string
   count: number
+  /** Soonest known expiry. */
   expiresAt: number | null
+  /** How many resets carry each known date; stored only when they do not all share `expiresAt`. */
+  dates?: ExpiryDate[]
+}
+
+interface ExpiryDate {
+  expiresAt: number
+  count: number
 }
 
 interface WindowReading {
@@ -115,9 +123,9 @@ interface StoredState {
   /** checkedAt of the last observation that changed inventory or events. */
   checkedAt: number
   /**
-   * checkedAt of the last observation that changed reset identities, counts or
-   * events; window readings older than it are discarded. Stored only when a
-   * later expiry-only correction moved `checkedAt` past it.
+   * checkedAt of the last observation that removed resets (or re-baselined);
+   * window readings older than it are discarded. Stored only when a later
+   * earned reset or expiry correction moved `checkedAt` past it.
    */
   countsCheckedAt?: number
   /** checkedAt of the most recent accepted observation (newer or equal to checkedAt). */
@@ -169,10 +177,11 @@ const compareEvents = (a: BankedResetEvent, b: BankedResetEvent) =>
   compareEntries(a, b) || a.type.localeCompare(b.type)
 
 // Lenient like usage.ts: malformed entries are dropped; duplicate keys combine
-// their counts and keep the soonest known expiry; at most BANKED_RESETS_MAX
-// distinct entries are retained.
+// their counts and keep the soonest known expiry (plus each date's count); at
+// most BANKED_RESETS_MAX distinct entries are retained.
 function normalizeResets(value: readonly BankedReset[]): InventoryEntry[] {
   const byKey = new Map<string, InventoryEntry>()
+  const datesByKey = new Map<string, Map<number, number>>()
   for (const raw of value) {
     if (!isRecord(raw) || !isKind(raw.kind)) continue
     const count = countOf(raw.count)
@@ -188,8 +197,13 @@ function normalizeResets(value: readonly BankedReset[]): InventoryEntry[] {
     }
     const key = entryKey(entry)
     const existing = byKey.get(key)
+    if (!existing && byKey.size >= BANKED_RESETS_MAX) continue
+    if (expiresAt !== null) {
+      const dates = datesByKey.get(key) ?? new Map<number, number>()
+      dates.set(expiresAt, (dates.get(expiresAt) ?? 0) + count)
+      datesByKey.set(key, dates)
+    }
     if (!existing) {
-      if (byKey.size >= BANKED_RESETS_MAX) continue
       byKey.set(key, entry)
     } else {
       const total = existing.count + count
@@ -198,7 +212,24 @@ function normalizeResets(value: readonly BankedReset[]): InventoryEntry[] {
       else if (expiresAt !== null && expiresAt < existing.expiresAt) existing.expiresAt = expiresAt
     }
   }
+  for (const [key, entry] of byKey) {
+    const dates = [...(datesByKey.get(key) ?? [])]
+      .sort(([left], [right]) => left - right)
+      .map(([expiresAt, count]) => ({ expiresAt, count }))
+    if (dates.length > 1 || (dates.length === 1 && dates[0].count < entry.count)) entry.dates = dates
+  }
   return [...byKey.values()].sort(compareEntries)
+}
+
+function asExpiryDates(value: unknown): ExpiryDate[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const dates = value.flatMap((item): ExpiryDate[] => {
+    if (!isRecord(item)) return []
+    const expiresAt = expiresAtOf(item.expiresAt)
+    const count = countOf(item.count)
+    return typeof expiresAt === "number" && count !== undefined ? [{ expiresAt, count }] : []
+  })
+  return dates.length > 0 ? dates : undefined
 }
 
 function asInventoryEntry(value: unknown): InventoryEntry | undefined {
@@ -210,11 +241,13 @@ function asInventoryEntry(value: unknown): InventoryEntry | undefined {
   if (value.model !== undefined && value.kind !== "model") return undefined
   if (value.model !== undefined &&
     (typeof value.model !== "string" || value.model.length === 0 || value.model.length > BANKED_RESET_MODEL_MAX)) return undefined
+  const dates = asExpiryDates(value.dates)
   return {
     kind: value.kind,
     ...(value.model === undefined ? {} : { model: value.model as string }),
     count,
     expiresAt,
+    ...(dates === undefined ? {} : { dates }),
   }
 }
 
@@ -514,17 +547,23 @@ function diffInventory(
     const remaining = after.get(entryKey(entry))
     const lost = entry.count - (remaining?.count ?? 0)
     if (lost <= 0) continue
-    // A full disappearance at/after the reported expiry is expired; a partial
-    // decrease, a removal before expiry, or a null expiry is used-or-removed.
-    const expired = remaining === undefined &&
-      entry.expiresAt !== null &&
-      observedAt >= entry.expiresAt - BANKED_RESET_EXPIRY_TOLERANCE_MS
-    if (expired) {
-      expiredEvents.push(eventFor(entry, "expired", lost, observedAt))
-      continue
-    }
-    const match = windowValuesFor(entry, sourceID, priorWindows, pendingDrops, observedAt, currentWindows)
-    usedCandidates.push({ entry, lost, match })
+    // Losses are expired up to the number of resets whose date has passed; the
+    // rest (before expiry, or undated) are used-or-removed. A passed date that
+    // is still listed means expiry does not explain the loss.
+    const passed = (at: number) => observedAt >= at - BANKED_RESET_EXPIRY_TOLERANCE_MS
+    const dates = entry.dates ??
+      (entry.expiresAt === null ? [] : [{ expiresAt: entry.expiresAt, count: entry.count }])
+    const due = remaining !== undefined && remaining.expiresAt === entry.expiresAt
+      ? 0
+      : dates.reduce((sum, date) => sum + (passed(date.expiresAt) ? date.count : 0), 0)
+    const expired = Math.min(lost, due)
+    if (expired > 0) expiredEvents.push(eventFor(entry, "expired", expired, observedAt))
+    if (lost === expired) continue
+    // After a split, the used remainder carries the next date that had not passed.
+    const unexpired = expired === 0 ? entry
+      : { ...entry, expiresAt: dates.find((date) => !passed(date.expiresAt))?.expiresAt ?? null }
+    const match = windowValuesFor(unexpired, sourceID, priorWindows, pendingDrops, observedAt, currentWindows)
+    usedCandidates.push({ entry: unexpired, lost: lost - expired, match })
   }
 
   // If two separate `used` events in one observation claim the same window, omit both figures.
@@ -664,9 +703,14 @@ export class BankedResetLedger {
       } else {
         // After a removal event, never carry an older pre-removal window snapshot or
         // older pending drop forward (even if this removal arrived stale/windowless).
+        // An earned reset removes nothing, so pending drops stay live; a second
+        // fall on this reading still marks them ambiguous, but starts no new one.
+        const tracked = new Set(activeDrops.map((drop) => drop.name))
         nextDrops = hasRemoval
           ? []
-          : activeDrops.filter((drop) => !consumedDropNames.has(drop.name))
+          : updatePendingDrops(activeDrops, priorWindows, currentWindows, checkedAt)
+            .filter((drop) => tracked.has(drop.name) && !consumedDropNames.has(drop.name))
+        if (!hasRemoval && previous && !previous.damaged) countsCheckedAt = minPriorAt
         nextWindows = hasRemoval ? currentWindows : (currentWindows ?? priorWindows)
         nextEvents = [...(previous?.events ?? []), ...events]
       }

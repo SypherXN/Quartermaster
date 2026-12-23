@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import type { Schema } from "effect"
+import { exclusive } from "./lock.ts"
 
 const PREFIX = "quartermaster:errors:v1:"
 const DAY_MS = 86_400_000
@@ -146,23 +147,42 @@ export class ProviderErrorLedger {
   }
 }
 
+// The host passes the same object through all registered callbacks for one
+// retry decision. Distinct attempts may otherwise have identical fields.
+const RETRY_OBSERVATIONS = Symbol.for("quartermaster.retry-observations")
+type RetryObservation = { id: string; at: number; savedProject?: string | null }
+const retryState = globalThis as { [RETRY_OBSERVATIONS]?: WeakMap<object, RetryObservation> }
+const observedRetries = retryState[RETRY_OBSERVATIONS] ??= new WeakMap<object, RetryObservation>()
+
 export async function startProviderErrorCollector(
   ctx: Pick<Context, "session" | "storage">,
   ledger = new ProviderErrorLedger(ctx.storage),
 ) {
   const registration = await ctx.session.hook("retry", async (event) => {
+    if (!isRecord(event)) return
+    let observed = observedRetries.get(event)
+    if (!observed) {
+      observed = { id: randomUUID(), at: Date.now() }
+      observedRetries.set(event, observed)
+    }
+    if (observed.savedProject) return
     let projectID: string | null = null
-    if (isRecord(event) && typeof event.sessionID === "string") {
+    if (typeof event.sessionID === "string") {
       try {
         projectID = (await ctx.session.get({ sessionID: event.sessionID })).projectID ?? null
       } catch {
         // Legacy or inaccessible sessions remain unattributed.
       }
     }
-    const record = projectRetryError(event, undefined, Date.now(), projectID)
+    const record = projectRetryError(event, observed.id, observed.at, projectID)
     if (!record) return
+    const observation = observed
     try {
-      await ledger.ingest(record)
+      await exclusive(keyFor(record.id), async () => {
+        if (observation.savedProject || (observation.savedProject === null && projectID === null)) return
+        await ledger.ingest(record)
+        observation.savedProject = projectID
+      })
     } catch {
       console.warn("[quartermaster] provider error telemetry write failed")
     }

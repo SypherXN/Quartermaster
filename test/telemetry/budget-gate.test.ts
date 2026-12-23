@@ -45,6 +45,24 @@ const budget = (overrides: Partial<TokenBudgetConfig> = {}): TokenBudgetConfig =
   ...overrides,
 })
 
+test("budget reloads only when an advisory appears or clears, including from price changes", async (t) => {
+  let now = 10_000
+  t.mock.method(Date, "now", () => now)
+  const row = record()
+  const gate = new TokenBudgetGate([budget()], "project-a", [row])
+  now++
+  assert.equal(await gate.refresh([row, { ...row, hostEventID: "next" }]), false)
+  now += 1_000
+  assert.equal(await gate.refresh([row]), true)
+  assert.equal(await gate.refresh([row]), false)
+
+  now = 10_000
+  const pricedRow = record({ providerID: "provider-a", modelID: "model-a" })
+  const costGate = new TokenBudgetGate([budget({ limitTokens: undefined, limitUSD: 5 })], "project-a", [pricedRow])
+  assert.equal(await costGate.refresh([pricedRow], { rates: [usdRate] }), true)
+  assert.equal(await costGate.refresh([pricedRow], { rates: [usdRate] }), false)
+})
+
 test("advisory budgets report reached limits and unknown usage at a fixed time", () => {
   const gate = new TokenBudgetGate(
     [budget()],
@@ -60,6 +78,33 @@ test("advisory budgets report reached limits and unknown usage at a fixed time",
     { code: "budget-limit-reached", observedTokens: 15, unknownRecords: 1 },
     { code: "budget-usage-unknown", observedTokens: 15, unknownRecords: 1 },
   ])
+})
+
+test("gate budgets scope every dimension to the active project and count unresolved rows as unknown", () => {
+  const rows = [
+    record({ hostEventID: "current", providerID: "provider-a", modelID: "model-a" }),
+    record({
+      hostEventID: "unresolved", hostProjectID: null, providerID: "provider-a", modelID: "model-a",
+      counts: { ...uncachedCounts, input: 100, output: 0 },
+    }),
+    record({
+      hostEventID: "other", hostProjectID: "project-b", providerID: "provider-a", modelID: "model-a",
+      counts: { ...uncachedCounts, input: 1_000, output: 0 },
+    }),
+  ]
+  const gate = new TokenBudgetGate([
+    budget({ id: "provider", dimension: "provider", target: "provider-a", limitTokens: 1_000 }),
+    budget({ id: "model", dimension: "model", target: "provider-a/model-a", limitTokens: 1_000 }),
+  ], "project-a", rows)
+  const reasons = gate.reasons(10_000)
+  assert.deepEqual(reasons.map(({ id, code }) => [id, code]), [
+    ["provider", "budget-usage-unknown"],
+    ["model", "budget-usage-unknown"],
+  ])
+  for (const reason of reasons) {
+    assert.equal(reason.observedTokens, 15)
+    assert.equal(reason.unknownRecords, 1)
+  }
 })
 
 test("strict budgets report unsupported enforcement without claiming or applying a cap", () => {

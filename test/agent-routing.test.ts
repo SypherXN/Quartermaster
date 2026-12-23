@@ -300,7 +300,34 @@ test("a shared quota group skips every member on the next selection", async () =
   await routing?.dispose()
 })
 
-test("automatic request guard rejects stale models but preserves manual, unbound and auxiliary requests", async () => {
+test("a prompt with no eligible model is never refused: it tries a cooled candidate", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {})
+  const hooks: Record<string, (input: any) => Promise<void>> = {}
+  const session = { agent: "reviewer", model: { providerID: "host", id: "picked" } }
+  const routing = await registerAgentRouting({
+    model: { list: async () => ({ data: registry.map((m) => ({ providerID: m.providerID, id: m.modelID, enabled: true })) }) },
+    storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
+    rpc: () => ({ status: async () => { throw Error("unconfigured") } }),
+    agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    session: {
+      hook: async (name: string, callback: (input: any) => Promise<void>) => { hooks[name] ??= callback; return { dispose: async () => {} } },
+      get: async () => ({ data: session }),
+      switchModel: async ({ model }: { model: typeof session.model }) => { session.model = model },
+    },
+  } as never, config)
+  try {
+    for (const providerID of new Set(registry.map((model) => model.providerID))) {
+      await routing?.reportFailure({ providerID, classification: "provider-outage" })
+    }
+    await hooks.prompt({ sessionID: "cooled" })
+    assert.notEqual(session.model.providerID, "host")
+    assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /no eligible model; trying .*: cooldown/)
+  } finally { await routing?.dispose() }
+})
+
+test("automatic request guard warns on ineligible models and lets the request through", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {})
+  const warnings = () => warn.mock.calls.map((call) => String(call.arguments[0])).join("\n")
   const hooks: Record<string, Array<(input: any) => Promise<void>>> = {}
   const commands: Record<string, { execute(input: { sessionID: string }): Promise<void> }> = {}
   const stored = new Map<string, unknown>()
@@ -332,8 +359,8 @@ test("automatic request guard rejects stale models but preserves manual, unbound
   try {
     await hooks.prompt[0]({ sessionID: "guard" })
     await routing?.reportFailure({ providerID: "provider-a", classification: "provider-outage" })
-    await assert.rejects(request(), /blocked a stale or ineligible model/)
-    assert.equal((await routing?.diagnoseSession("guard"))?.primaryRequestEvidence.lastObserved, "unknown")
+    await request()
+    assert.match(warnings(), /dispatching an ineligible model \(provider-a\/primary: cooldown\)/)
     assert.deepEqual(session.model, { providerID: "provider-a", id: "primary" }, "guard must not change a captured model")
     await commands["qm-manual"].execute({ sessionID: "guard" })
     await request()
@@ -345,7 +372,8 @@ test("automatic request guard rejects stale models but preserves manual, unbound
     unreadable = false
     await routing?.reportSuccess({ providerID: "provider-a", scope: "provider" })
     await request()
-    await assert.rejects(request("primary", "reviewer", { providerID: "host", id: "outside" }), /blocked a stale or ineligible model/)
+    await request("primary", "reviewer", { providerID: "host", id: "outside" })
+    assert.match(warnings(), /host\/outside: not in this agent's plan/)
   } finally { await routing?.dispose() }
 })
 

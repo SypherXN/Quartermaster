@@ -111,6 +111,39 @@ test("direct pruning scans once per day and keeps pending expiry in totals", asy
   assert.deepEqual((await ledger.list("project-a")).map((row) => row.usageID), ["fresh"])
 })
 
+test("two instances cannot fold the same expired direct call twice", async () => {
+  const storage = new MemoryStorage()
+  let now = 2_000_000_000_000
+  const ledger = new DirectUsageLedger(storage, () => now, 100)
+  await ledger.record(input("project-a", "aging", { input: 10, output: 2 }))
+  now += DAY_MS
+  const scan = storage.scan.bind(storage)
+  let scanned!: () => void
+  let release!: () => void
+  const scanPaused = new Promise<void>((resolve) => { scanned = resolve })
+  const resume = new Promise<void>((resolve) => { release = resolve })
+  let firstPage = true
+  storage.scan = async (options) => {
+    const page = await scan(options)
+    if (firstPage && page.entries.some(({ value }) => value && typeof value === "object" && "usageID" in value)) {
+      firstPage = false
+      scanned()
+      await resume
+    }
+    return page
+  }
+  const first = ledger.snapshot()
+  await scanPaused
+  const second = new DirectUsageLedger(storage, () => now, 100).snapshot()
+  await new Promise<void>((done) => setImmediate(done))
+  release()
+  for (const snapshot of await Promise.all([first, second])) {
+    assert.equal(snapshot.records.length, 0)
+    assert.equal(snapshot.lifetime[0]?.records, 1)
+    assert.equal(snapshot.lifetime[0]?.observedTokens, 12)
+  }
+})
+
 test("a malformed tombstone is kept and restamped during pruning instead of deleted", async () => {
   const storage = new MemoryStorage()
   let now = 2_000_000_000_000

@@ -5,6 +5,12 @@ import { createLocalUiServer } from "../src/local-ui.mjs"
 
 test("gateway forwards well-formed quota estimates and drops malformed ones without blanking the window", async (t) => {
   const secret = "never-forward-this-secret"
+  const valueAt = (observedAt) => ({ currency: "USD", basis: "api-equivalent-not-billed", observedUSD: 1,
+    projectedFullUSD: 10, projectionStatus: "estimated", reason: null, trackingSince: observedAt - 1_200_000,
+    observedAt, spanMs: 1_200_000, quotaDeltaPercent: 10, records: 1, pricedRecords: 1, unpricedRecords: 0,
+    partialRecords: 0, complete: false })
+  // apiValue clock and marker; only the first pair is a truthful "held" value.
+  const marked = [[1_200_122, 1_200_122], [1_200_122, 1_200_121], [1_200_124, 1_200_124], [1_200_122, "1200122"], [1_200_123, 1_200_123]]
   const plans = {
     apiVersion: 1,
     status: "ok",
@@ -83,6 +89,8 @@ test("gateway forwards well-formed quota estimates and drops malformed ones with
               projectedFullUSD: 250, projectionStatus: "estimated", reason: null,
               trackingSince: 122, observedAt: 1_200_122, spanMs: 1_200_000, quotaDeltaPercent: 10,
               records: 4, pricedRecords: 4, unpricedRecords: 0, partialRecords: 0, complete: false } },
+          ...marked.map(([observedAt, apiValueHeldFrom], index) =>
+            ({ name: `held-${index}`, usedPercent: 36, state: "ok", resetsAt: null, apiValue: valueAt(observedAt), apiValueHeldFrom })),
         ],
       },
     },
@@ -152,5 +160,12 @@ test("gateway forwards well-formed quota estimates and drops malformed ones with
   assert.equal(windows[13].usedPercent, 35)
   assert.equal(windows[13].apiValue, undefined)
   assert.equal(windows[13].instanceAnchorAt, undefined)
+  // A marked older value keeps its own clock; the marker never excuses anything else.
+  assert.deepEqual(windows[14].apiValue, valueAt(1_200_122))
+  assert.equal(windows[14].apiValueHeldFrom, 1_200_122)
+  for (const index of [15, 16, 17]) assert.equal(windows[index].apiValue, undefined)
+  // An exact-clock value needs no marker, so none is passed on.
+  assert.deepEqual(windows[18].apiValue, valueAt(1_200_123))
+  for (const index of [0, 13, 15, 16, 17, 18]) assert.equal("apiValueHeldFrom" in windows[index], false)
   assert.equal(JSON.stringify(dashboard).includes(secret), false)
 })

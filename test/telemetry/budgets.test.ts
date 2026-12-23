@@ -56,11 +56,31 @@ test("fixed rolling windows reset and overlapping dimensions stay independent", 
   const current = evaluateTokenBudgets(budgets, records, 10_000, "project-a")
   assert.deepEqual(current.map(({ observedTokens, limitReached }) => ({ observedTokens, limitReached })), [
     { observedTokens: 30, limitReached: false },
-    { observedTokens: 45, limitReached: false },
+    { observedTokens: 30, limitReached: false },
   ])
 
   const later = evaluateTokenBudgets(budgets, records, 12_501, "project-a")
   assert.deepEqual(later.map(({ observedTokens }) => observedTokens), [0, 0])
+})
+
+test("every budget dimension is scoped to one project and unresolved rows are unknown", () => {
+  const budgets = [
+    { id: "project", dimension: "project" as const, limitTokens: 100, windowMs: 10_000 },
+    { id: "provider", dimension: "provider" as const, target: "provider-a", limitTokens: 100, windowMs: 10_000 },
+    { id: "model", dimension: "model" as const, target: "provider-a/model-a", limitTokens: 100, windowMs: 10_000 },
+  ]
+  const records = [
+    baseRecord({ hostEventID: "current" }),
+    baseRecord({ hostEventID: "unresolved", hostProjectID: null }),
+    baseRecord({ hostEventID: "unresolved-other-provider", hostProjectID: null, providerID: "provider-b" }),
+    baseRecord({ hostEventID: "other", hostProjectID: "project-b" }),
+  ]
+  const readings = evaluateTokenBudgets(budgets, records, 10_000, "project-a")
+  assert.deepEqual(readings.map(({ observedTokens, unknownRecords }) => ({ observedTokens, unknownRecords })), [
+    { observedTokens: 15, unknownRecords: 2 },
+    { observedTokens: 15, unknownRecords: 1 },
+    { observedTokens: 15, unknownRecords: 1 },
+  ])
 })
 
 test("unknown dimensions and missing counts never imply remaining capacity", () => {

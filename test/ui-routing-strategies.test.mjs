@@ -489,7 +489,7 @@ test("a boost marks weighted shares as overridden and leaves position weights on
   boost(h, [["beta", "m1", 2]])
   h.run("paintRouting()")
   assert.deepEqual(ids(h, "mix"), ["beta/m1", "alpha/m1", "alpha/m2"])
-  assert.match(h.text("#routing-groups"), /Share \(overridden\)/)
+  assert.match(h.text("#routing-groups"), /Quota group share \(overridden\)/)
   assert.match(h.text("#routing-groups"), /overrides the weighted draw/)
   const shares = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "num muted").map(n => n.textContent)
   assert.deepEqual(shares, ["33%", "67%", "67%"])

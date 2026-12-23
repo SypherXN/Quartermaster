@@ -7,6 +7,7 @@ import {
   LONG_WINDOW_MIN_DELTA_PERCENT,
   LONG_WINDOW_MIN_SPAN_MS,
   measureSpend,
+  priceRecord,
   MIN_VALUE_SPAN_MS,
   QuotaValueTracker,
   quotaValueFloors,
@@ -1206,6 +1207,38 @@ test("Codex tier windows both count GPT spend while only the weekly tier gets th
   }
   assert.equal(tracker.latestValue("codex", "primary_5h")?.reason, VALUE_REASON_NEED_SPAN)
   assert.equal(tracker.latestValue("codex", "secondary_7d")?.projectedFullUSD, 2_000)
+})
+
+test("quota pricing bills reasoning as output and picks tiers by the whole prompt, above the size", () => {
+  const base = tokenRecord("r1", t0, 100_000, 1_000_000)
+  const record = (cacheWrite: number) =>
+    ({ ...base, counts: { ...base.counts!, reasoning: 500_000, cacheRead: 50_000, cacheWrite } })
+  const row = (tierSize: number | null, input: number, output: number) =>
+    ({ tierSize, input, output, cacheRead: 0, cacheWrite: 0 })
+  const prices: PriceTable = new Map([[`${base.providerID}/${base.modelID}`, [row(null, 1, 2), row(200_000, 10, 20)]]])
+  const usd = (cacheWrite: number) => priceRecord(record(cacheWrite), new Map(), prices)?.usd
+  // 100k input + 50k read + 50k write sits on the tier size; one more token is above it.
+  assert.equal(usd(50_000), 0.1 + 3)
+  assert.equal(usd(50_001), 1 + 30)
+  const rates = new Map([[JSON.stringify([base.providerID, base.modelID, base.variant ?? null]), {
+    providerID: base.providerID!, modelID: base.modelID!, inputPerMillion: 1, outputPerMillion: 2,
+    currency: "USD", source: "test", asOf: 1,
+  }]])
+  assert.equal(priceRecord(record(0), rates, undefined)?.usd, 0.1 + 3)
+})
+
+test("Claude per-model weekly windows value only their own model", async () => {
+  const rate = (modelID: string, inputPerMillion: number) =>
+    ({ providerID: "claude-agent", modelID, inputPerMillion, outputPerMillion: 0, currency: "USD", source: "test", asOf: 1 })
+  const config = parseConfig({
+    usageSources: { "claude-agent": "claude-agent" },
+    tokenRates: [rate("claude-opus-5", 20), rate("claude-sonnet-5", 10)],
+  })
+  const records = [["o1", "claude-opus-5"], ["s1", "claude-sonnet-5"]].map(([id, modelID]) =>
+    tokenRecord(id, t0 + 5 * MIN, 1_000_000, 0, { providerID: "claude-agent", modelID }))
+  const spend = (name: string) => measureSpend(records, "claude-agent", config, new Map(), name).usd
+  assert.deepEqual(["7d_opus", "7d_sonnet", "7d"].map(spend), [20, 10, 30])
+  assert.equal(quotaValueFloors("7d_opus").spanMs, quotaValueFloors("7d").spanMs)
 })
 
 test("family-scoped valuation counts only its own models' spend", async () => {

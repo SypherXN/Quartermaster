@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import {
-  normalizeUsageSnapshot, readUsageStatus, USAGE_RPC,
+  normalizeUsageSnapshot, readUsageStatus, retainUsage, USAGE_RPC,
 } from "../src/usage.ts"
 import { buildQuotaEligibility } from "../src/eligibility.ts"
 import { parseConfig } from "../src/config.ts"
@@ -325,6 +325,54 @@ test("an equal-clock refresh cannot degrade a fresh source into stale", async ()
   if (recovered.status !== "ok") return
   assert.equal(recovered.snapshot.sources.codex.stale, false, "an equal-clock success clears an earlier failure")
   assert.equal(recovered.snapshot.sources.codex.error, null)
+})
+
+test("retainUsage accepts a current clockless sign-out, not an old or failed one", () => {
+  const at = Date.parse(time)
+  const data = snapshot()
+  const previous = normalizeUsageSnapshot(data, at)
+  const signOut = (updatedAt: number, error: string | null = "credential not found", authenticated = false) => normalizeUsageSnapshot({
+    ...data, updatedAt: new Date(updatedAt).toISOString(),
+    sources: { ...data.sources, codex: { ...source(), authenticated, checkedAt: null, error, windows: [] } },
+  }, at + 3)
+  assert.equal(previous.status, "ok")
+  if (previous.status !== "ok") return
+  for (const next of [signOut(at - 1), signOut(at + 1, "poll failed", true), { status: "unavailable", reason: "rpc-error" } as const]) {
+    const result = retainUsage(previous, next, at + 3)
+    assert.equal(result.status === "ok" && result.snapshot.sources.codex.availability, "limited")
+  }
+  const signedOut = retainUsage(previous, signOut(at + 1), at + 3)
+  // Receiving the old successful sample again must not undo the sign-out.
+  for (const result of [signedOut, retainUsage(signedOut, previous, at + 3)]) {
+    assert.equal(result.status, "ok")
+    if (result.status !== "ok") return
+    assert.equal(result.snapshot.sources.codex.authenticated, false)
+    assert.equal(result.snapshot.sources.codex.checkedAt, null)
+  }
+  const checkedAt = new Date(at + 2).toISOString()
+  const signedIn = retainUsage(signedOut, normalizeUsageSnapshot({
+    ...data, updatedAt: checkedAt, sources: { ...data.sources, codex: { ...source(), checkedAt } },
+  }, at + 3), at + 3)
+  assert.equal(signedIn.status === "ok" && signedIn.snapshot.sources.codex.availability, "available")
+})
+
+test("a forced refresh accepts a newer clockless sign-out over a fresh limited reading", async () => {
+  const data = snapshot()
+  data.sources.go.stale = true // Triggers a forced refresh of all sources.
+  const refreshed = { ...data, updatedAt: new Date(Date.parse(time) + 1).toISOString(), sources: {
+    ...data.sources, codex: { ...source(), authenticated: false, checkedAt: null, windows: [] },
+  } }
+  const inputs: unknown[] = []
+  const result = await readUsageStatus(rpcContext(async (input) => {
+    inputs.push(input)
+    return inputs.length === 1 ? data : refreshed
+  }))
+  assert.deepEqual(inputs, [{}, { refresh: true }])
+  assert.equal(result.status, "ok")
+  if (result.status !== "ok") return
+  assert.equal(result.snapshot.sources.codex.authenticated, false)
+  assert.equal(result.snapshot.sources.codex.checkedAt, null)
+  assert.equal(result.snapshot.sources.codex.availability, "unknown")
 })
 
 test("missing RPC and timeout are explicit and bounded", async () => {

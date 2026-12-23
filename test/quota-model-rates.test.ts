@@ -431,3 +431,9 @@ test("Go catalog caps have no hardcoded fallback and manual caps win", () => {
     record("r", "another-provider", "deepseek-v4.1-flash", T0 + 20 * MIN),
   ], { sourceID: "go", usageSources: { "another-provider": "go" }, goCatalogAllowances }).models[0].allocatedUSD, null)
 })
+
+test("a cycle with priced usage but no quota movement has no index, never NaN", () => {
+  const points = [point(T0, 0), point(T0 + 10 * MIN, 0), point(T0 + 20 * MIN, 0, { cycleBoundary: true })]
+  const result = estimate(points, [record("r1", "alpha", "model-a", T0 + 5 * MIN)])
+  assert.deepEqual(result.models[0].cycles, [{ cycle: 1, points: 0, index: null }])
+})

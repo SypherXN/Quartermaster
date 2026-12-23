@@ -30,18 +30,18 @@ export function projectStepStart(event: unknown): StepStart | undefined {
 
 // `dispatched` is the start's dispatch time: the served model must be observed after it.
 type Claim = { model?: StepModel; dispatched?: number; performance?: StepPerformance }
+type PendingStart = Pick<Claim, "model" | "dispatched"> & { sessionID?: string; at?: number }
 
 export class StepModelClaims {
-  private pending = new Map<string, Pick<Claim, "model" | "dispatched">[]>()
+  private pending = new Map<string, PendingStart[]>()
   private claimed = new Map<string, Claim>()
-  // Latest terminal per message that found no start: mid-step subscription, or
-  // its start is still to be delivered. Only a start no newer than it is late.
+  // Lower timestamp fence after a retry or a terminal that found no start.
   private unmatched = new Map<string, number>()
   private seen = new Set<string>()
   private timing = new StepTimings()
 
   observe(event: unknown) {
-    if (isObject(event) && event.type === "session.step.started") {
+    if (isObject(event) && (event.type === "session.step.started" || event.type === "session.retry.scheduled")) {
       const id = text(event.id)
       if (!id || this.seen.has(id)) return
       this.seen.add(id)
@@ -49,12 +49,28 @@ export class StepModelClaims {
     }
     const start = projectStepStart(event)
     this.timing.observe(event, start)
+    if (isObject(event) && event.type === "session.retry.scheduled" && isObject(event.data)) {
+      const messageID = text(event.data.assistantMessageID)
+      const sessionID = text(event.data.sessionID)
+      const at = typeof event.created === "number" && Number.isFinite(event.created) ? event.created : undefined
+      if (messageID && sessionID && at !== undefined) {
+        // An in-place retry can abandon its start without a terminal event.
+        const remaining = this.pending.get(messageID)?.filter((item) => item.sessionID !== sessionID || (item.at ?? 0) > at)
+        if (remaining?.length) this.pending.set(messageID, remaining)
+        else this.pending.delete(messageID)
+        // A new start observed after this marker can have the same ms clock.
+        this.noteUnmatched(messageID, at - 1)
+      }
+    }
     if (!start) return
-    const item = event as { created?: unknown; data: { started?: unknown } }
+    const item = event as { created?: unknown; data: { sessionID?: unknown; started?: unknown } }
     const terminalAt = this.unmatched.get(start.messageID)
     if (terminalAt !== undefined && typeof item.created === "number" && item.created <= terminalAt) return
     const queue = this.pending.get(start.messageID) ?? []
-    queue.push({ model: start.model, dispatched: epochMs(item.data.started) ?? epochMs(item.created) })
+    queue.push({
+      model: start.model, dispatched: epochMs(item.data.started) ?? epochMs(item.created),
+      sessionID: text(item.data.sessionID), at: typeof item.created === "number" ? item.created : undefined,
+    })
     this.pending.set(start.messageID, queue)
   }
 
@@ -66,16 +82,21 @@ export class StepModelClaims {
     const previous = this.claimed.get(eventID)
     if (previous) return previous
     const queue = this.pending.get(messageID)
-    const next = queue?.shift()
-    if (queue && queue.length === 0) this.pending.delete(messageID)
     const at = isObject(event) ? event.created : undefined
-    if (!next && typeof at === "number") {
-      this.unmatched.set(messageID, Math.max(at, this.unmatched.get(messageID) ?? 0))
-      if (this.unmatched.size > 2_000) this.unmatched.delete(this.unmatched.keys().next().value!)
-    }
+    const sessionID = isObject(event) && isObject(event.data) ? text(event.data.sessionID) : undefined
+    const index = queue?.findIndex((item) => (!sessionID || !item.sessionID || item.sessionID === sessionID) &&
+      (typeof at !== "number" || item.at === undefined || item.at <= at)) ?? -1
+    const next = index >= 0 ? queue?.splice(index, 1)[0] : undefined
+    if (queue && queue.length === 0) this.pending.delete(messageID)
+    if (!next && typeof at === "number") this.noteUnmatched(messageID, at)
     const result = { model: next?.model, dispatched: next?.dispatched, performance: this.timing.complete(event) }
     this.remember(eventID, result)
     return result
+  }
+
+  private noteUnmatched(messageID: string, at: number) {
+    this.unmatched.set(messageID, Math.max(at, this.unmatched.get(messageID) ?? 0))
+    if (this.unmatched.size > 2_000) this.unmatched.delete(this.unmatched.keys().next().value!)
   }
 
   private remember(eventID: string, result: Claim) {
