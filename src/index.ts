@@ -223,6 +223,7 @@ export default Plugin.define({
       console.warn(`[quartermaster] local UI unavailable: ${error instanceof Error ? error.message : String(error)}`)
     }
     let hostReady = false
+    let releaseLedger: (() => Promise<void>) | undefined
     try {
       let configurationError: unknown
       if (directory) {
@@ -253,6 +254,7 @@ export default Plugin.define({
           { fetchApiPrices: config.fetchApiPrices, wait: false, fetch: globalThis.fetch },
         ),
       })
+      releaseLedger = () => ledger.release()
       const errorLedger = new ProviderErrorLedger(ctx.storage)
       const attributionLedger = new PluginAttributionLedger(ctx.storage)
       const directUsageLedger = new DirectUsageLedger(ctx.storage, { apiPrice: quotaPriceFor })
@@ -272,7 +274,7 @@ export default Plugin.define({
         ? new TokenBudgetGate(
           config.budgets,
           projectID,
-          await ledger.list({ projectID }),
+          await ledger.list({ projectID }, { fresh: true }),
           await readBudgetPricing(config.tokenRates ?? [], ctx),
         )
         : undefined
@@ -322,8 +324,10 @@ export default Plugin.define({
         }
         const collector = startTokenCollector(ctx, ledger, async () => {
           if (!budgetGate) return
+          // Budget enforcement reads storage directly: a write that left no
+          // change marker is still counted on this refresh.
           const changed = await budgetGate.refresh(
-            await ledger.list({ projectID }),
+            await ledger.list({ projectID }, { fresh: true }),
             await readBudgetPricing(config.tokenRates ?? [], ctx),
           )
           if (changed) await routing?.refreshBudgets()
@@ -361,6 +365,9 @@ export default Plugin.define({
             await shutdown()
           } finally {
             stopUi()
+            // Verified host lifecycle: on reload or disposal the host awaits this
+            // returned cleanup, so the memory held for this instance goes now.
+            await ledger.release()
           }
         }
       } catch (error) {
@@ -368,7 +375,10 @@ export default Plugin.define({
         throw error
       }
     } finally {
-      if (!hostReady) stopUi()
+      if (!hostReady) {
+        stopUi()
+        await releaseLedger?.()
+      }
     }
   },
 })

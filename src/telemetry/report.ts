@@ -516,17 +516,26 @@ export interface QuartermasterReport {
 // cache read + cache write, matching OpenChamber's headline. Token budgets
 // (ledger.ts knownTokenTotal, budgets.ts) deliberately count input + output
 // only, so a configured budget does not drain faster than it was set against.
+// Written out per field: this runs for every step of every rebuild, and an
+// array of the five counts would be allocated each time.
 function tokenValue(record: { counts: TokenTelemetryRecord["counts"] }): number | undefined {
   const counts = record.counts
   if (!counts) return undefined
-  const parts = [counts.input, counts.output, counts.reasoning, counts.cacheRead, counts.cacheWrite]
-  let total = 0
-  for (const part of parts) {
-    if (!Number.isSafeInteger(part) || part < 0) return undefined
-    total += part
-    if (!Number.isSafeInteger(total)) return undefined
-  }
-  return total
+  const { input, output, reasoning, cacheRead, cacheWrite } = counts
+  if (!Number.isSafeInteger(input) || input < 0) return undefined
+  let total = input
+  if (!Number.isSafeInteger(output) || output < 0) return undefined
+  total += output
+  if (!Number.isSafeInteger(total)) return undefined
+  if (!Number.isSafeInteger(reasoning) || reasoning < 0) return undefined
+  total += reasoning
+  if (!Number.isSafeInteger(total)) return undefined
+  if (!Number.isSafeInteger(cacheRead) || cacheRead < 0) return undefined
+  total += cacheRead
+  if (!Number.isSafeInteger(total)) return undefined
+  if (!Number.isSafeInteger(cacheWrite) || cacheWrite < 0) return undefined
+  total += cacheWrite
+  return Number.isSafeInteger(total) ? total : undefined
 }
 
 // Archived slices store observedTokens as input + output; add the other classes.
@@ -860,11 +869,14 @@ function resolvePluginClaimForRecord(
   return owners.values().next().value as PluginAttributionClaim
 }
 
+const ZERO_SUB_COUNTS: Readonly<Pick<UsageBreakdownItem, "input" | "output" | "cacheRead" | "cacheWrite" | "reasoning">> =
+  Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 })
+
 function breakdownSubCounts(record: TokenTelemetryRecord): Pick<
   UsageBreakdownItem,
   "input" | "output" | "cacheRead" | "cacheWrite" | "reasoning"
 > {
-  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }
+  const zero = ZERO_SUB_COUNTS
   if (record.usageStatus === "missing") return zero
   const counts = record.counts
   if (!counts) return zero
@@ -1073,7 +1085,7 @@ function summarizeAgentUsage(
   // keep their own totals instead of only a step count in the footer.
   const unattributed = { ...blankTotal() }
   const unattributedDetail: AgentDetail = { models: new Map<string, ProjectModelUsage>(), sessions: new Set<string>(), lastObservedAt: null }
-  const addAgent = (agentID: string, apply: (total: RunningTotal) => void) => {
+  const agentItem = (agentID: string) => {
     const item = usageByAgent.get(agentID) ?? {
       agentID,
       evidence: "exact-assistant-message" as const,
@@ -1085,8 +1097,8 @@ function summarizeAgentUsage(
       lastObservedAt: null,
       models: [],
     }
-    apply(item)
     usageByAgent.set(agentID, item)
+    return item
   }
   for (const record of records) {
     if (!record.hostAgentID) {
@@ -1102,7 +1114,7 @@ function summarizeAgentUsage(
         : Math.max(unattributedDetail.lastObservedAt, record.completedAt)
       continue
     }
-    addAgent(record.hostAgentID, (total) => absorbRecord(total, record))
+    absorbRecord(agentItem(record.hostAgentID), record)
     // Only steps that follow an in-range delivered turn of this same agent can be
     // divided by that agent's turn count.
     const turn = precedingTurn(turnIndex, record.hostSessionID, record.completedAt)
@@ -1333,14 +1345,40 @@ function cacheWritesAfterCompaction(
   compactions: readonly CompactionRecord[],
   included?: ReadonlySet<string>,
 ): Map<string, { afterCompaction: number; other: number }> {
-  const writes = new Map<string, Array<{ at: number; write: number; count: boolean }>>()
   // sessionKey is a SHA-256: hash each session once, not each of its records.
   const hashed = new Map<string, string>()
+  const hashOf = (sessionID: string) => {
+    let key = hashed.get(sessionID)
+    if (key === undefined) hashed.set(sessionID, key = sessionKey(sessionID))
+    return key
+  }
+  const marks = new Map<string, number[]>()
+  for (const record of compactions) {
+    if (!record.sessionKey) continue
+    const list = marks.get(record.sessionKey) ?? []
+    list.push(record.completedAt)
+    marks.set(record.sessionKey, list)
+  }
+  const splits = new Map<string, { afterCompaction: number; other: number }>()
+  // No compaction names a session, so no write can follow one: sum per session
+  // without recording and sorting every write.
+  if (marks.size === 0) {
+    for (const record of records) {
+      const cache = knownCache(record)
+      if (!cache || cache.cacheWrite === 0) continue
+      // A write outside the report does not count against the report's split.
+      if (included !== undefined && !included.has(record.hostEventID)) continue
+      const key = hashOf(record.hostSessionID)
+      const sum = splits.get(key)?.other ?? 0
+      if (Number.isSafeInteger(sum + cache.cacheWrite)) splits.set(key, { afterCompaction: 0, other: sum + cache.cacheWrite })
+    }
+    return splits
+  }
+  const writes = new Map<string, Array<{ at: number; write: number; count: boolean }>>()
   for (const record of records) {
     const cache = knownCache(record)
     if (!cache || cache.cacheWrite === 0) continue
-    let key = hashed.get(record.hostSessionID)
-    if (key === undefined) hashed.set(record.hostSessionID, key = sessionKey(record.hostSessionID))
+    const key = hashOf(record.hostSessionID)
     const list = writes.get(key) ?? []
     // A write outside the report still consumes the post-compaction slot so a
     // later in-range write is not labeled as the rebuild.
@@ -1351,14 +1389,6 @@ function cacheWritesAfterCompaction(
     })
     writes.set(key, list)
   }
-  const marks = new Map<string, number[]>()
-  for (const record of compactions) {
-    if (!record.sessionKey) continue
-    const list = marks.get(record.sessionKey) ?? []
-    list.push(record.completedAt)
-    marks.set(record.sessionKey, list)
-  }
-  const splits = new Map<string, { afterCompaction: number; other: number }>()
   for (const key of new Set([...writes.keys(), ...marks.keys()])) {
     const events: Array<{ at: number; kind: "write" | "compaction"; write: number; count: boolean }> = []
     for (const write of writes.get(key) ?? []) events.push({ at: write.at, kind: "write", write: write.write, count: write.count })
@@ -1471,6 +1501,28 @@ function blankDimension(dimension: UsageDimension["dimension"], value: string | 
   }
 }
 
+// `absorbRecord` into a dimension row directly: same sums and checks, without
+// the closure and RunningTotal copy `absorbDimension` makes for a slice.
+function absorbDimensionRecord(item: UsageDimension, record: TokenTelemetryRecord): void {
+  item.records += 1
+  const value = tokenValue(record)
+  if (value === undefined || !Number.isSafeInteger(item.observedTokens + value)) item.unknownRecords += 1
+  else item.observedTokens += value
+  if (record.partial) item.partialRecords += 1
+  const sub = breakdownSubCounts(record)
+  item.input = addNumbers(item.input, sub.input)
+  item.output = addNumbers(item.output, sub.output)
+  item.cacheRead = addNumbers(item.cacheRead, sub.cacheRead)
+  item.cacheWrite = addNumbers(item.cacheWrite, sub.cacheWrite)
+  item.reasoning = addNumbers(item.reasoning, sub.reasoning)
+  if (!knownCache(record)) item.unknownCacheRecords += 1
+  const hostCost = record.hostCostUSD
+  if (typeof hostCost === "number" && Number.isFinite(hostCost) && hostCost >= 0 &&
+    (item.hostCostUSD === null || Number.isFinite(item.hostCostUSD + hostCost))) {
+    item.hostCostUSD = (item.hostCostUSD ?? 0) + hostCost
+  } else item.hostCostMissing += 1
+}
+
 function absorbDimension(item: UsageDimension, apply: (total: RunningTotal) => void): void {
   const total: RunningTotal = {
     records: item.records,
@@ -1534,10 +1586,12 @@ function summarizeSessions(
   const windowOf = latestWindows(windows, query)
   const turnIndex = indexTurns(turns)
   const ranged = records.filter((record) => inRange(record.completedAt, query))
-  const included = new Set(ranged.map((record) => record.hostEventID))
   // A compaction or write outside this range still decides which later write is
-  // the rebuild. Only an in-range write is added to the published split.
-  const writeSplits = cacheWritesAfterCompaction(records, compactions, included)
+  // the rebuild. Only an in-range write is added to the published split. With no
+  // compaction to follow, only in-range writes can count, so read those alone.
+  const writeSplits = compactions.some((record) => record.sessionKey)
+    ? cacheWritesAfterCompaction(records, compactions, new Set(ranged.map((record) => record.hostEventID)))
+    : cacheWritesAfterCompaction(ranged, compactions)
   const parentOf = new Map<string, string | null>()
   for (const record of ranged) parentOf.set(record.hostSessionID, record.parentSessionID)
   // Folded rows keep their session ids until a retired session passes 90 days
@@ -1553,15 +1607,21 @@ function summarizeSessions(
   for (const turn of turns) {
     if (turn.parentSessionID !== null && !parentOf.has(turn.sessionID)) parentOf.set(turn.sessionID, turn.parentSessionID)
   }
+  // `parentOf` does not change after this, so each session resolves once.
+  const roots = new Map<string, string>()
   const rootOf = (sessionID: string): string => {
+    const known = roots.get(sessionID)
+    if (known !== undefined) return known
     let current = sessionID
     const seen = new Set<string>([current])
     while (true) {
       const parent = parentOf.get(current)
-      if (!parent || seen.has(parent) || !parentOf.has(parent)) return current
+      if (!parent || seen.has(parent) || !parentOf.has(parent)) break
       seen.add(parent)
       current = parent
     }
+    roots.set(sessionID, current)
+    return current
   }
 
   const blankUsage = (key: string): SessionUsageDimension => ({
@@ -2268,7 +2328,10 @@ export async function buildQuartermasterReport(
   const errors = allErrors.filter((record) => inRange(record.observedAt, query))
   const direct = directUsageRows.records.filter((record) => inRange(record.reportedAt, query) && !excluded(record.projectID))
   const compaction = allCompaction.filter((record) => inRange(record.completedAt, query) && !excluded(record.projectID))
-  const dimensions = new Map<string, UsageDimension>()
+  // Nested by dimension so a row needs no serialized key; `dimensionItems`
+  // keeps first-seen order for a stable sort.
+  const dimensions = new Map<UsageDimension["dimension"], Map<string | null, UsageDimension>>()
+  const dimensionItems: UsageDimension[] = []
   const modelVersions = new Map<string, ModelVersionUsage>()
   const modelPerformance = new Map<string, PerformanceHistogram>()
   const modelVersionPerformance = new Map<string, PerformanceHistogram>()
@@ -2283,9 +2346,13 @@ export async function buildQuartermasterReport(
   let reasoningTokens = 0
   let unknownCacheRecords = 0
   const place = (dimension: UsageDimension["dimension"], value: string | null): UsageDimension => {
-    const key = JSON.stringify([dimension, value])
-    const item = dimensions.get(key) ?? blankDimension(dimension, value)
-    dimensions.set(key, item)
+    const group = dimensions.get(dimension) ?? new Map<string | null, UsageDimension>()
+    dimensions.set(dimension, group)
+    const placed = group.get(value)
+    if (placed) return placed
+    const item = blankDimension(dimension, value)
+    group.set(value, item)
+    dimensionItems.push(item)
     return item
   }
   const addModelPerformance = (providerID: string, modelID: string, histogram: PerformanceHistogram) => {
@@ -2380,21 +2447,17 @@ export async function buildQuartermasterReport(
     projectItem.sessions.add(record.hostSessionID)
     projectItem.lastObservedAt = Math.max(projectItem.lastObservedAt ?? record.completedAt, record.completedAt)
     projectModel(projectItem, record.providerID, record.modelID, 1, value ?? 0)
-    const targets: Array<[UsageDimension["dimension"], string | null]> = [
-      ["provider", record.providerID],
-      ["model", record.providerID && record.modelID ? `${record.providerID}/${record.modelID}` : null],
-    ]
     const providerKey = record.providerID ?? "\u0000"
     const providerCost = providerApi.get(providerKey) ?? blankApiCostAggregate()
-    const providerFrozen = frozenApiCost(record)
-    if (providerFrozen) addKnownApiCost(providerCost, providerFrozen)
+    if (frozen) addKnownApiCost(providerCost, frozen)
     else providerCost.legacy += 1
     providerApi.set(providerKey, providerCost)
-    for (const [dimension, target] of targets) absorbDimension(place(dimension, target), (total) => absorbRecord(total, record))
+    absorbDimensionRecord(place("provider", record.providerID), record)
+    absorbDimensionRecord(place("model", record.providerID && record.modelID ? `${record.providerID}/${record.modelID}` : null), record)
     const version = reportedVersion(record.providerID, record.modelID, record.servedModel, record.completedAt, timeline)
     const versionRow = placeModelVersion(record.providerID, record.modelID, version.servedModel)
     if (version.assumed) versionRow.assumedVersionRecords += 1
-    absorbDimension(versionRow, (total) => absorbRecord(total, record))
+    absorbDimensionRecord(versionRow, record)
     const timing = record.performance
     if (timing) {
       addModelPerformance(timing.providerID, timing.modelID, timing.histogram)
@@ -2589,7 +2652,7 @@ export async function buildQuartermasterReport(
   } : undefined
   const modelTurnCosts = summarizeModelTurnCosts(turns, query)
   const modelVersionTurnCosts = summarizeModelVersionTurnCosts(turns, query, timeline)
-  for (const item of dimensions.values()) {
+  for (const item of dimensionItems) {
     item.cacheHitRate = hitRate(item)
     // Component costs for a model row, so the page can price each part of the split.
     if (item.dimension === "model" && item.value) {
@@ -2618,7 +2681,7 @@ export async function buildQuartermasterReport(
     b.observedTokens - a.observedTokens || (a.value ?? "").localeCompare(b.value ?? "") ||
     (a.servedModel ?? "\uffff").localeCompare(b.servedModel ?? "\uffff"),
   )
-  const items = [...dimensions.values()].sort((a, b) =>
+  const items = [...dimensionItems].sort((a, b) =>
     a.dimension.localeCompare(b.dimension) || (a.value ?? "").localeCompare(b.value ?? ""),
   )
   const page = items.slice(query.offset, query.offset + query.limit)

@@ -9,6 +9,7 @@ import { parseConfig } from "../src/config.ts"
 import { ModuleCooldowns } from "../src/modules.ts"
 import { adoptProjectQuartermasterOptions, type ConfigurationReader } from "../src/project-options.ts"
 import { QUARTERMASTER_RPC, registerQuartermasterRpc } from "../src/rpc.ts"
+import type { QuotaHistoryResult } from "../src/quota-history.ts"
 import { modelKey, type ModelEligibility } from "../src/select.ts"
 import { TokenBudgetGate } from "../src/telemetry/budget-gate.ts"
 import type { TokenTelemetryRecord } from "../src/telemetry/types.ts"
@@ -2635,4 +2636,49 @@ test("a rejected pin or budget reload is retried by the next refresh", async () 
   } finally {
     await routing?.dispose()
   }
+})
+
+test("closing a quota window reads the ledger itself, not rows held in memory", async () => {
+  const values = new Map<string, unknown>()
+  const storage = {
+    get: async (key: string) => structuredClone(values.get(key)),
+    set: async (key: string, value: unknown) => { values.set(key, structuredClone(value)) },
+    remove: async (key: string) => { values.delete(key) },
+    scan: async ({ prefix, after, limit = 100 }: { prefix: string; after?: string; limit?: number }) => {
+      const keys = [...values.keys()].filter((key) => key.startsWith(prefix) && (!after || key > after)).sort()
+      const page = keys.slice(0, limit)
+      return { entries: page.map((key) => ({ key, value: structuredClone(values.get(key)) })), ...(keys.length > limit ? { next: page.at(-1)! } : {}) }
+    },
+  }
+  const now = Date.now()
+  const observe = (usedPercent: number, at: number) => {
+    const source = {
+      authenticated: true, checkedAt: new Date(at).toISOString(), stale: false, error: null, nextAvailableAt: null,
+      availability: "available", windows: [{ name: "weekly", usedPercent, state: "ok", resetsAt: null }],
+    }
+    return registerAgentRouting({
+      model: { list: async () => ({ data: [] }) }, storage, rpc: () => ({}),
+      agent: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+    } as never, parseConfig({ usageSources: { "provider-a": "codex" } }), normalizeUsageSnapshot({
+      schemaVersion: 1, updatedAt: source.checkedAt, models: { go: {} }, sources: { go: source, codex: source, cursor: source },
+    }, now))
+  }
+  ;(await observe(10, now - 180_000))?.dispose()
+  const open = (await observe(50, now - 120_000))!
+  await open.quotaModelRates("codex", "weekly") // Holds the ledger's rows in memory, without the one below.
+  await open.dispose()
+  // A row with no change marker, as an older plugin writes it.
+  values.set("quartermaster:telemetry:v1:unmarked", {
+    hostContractVersion: "2.0.18", hostEventID: "unmarked", sourceEvent: "session.step.ended", hostSessionID: "session",
+    hostMessageID: "message", hostProjectID: null, parentSessionID: null, hostAgentID: null, providerID: "provider-a",
+    modelID: "primary", variant: null, completedAt: now - 150_000, usageStatus: "reported", partial: false,
+    counts: { input: 10, output: 2, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+  })
+  const closed = (await observe(1, now - 60_000))!
+  try {
+    const history = await closed.quotaHistory({ kind: "windows", sourceID: "codex", windowName: "weekly" }) as QuotaHistoryResult
+    assert.equal(history.windows?.length, 1)
+    const measured = history.windows![0]!.measured!
+    assert.equal(measured.pricedRecords + measured.unpricedRecords, 1)
+  } finally { await closed.dispose() }
 })

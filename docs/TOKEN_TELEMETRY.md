@@ -107,10 +107,11 @@ previous one for that session.
 The host KV upserts each key atomically, but exposes no multi-key transaction,
 compare-and-swap, or cross-instance lock. Distinct host event IDs therefore
 write independent rows, and pruning is not a cross-key atomic snapshot. Plugin
-instances in the same process serialize `ingest()` per host event ID. Separate
-processes do not, and neither do fold, prune or compaction in any instance:
-those remain unguarded, and concurrent updates there are last-write-wins
-without a guaranteed revision ordering.
+instances in the same process serialize `ingest()` per host event ID, and their
+retention passes (fold, prune and compaction) take one process-wide maintenance
+lock, so two of them cannot fold the same rows at once. Separate processes are
+not coordinated at all: fold, prune and compaction there remain unguarded, and
+concurrent updates are last-write-wins without a guaranteed revision ordering.
 The ledger is internal plugin storage; project reports are exposed only through
 the plugin's V2 RPC.
 
@@ -483,17 +484,20 @@ agent names, work-type choices, pins and later config cannot prove the
 historical choice. Error rows without verified
 session-to-project attribution are omitted and `unattributedExcluded` is true;
 error counts are retained observations, not a complete history.
-Budget windows read the project's retained rows (the assignment-warning gate reads only the newest 1,000), not the report's since/until
-filter; observed usage is a lower bound, `complete` is false, and remaining
-tokens are unknown.
+Budget windows read the project's retained rows directly from storage on every
+configured refresh (not from the in-memory raw rows; the assignment-warning gate
+reads only the newest 1,000), not the report's since/until filter, so a write
+that left no change marker is enforced on the next refresh; observed usage is a
+lower bound, `complete` is false, and remaining tokens are unknown.
 
 `generatedAt` describes read time; `latestObservedAt` describes the latest
 matching token event. Live events have no cursor/replay, so freshness does not
-prove completeness. `refresh: true` only rereads the durable local ledgers; it
-does not poll providers, trigger ingestion, or recover missed events. Reports
-do not expose session/message IDs, prompt contents, or raw errors. Session rows
-carry a short hash of the root session id, so repeated observations group
-together without publishing the identifier.
+prove completeness. `refresh: true` bypasses the in-process report memo and
+rebuilds from the durable local ledgers, keeping their in-memory raw rows (see
+below); it does not poll providers, trigger ingestion, or recover missed
+events. Reports do not expose session/message IDs, prompt contents, or raw
+errors. Session rows carry a short hash of the root session id, so repeated
+observations group together without publishing the identifier.
 
 A report RPC caller may send `compact: true` to leave `pluginAttribution`,
 `planAttribution` and `breakdown` out; they are then not computed. The default
@@ -551,6 +555,71 @@ pages; headline accumulation also yields every 1,000 steps. Session joins and
 sorting still retain O(n) rows in memory: this is cooperative paging, not a
 constant-memory streaming report. Existing output pagination and the 500-row
 combination breakdown ceiling are unchanged.
+
+### In-memory raw rows
+
+Scanning and parsing the host ledger is most of a report's cost, so the parsed
+raw rows are kept in memory. A copy belongs to one storage handle, which in the
+host means one plugin instance: everything in the instance shares it. It is
+never shared between handles, because nothing stored can tell two stores apart
+once one has been copied from the other. An ingest, replay or removal by any
+instance in the process marks the row's key, and the next read fetches just the
+marked keys again. A fetched row is whatever storage holds then, so writers that
+finish out of order cannot bring a deleted row back or undo a newer replay.
+Cached records are frozen at every depth.
+
+Other processes over the same storage are noticed through change markers. Each
+process writes `quartermaster:telemetry:change:v1:writer:<day>:<id>` after a row
+write. A read compares the other processes' markers and rescans when one moved.
+A writer that leaves no marker (an older plugin build still running, a process
+that died between its row and its marker, or a failed marker write) is picked up
+within five minutes; a report with `refresh: true` rebuilds its figures but
+keeps the rows, so it does not pick one up sooner. A closing quota window does
+not rely on that: it sums rows read from storage, because the figure is kept.
+Marker upkeep never fails an ingest, and the daily prune removes only markers
+from over a week ago, which no writer touches again. The keys are additive: no
+stored row changes, and older builds ignore them.
+
+A copy costs memory in proportion to the rows (roughly 130 MB per 117,000). At
+most two are held, each dropped after ten minutes without a read. The first read
+after that, or after startup, scans the store once, shared by every caller
+waiting for it. A copy with a read in progress is never dropped. The cache is
+never required: if reading the markers or a marked key fails, if more than 2,000
+keys are marked, or if both slots are busy with other handles, the read is a
+plain scan, as it was without a cache. When the host reloads or disposes a
+plugin instance (it awaits the cleanup the plugin returns), that instance
+releases its own handle's rows; a copy with a read still running goes when the
+read ends, and another instance's copy is never touched. Direct-usage rows,
+lifetime rows and the other ledgers are still read from storage each time.
+
+A due retention pass shares the scan: when a `list` or `snapshot` has a prune
+due (or a fresh read does), the pass runs on the same raw scan that fills the
+copy, and only the rows that survive it are published. A failed pass or scan
+publishes nothing and the error propagates; a plain-scan fallback replays the due
+pass. Ingest's own prune stays separate from the copy. A fill also reads the
+small folded-history keyspaces for the fingerprint below, and a fill whose own
+pass folds rows reads them once more; warm reads add no scan.
+
+An all-time `snapshot` pairs raw rows with folded history by content: the copy
+stores a fingerprint of the validated lifetime and rollup rows taken before its
+scan, and `snapshot` compares the history it reads against it. If history moved
+since (a fold that updated an existing lifetime row counts, and so does one from
+an older build that writes no marker), the copy is dropped and the read retried
+a few times, then fails rather than returning raw and archived totals that
+double count. Process-local writes are serialized by the maintenance lock;
+independent processes are not, so a fold overlapping a scan from another process
+is detected and retried, not made atomic. A pending fold or compaction journal
+is inspected on either side of each sample: this process replays only a journal
+it wrote itself, never a foreign one (an older build's or another process's),
+and a snapshot retries briefly while a journal is pending, then fails rather
+than replay another writer's fold or return mixed totals. If that writer
+crashed, snapshots remain unavailable until a later write recovers the journal.
+
+Configured budget checks (the startup read and the per-record refresh) call a
+fresh `list`: they read the raw rows from storage on every refresh and bypass
+the copy, so a writer that leaves no change marker is still counted. That costs
+one raw scan per budget refresh while budgets are configured, as before the
+in-memory rows; with no budgets there is no extra scan.
 
 ### Offline aggregate snapshot (opt-in)
 
@@ -617,7 +686,9 @@ for the same project, agent, provider, model and variant. `cacheHitRate` is `cac
 any included step left cache unknown, or when there is no cache to divide.
 
 Host-step and direct-call pruning runs on the first read or write after startup,
-then at most once every 24 hours per ledger instance. There is no background
+then at most once every 24 hours per ledger instance. A token-ledger `list`,
+`snapshot` or fresh read shares that pass with the scan it already makes; an
+ingest's prune keeps its own scan. There is no background
 timer; an idle ledger catches up on its next activity. A failed prune is retried
 on the next activity. Rows awaiting the next sweep still count in reports, so
 all-time totals do not temporarily drop; raw detail can remain for up to an

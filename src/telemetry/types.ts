@@ -14,7 +14,7 @@ export interface TokenCounts {
 export interface ApiPriceSnapshot {
   recordedAt: number
   source: "catalog" | "unavailable"
-  prices: CatalogPrice[]
+  prices: readonly CatalogPrice[]
   // claude-agent only: whether the table is the served model's own, or the
   // selected alias's used because the served one was unknown or unpriced.
   basis?: "served-model" | "alias-fallback"
@@ -72,6 +72,11 @@ export interface TokenTelemetryRecord {
   // Frozen live timing, independent of token attribution revised on replay.
   performance?: StepPerformance
 }
+
+export type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T
+
+/** A record from a ledger read: shared between callers and frozen. */
+export type ReadonlyTokenRecord = DeepReadonly<TokenTelemetryRecord>
 
 export type TokenEventContextResolver = (
   eventID: string,

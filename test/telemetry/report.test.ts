@@ -975,3 +975,46 @@ test("an unscoped compaction read applies the per-project cap to every project",
   assert.deepEqual((await ledger.list()).map((record) => record.hostEventID), ["event-1", "event-3", "event-5"])
   assert.equal(values.size, 3)
 })
+
+test("without a compaction, cache writes count as other and only when in range", async () => {
+  const step = (hostEventID: string, hostSessionID: string, completedAt: number, cacheWrite: number): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", hostEventID, sourceEvent: "session.step.ended",
+    hostSessionID, hostMessageID: `message-${hostEventID}`, hostProjectID: "project-a",
+    parentSessionID: null, hostAgentID: null, providerID: "provider-a", modelID: "model-a", variant: null,
+    completedAt, counts: { input: 10, output: 1, reasoning: 0, cacheRead: 0, cacheWrite },
+    usageStatus: "reported", partial: false,
+  })
+  const records = [
+    step("early", "session-a", 100, 5),
+    step("late", "session-a", 300, 40),
+    step("outside", "session-b", 100, 70), // Its only write is before the range.
+    step("inside", "session-b", 300, 6),
+    step("zero", "session-c", 200, 0),
+  ]
+  const build = (query: { limit: number; offset: number; since?: number }) => buildQuartermasterReport({
+    projectID: "project-a",
+    tokenLedger: { list: async () => records, listRollups: async () => [] },
+    errorLedger: { list: async () => [] },
+    attributionLedger: { list: async () => [] },
+    // A compaction that names no session cannot split any write.
+    compactionLedger: { list: async () => [{
+      hostEventID: "compact-null", projectID: "project-a", sessionKey: null, sourceEvent: "session.compaction.ended", reason: "auto",
+      providerID: null, modelID: null, variant: null, completedAt: 150, counts: null, usageStatus: "missing", partial: false,
+    }] },
+    budgets: [], tokenRates: [], now: () => 500,
+  }, query, false)
+  const split = (page: Awaited<ReturnType<typeof build>>, id: string) => {
+    const row = page.sessions.items.find((item) => item.sessionKey === sessionKey(id))!
+    return [row.cacheWriteAfterCompaction, row.cacheWriteOther]
+  }
+
+  const all = await build({ limit: 10, offset: 0 })
+  assert.deepEqual(split(all, "session-a"), [0, 45])
+  assert.deepEqual(split(all, "session-b"), [0, 76])
+  assert.deepEqual(split(all, "session-c"), [0, 0])
+
+  const ranged = await build({ since: 200, limit: 10, offset: 0 })
+  assert.deepEqual(split(ranged, "session-a"), [0, 40])
+  assert.deepEqual(split(ranged, "session-b"), [0, 6])
+  assert.deepEqual(split(ranged, "session-c"), [0, 0])
+})

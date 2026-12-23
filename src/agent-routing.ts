@@ -225,7 +225,7 @@ export async function registerAgentRouting(
     return { ...measureSpend(records, sourceID, config, prices, windowName), since, through }
   }
   const history = new QuotaHistory(ctx.storage, undefined, measuredBetween,
-    (from, through) => measuredLedger.recordsBetween(from, through),
+    (from, through, settling) => measuredLedger.recordsBetween(from, through, { fresh: settling === true }),
     // Adopting project options rewrites `config` in place, so its pricing
     // settings are part of what a cached measurement was computed from.
     { measurementKey: () => JSON.stringify([rawLedgerRevision(), config.usageSources, config.quotaExemptModels, config.tokenRates]) })

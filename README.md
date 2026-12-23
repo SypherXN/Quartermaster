@@ -421,7 +421,7 @@ RPC responses carry `apiVersion: 1`; selection returns the model reference and s
 
 Direct-call modules use the same subpath. `requestModuleSelection` and `reportModuleCooldown` recommend and remember cooldowns; they do not call a provider or decide allow or deny. See the [module contract](docs/PLUGIN_INTEGRATION.md#direct-call-module-profiles).
 
-`requestReport` reads bounded usage, budget, and observed retry-error summaries for the plugin's active project context. It never accepts caller-supplied ownership; requesting another project returns `unsupported` because this plugin API exposes no caller identity/authorization mechanism. Reports label unknown attribution and incomplete live-event coverage, and `refresh` only rereads the durable ledgers—it does not poll providers or replay events. See [telemetry reporting limits](docs/TOKEN_TELEMETRY.md).
+`requestReport` reads bounded usage, budget, and observed retry-error summaries for the plugin's active project context. It never accepts caller-supplied ownership; requesting another project returns `unsupported` because this plugin API exposes no caller identity/authorization mechanism. Reports label unknown attribution and incomplete live-event coverage. `refresh` bypasses report reuse but can reuse cached token rows; it does not poll providers or replay events. See [telemetry reporting limits](docs/TOKEN_TELEMETRY.md).
 
 ### Quota observation archive
 

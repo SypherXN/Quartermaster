@@ -292,9 +292,10 @@ export type QuotaMeasuredBetween = (
   since: number,
   through: number,
   /**
-   * One scan shared by every window in the same read, covering a superset of
-   * `(since, through]`. When given, no scan runs here; keep only rows after
-   * `since`. Only rows from the caller's own `QuotaRecordScan` arrive here.
+   * Rows covering a superset of `(since, through]`: one scan shared by every
+   * window in a read, or the settling scan at a close. When given, no scan runs
+   * here; keep only rows after `since`. Only rows from the caller's own
+   * `QuotaRecordScan` arrive here.
    */
   scanned?: readonly TokenTelemetryRecord[],
   /** The window being measured, so a multi-family source counts only its family. */
@@ -304,9 +305,11 @@ export type QuotaMeasuredBetween = (
 /**
  * Raw ledger rows in `(from, through]`, read-only. Supplied by the caller
  * because only it holds the store. One status read scans once and slices the
- * result per window instead of scanning once per window.
+ * result per window instead of scanning once per window. `settling` marks a
+ * read whose result is saved for good, which must come from storage itself
+ * rather than from rows held in memory.
  */
-export type QuotaRecordScan = (from: number, through: number) => Promise<readonly TokenTelemetryRecord[]>
+export type QuotaRecordScan = (from: number, through: number, settling?: boolean) => Promise<readonly TokenTelemetryRecord[]>
 
 export type QuotaHistoryQueryResult = QuotaHistoryResult | { status: "unavailable"; reason: "storage-unavailable" }
 
@@ -1478,8 +1481,10 @@ export class QuotaHistory {
     let measured: QuotaHistoryMeasured | undefined
     if (this.measuredBetween !== undefined) {
       try {
+        // This figure is kept for good, so ask the scan to read the store itself.
+        const rows = await this.recordScan?.(head.instanceAnchorAt, head.lastObservedAt, true)
         measured = asMeasured(
-          await this.measuredBetween(head.sourceID, head.instanceAnchorAt, head.lastObservedAt, undefined, head.windowName),
+          await this.measuredBetween(head.sourceID, head.instanceAnchorAt, head.lastObservedAt, rows, head.windowName),
           head.lastObservedAt,
         )
       } catch {

@@ -719,6 +719,9 @@ export async function registerQuartermasterRpc(
         return moved > 0 && moved <= newer.at - older.at + REPORT_MEMO_SINCE_SLACK_MS
       }
       const request = { since: query.since, at: now }
+      // A refresh rebuilds the report but keeps the in-memory raw rows: writes in
+      // this process mark their key, and a write from another process moves its
+      // marker, so the rebuild still sees both. A write with no marker can lag.
       const reused = input.refresh === true ? undefined : reportMemos.find((entry) =>
         entry.key === memoKey && live(entry, now, revision) && sameRange(entry, request))
       const report = reused?.report ?? await buildQuartermasterReport({

@@ -9,6 +9,8 @@ import { QUARTERMASTER_RPC, REPORT_MEMO_TTL_MS, registerQuartermasterRpc, reques
 import { ModuleCooldowns } from "../src/modules.ts"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 import { TokenLedger } from "../src/telemetry/ledger.ts"
+import { RAW_CACHE_MAX_AGE_MS } from "../src/telemetry/raw-cache.ts"
+import type { TokenTelemetryRecord } from "../src/telemetry/types.ts"
 
 const config = parseConfig({ plans: { p: ["provider-a/primary"] }, agents: { reviewer: "p" }, workTypes: { review: "p" }, usageSources: { "provider-a": "codex" } })
 const model = { providerID: "provider-a", modelID: "primary", variant: "thinking" }
@@ -287,6 +289,61 @@ test("report memoises a poll with no new telemetry and rebuilds after an ingest"
   const refreshed = await client.report({ refresh: true })
   assert.notEqual(refreshed, rebuilt, "an explicit refresh bypasses the memo")
   assert.equal(refreshed.refresh, "reread")
+})
+
+test("a forced report rebuild sees marked writes without scanning the raw ledger again", async () => {
+  const RAW = "quartermaster:telemetry:v1:"
+  const values = new Map<string, unknown>()
+  let rawScans = 0
+  let now = 1_900_000_000_000
+  const storage = {
+    get: async (key: string) => structuredClone(values.get(key)),
+    set: async (key: string, value: unknown) => { values.set(key, structuredClone(value)) },
+    remove: async (key: string) => { values.delete(key) },
+    scan: async ({ prefix, after, limit = 100 }: { prefix: string; after?: string; limit?: number }) => {
+      if (prefix === RAW && after === undefined) rawScans++
+      const keys = [...values.keys()].filter((key) => key.startsWith(prefix) && (!after || key > after)).sort()
+      const page = keys.slice(0, limit)
+      return { entries: page.map((key) => ({ key, value: structuredClone(values.get(key)) })), ...(keys.length > limit ? { next: page.at(-1)! } : {}) }
+    },
+  }
+  const record = (id: string, completedAt: number): TokenTelemetryRecord => ({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended", hostEventID: id, hostMessageID: `message-${id}`,
+    hostSessionID: "session", hostProjectID: "project-x", parentSessionID: null, hostAgentID: null,
+    providerID: "p", modelID: "m", variant: null, completedAt,
+    counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, usageStatus: "reported", partial: false, hostCostUSD: null,
+  })
+  const ledger = new TokenLedger(storage as never, { now: () => now })
+  await ledger.ingest(record("one", now))
+  const testContext = context(undefined, {
+    projectID: "project-a", tokenLedger: ledger,
+    errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
+    budgets: [], tokenRates: undefined, now: () => now,
+  })
+  await testContext.register()
+  const client = testContext.client()
+  const count = (report: Record<string, unknown>) => (report.totals as { records: number }).records
+
+  const first = await client.report({})
+  assert.equal(count(first), 1)
+  assert.equal(await client.report({}), first, "the memo still answers a plain poll")
+  const scans = rawScans
+
+  await ledger.ingest(record("two", now + 1))
+  const forced = await client.report({ refresh: true })
+  assert.notEqual(forced, first, "refresh bypasses the memo and rebuilds")
+  assert.equal(count(forced), 2, "the rebuilt report has a marked write")
+  assert.equal(rawScans, scans, "no full raw scan: the marked key alone was fetched")
+  assert.equal(await client.report({}), forced, "the rebuilt report replaced the memo")
+
+  // An unmarked write (old build, failed marker write) waits for the age limit;
+  // the closing-quota fresh read, not this path, is what makes a saved figure exact.
+  values.set(`${RAW}three`, record("three", now + 2))
+  assert.equal(count(await client.report({ refresh: true })), 2, "an unmarked write can lag a refresh")
+  assert.equal(rawScans, scans, "refresh alone never forces a raw scan")
+  now += RAW_CACHE_MAX_AGE_MS
+  assert.equal(count(await client.report({ refresh: true })), 3, "the age limit picks it up")
+  assert.equal(rawScans, scans + 1)
 })
 
 test("report memo invalidates on a turn ledger revision; prunes remove matching turns", async () => {
@@ -763,6 +820,49 @@ test("a compact report omits only the dashboard-stripped sections and is memoise
   await assert.rejects(client.report({ compact: "yes" }), (error: Error & { code?: string }) => error.code === "invalid_input")
 })
 
+test("a write or delete that commits but reports failure still rebuilds a warmed report", async () => {
+  const rows = new Map<string, unknown>()
+  let lose: "set" | "remove" | undefined
+  const reply = (op: "set" | "remove", key: string) => {
+    if (lose === op && key.startsWith("quartermaster:telemetry:v1:")) throw new Error("lost reply")
+  }
+  const storage = {
+    get: async (key: string) => structuredClone(rows.get(key)),
+    set: async (key: string, value: unknown) => { rows.set(key, structuredClone(value)); reply("set", key) },
+    remove: async (key: string) => { rows.delete(key); reply("remove", key) },
+    scan: async ({ prefix }: { prefix: string }) => ({
+      entries: [...rows].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value: structuredClone(value) })),
+    }),
+  }
+  const tokenLedger = new TokenLedger(storage as never)
+  const ingest = (id: string) => tokenLedger.ingest({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended",
+    hostEventID: id, hostMessageID: id, hostSessionID: "s", hostProjectID: "project-x",
+    parentSessionID: null, hostAgentID: null, providerID: "p", modelID: "m", variant: null,
+    completedAt: Date.now(), counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    usageStatus: "reported", partial: false, hostCostUSD: null,
+  })
+  await ingest("one")
+  const testContext = context(undefined, {
+    projectID: "project-a", tokenLedger,
+    errorLedger: { list: async () => [] }, attributionLedger: { list: async () => [] },
+    budgets: [], tokenRates: undefined, now: () => 123,
+  })
+  await testContext.register()
+  const client = testContext.client()
+  const records = (report: Record<string, unknown>) => (report.totals as { records: number }).records
+  const first = await client.report({})
+  assert.equal(await client.report({}), first)
+
+  lose = "set"
+  await assert.rejects(ingest("two"), /lost reply/)
+  const second = await client.report({})
+  assert.equal(records(second), 2)
+
+  lose = "remove"
+  await assert.rejects(client.pruneProject({ confirm: "delete-project", projectID: "project-x" }), /lost reply/)
+  assert.equal(records(await client.report({})), 1)
+})
 test("a delete that fails partway still invalidates the report memo", async () => {
   const rows = new Map<string, unknown>()
   let failAfter = Infinity

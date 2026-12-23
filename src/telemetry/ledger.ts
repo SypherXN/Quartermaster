@@ -1,12 +1,14 @@
+import { createHash, randomUUID } from "node:crypto"
 import { setImmediate as yieldToHost } from "node:timers/promises"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
 import type { Schema } from "effect"
-import type { TokenTelemetryRecord, ApiPriceSnapshot, FrozenApiCost } from "./types.ts"
+import type { TokenTelemetryRecord, ReadonlyTokenRecord, ApiPriceSnapshot, FrozenApiCost } from "./types.ts"
 import type { CatalogPrice } from "./prices.ts"
 import { frozenApiCost } from "./costs.ts"
 import { asServedModel } from "./served-model.ts"
 import { addPerformance, asPerformanceHistogram, type PerformanceHistogram } from "./performance.ts"
 import { exclusive } from "./lock.ts"
+import { compareRawRecords, dropRawRows, markRawChanged, markRawMaintenanceFailure, moveRawMarker, pruneRawMarkers, withRawRows, type RawScan, type RawSource } from "./raw-cache.ts"
 
 const PREFIX = "quartermaster:telemetry:v1:"
 // Read-only: daily rollups written before lifetime rows existed.
@@ -21,6 +23,30 @@ export const TOKEN_LEDGER_RETENTION_MS = 90 * DAY_MS
 export const TOKEN_LEDGER_MAX_TOMBSTONES = 50_000
 export const TOKEN_LEDGER_MAX_LIFETIME_SESSIONS = 2_000
 const PAGE_SIZE = 1_000
+// One retention pass at a time across ledgers in this process, so two folds
+// cannot overlap on the same rows. Independent processes are not coordinated.
+const MAINTENANCE_LOCK = "token-ledger:maintenance"
+// Bounded attempts when the folded history moves under one snapshot read.
+const SNAPSHOT_ATTEMPTS = 3
+// Written into journals this process creates. A journal without our owner was
+// written by another process (or an older build) and is never replayed here.
+const JOURNAL_OWNER_KEY = Symbol.for("quartermaster.token-fold-owner")
+const ownerState = globalThis as { [JOURNAL_OWNER_KEY]?: string }
+const JOURNAL_OWNER = ownerState[JOURNAL_OWNER_KEY] ??= randomUUID()
+// Journals this process is applying right now (always under the maintenance
+// lock). Recovery elsewhere in the process leaves them to that apply instead of
+// queueing on the lock it holds, which could invert against a storage callback.
+const JOURNAL_APPLYING_KEY = Symbol.for("quartermaster.token-fold-applying")
+const applyingState = globalThis as { [JOURNAL_APPLYING_KEY]?: number }
+const journalApplying = (): boolean => (applyingState[JOURNAL_APPLYING_KEY] ?? 0) > 0
+async function whileApplying<T>(operation: () => Promise<T>): Promise<T> {
+  applyingState[JOURNAL_APPLYING_KEY] = (applyingState[JOURNAL_APPLYING_KEY] ?? 0) + 1
+  try {
+    return await operation()
+  } finally {
+    applyingState[JOURNAL_APPLYING_KEY] = (applyingState[JOURNAL_APPLYING_KEY] ?? 1) - 1
+  }
+}
 
 // One agent, provider, model, and variant inside a day's pruned rows. Plugin
 // identity is not on the step, so it is not here. Sum the cache fields for a
@@ -115,7 +141,7 @@ export function asApiPrice(value: unknown): ApiPriceSnapshot | undefined {
   if (!countable(recordedAt) || (source !== "catalog" && source !== "unavailable") ||
     !Array.isArray(rawPrices) || rawPrices.length > 32 ||
     (source === "unavailable" && rawPrices.length > 0)) return undefined
-  const prices: ApiPriceSnapshot["prices"] = []
+  const prices: CatalogPrice[] = []
   for (const row of rawPrices) {
     if (typeof row !== "object" || row === null) return undefined
     const item = row as unknown as Record<string, unknown>
@@ -498,6 +524,18 @@ async function scanAll(storage: StorageDomain, prefix: string = PREFIX) {
   }
 }
 
+/** Index of the first row completed after `at`; rows are in completion order. */
+function firstAfter(rows: readonly TokenTelemetryRecord[], at: number): number {
+  let low = 0
+  let high = rows.length
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (rows[middle]!.completedAt <= at) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
 const tombstoneKey = (hostEventID: string) => `${TOMBSTONE_PREFIX}${encodeURIComponent(hostEventID)}`
 
 function asTombstone(value: unknown): { version: 1; foldedAt?: number } | undefined {
@@ -564,6 +602,7 @@ function mergeLifetimeRow(target: TokenLifetime, source: TokenLifetime): void {
 
 interface CompactJournal {
   version: 1
+  owner?: string
   targets: Array<{ key: string; row: TokenLifetime }>
   removeKeys: string[]
 }
@@ -573,6 +612,8 @@ function asCompactJournal(value: unknown): CompactJournal | undefined {
   const journal = value as Partial<CompactJournal>
   if (journal.version !== 1 || !Array.isArray(journal.targets) || !Array.isArray(journal.removeKeys) ||
     journal.targets.length === 0 || journal.removeKeys.length === 0) return undefined
+  const owner = journal.owner
+  if (owner !== undefined && typeof owner !== "string") return undefined
   const targets: CompactJournal["targets"] = []
   const targetKeys = new Set<string>()
   for (const target of journal.targets) {
@@ -588,11 +629,12 @@ function asCompactJournal(value: unknown): CompactJournal | undefined {
     if (typeof key !== "string" || !key.startsWith(LIFETIME_PREFIX) || targetKeys.has(key) || removeKeys.has(key)) return undefined
     removeKeys.add(key)
   }
-  return { version: 1, targets, removeKeys: [...removeKeys] }
+  return { version: 1, ...(owner === undefined ? {} : { owner }), targets, removeKeys: [...removeKeys] }
 }
 
 interface FoldJournal {
   version: 1
+  owner?: string
   targets: Array<{ key: string; row: TokenLifetime }>
   rawKeys: string[]
   tombstones: string[]
@@ -606,6 +648,8 @@ function asJournal(value: unknown): FoldJournal | undefined {
     journal.tombstones.length > FOLD_BATCH || journal.targets.length === 0 ||
     journal.targets.length > FOLD_BATCH || journal.rawKeys.length === 0 ||
     journal.rawKeys.length !== journal.tombstones.length) return undefined
+  const owner = journal.owner
+  if (owner !== undefined && typeof owner !== "string") return undefined
   const targets: FoldJournal["targets"] = []
   const targetKeys = new Set<string>()
   for (const target of journal.targets) {
@@ -629,7 +673,7 @@ function asJournal(value: unknown): FoldJournal | undefined {
     ids.add(id)
     rawKeys.add(rawKey)
   }
-  return { version: 1, targets, rawKeys: [...rawKeys], tombstones: [...ids] }
+  return { version: 1, ...(owner === undefined ? {} : { owner }), targets, rawKeys: [...rawKeys], tombstones: [...ids] }
 }
 
 // Raw rows change through any instance on a shared store, so the count lives on
@@ -644,6 +688,26 @@ export function rawLedgerRevision(): number {
 
 function rawRowsChanged(): void {
   processState[RAW_REVISION] = rawLedgerRevision() + 1
+}
+
+interface RawEntries {
+  rows: Map<string, TokenTelemetryRecord>
+  invalid: string[]
+}
+
+// Folded-history fingerprint: every validated lifetime and rollup row by
+// content, so an update to an existing row changes it as surely as a new key.
+// Order is independent of the scan order.
+function historyDigest(rollups: readonly TokenRollup[], lifetime: readonly TokenLifetime[]): string {
+  const hash = createHash("sha256")
+  const add = (tag: string, rows: readonly unknown[]) => {
+    const lines = rows.map((row) => JSON.stringify(row)).sort()
+    hash.update(`${tag}:${lines.length}\n`)
+    for (const line of lines) hash.update(line).update("\n")
+  }
+  add("rollup", rollups)
+  add("lifetime", lifetime)
+  return hash.digest("hex")
 }
 
 export class TokenLedger {
@@ -740,15 +804,17 @@ export class TokenLedger {
           performance = record.performance
         }
         const { apiPrice: _incoming, performance: _timing, servedModel: _served, ...plain } = record
-        await this.storage.set(key, {
-          ...plain,
-          ...identity,
-          ...(servedModel === undefined ? {} : { servedModel }),
-          ...(apiPrice === undefined ? {} : { apiPrice }),
-          ...(performance === undefined ? {} : { performance }),
-        } as unknown as Schema.Json)
-        this.written += 1
-        rawRowsChanged()
+        try {
+          await this.storage.set(key, {
+            ...plain,
+            ...identity,
+            ...(servedModel === undefined ? {} : { servedModel }),
+            ...(apiPrice === undefined ? {} : { apiPrice }),
+            ...(performance === undefined ? {} : { performance }),
+          } as unknown as Schema.Json)
+        } finally {
+          await this.rawRowTouched(key)
+        }
         stored = true
       })
       if (!stored) return
@@ -765,10 +831,17 @@ export class TokenLedger {
     })
   }
 
-  async list(query: TokenLedgerQuery = {}): Promise<TokenTelemetryRecord[]> {
+  /**
+   * Raw records, newest `limit`, optionally for one project. `fresh` reads the
+   * store directly without using or filling the in-memory rows: configured
+   * budget checks use it, so a write with no change marker is seen at once.
+   * Recovery and a due retention pass still run, and share the fresh scan.
+   */
+  async list(query: TokenLedgerQuery = {}, options: { fresh?: boolean } = {}): Promise<ReadonlyTokenRecord[]> {
     const limit = Math.max(1, Math.floor(query.limit ?? Infinity))
     return this.serialize(async () => {
-      await this.pruneLocked()
+      await this.recoverOwnJournals()
+      if (options.fresh) return this.readFreshRaw(query, limit)
       return this.readRaw(query, limit)
     })
   }
@@ -776,27 +849,37 @@ export class TokenLedger {
   /**
    * Raw records whose `completedAt` falls in `(from, through]`. Read-only: no
    * prune, no fold recovery, no writes, so a quota close can measure a window
-   * without mutating the ledger. Keys are host event ids, not timestamps, so a
-   * range read is one full store scan. Window closes and rate analysis run one
-   * each; open-window measurements cache theirs until `rawLedgerRevision` moves.
+   * without mutating the ledger. Keys are host event ids, not timestamps, so
+   * the rows come from the in-memory copy (see raw-cache.ts), and those records
+   * are frozen. `fresh` scans the store instead, for a figure that is saved for
+   * good: the copy can briefly miss a write that left no change marker.
    */
-  async recordsBetween(from: number, through: number): Promise<TokenTelemetryRecord[]> {
+  async recordsBetween(from: number, through: number, options: { fresh?: boolean } = {}): Promise<ReadonlyTokenRecord[]> {
     if (!Number.isFinite(from) || !Number.isFinite(through) || through < from) return []
-    return this.serialize(async () => {
-      const entries = await scanAll(this.storage)
-      return entries
-        .map((entry) => ({ entry, record: asRecord(entry.value) }))
-        .filter(({ entry, record }) => record !== undefined && entry.key === keyFor(record.hostEventID))
-        .map(({ record }) => record!)
-        .filter((record) => record.completedAt > from && record.completedAt <= through)
-        .sort((left, right) => left.completedAt - right.completedAt || left.hostEventID.localeCompare(right.hostEventID))
-    })
+    const between = (rows: readonly TokenTelemetryRecord[]) => rows.slice(firstAfter(rows, from), firstAfter(rows, through))
+    return this.serialize(async () => options.fresh
+      ? between([...(await this.scanRawEntries()).rows.values()].sort(compareRawRecords))
+      : this.withRows((rows) => between(rows)))
+  }
+
+  /** Forget the in-memory raw rows, so the next read scans the store again. */
+  reload(): Promise<void> {
+    return this.release()
+  }
+
+  /**
+   * Drop the in-memory raw rows when this plugin instance is disposed. Only
+   * this instance's storage handle is affected: another instance's copy stays,
+   * and a read still running detaches its copy as soon as it finishes.
+   */
+  release(): Promise<void> {
+    return this.serialize(async () => dropRawRows(this.storage))
   }
 
   // Legacy daily rollups, written before lifetime rows existed. Never written now.
   async listRollups(query: TokenLedgerQuery = {}): Promise<TokenRollup[]> {
     return this.serialize(async () => {
-      await this.recoverLocked()
+      await this.recoverOwnJournals()
       return this.readRollups(query)
     })
   }
@@ -804,20 +887,67 @@ export class TokenLedger {
   // Serialized so a fold that a concurrent list triggered is already on disk.
   async listLifetime(query: TokenLedgerQuery = {}): Promise<TokenLifetime[]> {
     return this.serialize(async () => {
+      await this.recoverOwnJournals()
       await this.pruneLocked()
       return this.readLifetime(query)
     })
   }
 
-  /** One consistent raw/rollup/lifetime snapshot after recovery and pruning. */
+  /**
+   * One consistent raw/rollup/lifetime snapshot after recovery and a due
+   * retention pass. Raw rows and folded history are paired by a content
+   * fingerprint taken before the raw scan: if the history has moved since
+   * (for example an older build folded rows into lifetime without a change
+   * marker), the cache copy may hold rows already counted as archived, so it
+   * is dropped and the read retried a bounded number of times before failing
+   * instead of returning mixed totals.
+   */
   async snapshot(query: TokenLedgerQuery = {}) {
     const limit = Math.max(1, Math.floor(query.limit ?? Infinity))
     return this.serialize(async () => {
-      await this.pruneLocked()
-      return {
-        records: await this.readRaw(query, limit),
-        rollups: await this.readRollups(query),
-        lifetime: await this.readLifetime(query),
+      const inScope = (projectID: string | null) => query.projectID === undefined || projectID === (query.projectID ?? null)
+      for (let attempt = 1; ; attempt++) {
+        // Replay only journals this process left; a foreign pending journal (an
+        // older build's or another process's) is never replayed from a read.
+        const pending = await this.recoverOwnJournals() || await this.journalPending()
+        if (pending) {
+          dropRawRows(this.storage)
+          if (attempt >= SNAPSHOT_ATTEMPTS) throw new Error("Token fold is in progress; snapshot unavailable")
+          await yieldToHost()
+          continue
+        }
+        const { records, history } = await this.readRawWithHistory(query, limit)
+        if (history === undefined) {
+          // The copy's fill saw a fold around its samples: it is not a pairing.
+          dropRawRows(this.storage)
+          if (attempt >= SNAPSHOT_ATTEMPTS) throw new Error("Token history changed while reading the snapshot")
+          await yieldToHost()
+          continue
+        }
+        // Sample history under the maintenance lock so a local fold cannot
+        // overlap it, and check either side for a foreign pending journal.
+        const sample = await exclusive(MAINTENANCE_LOCK, async () => {
+          const before = await this.journalPending()
+          const scanned = await this.scanHistory()
+          const after = await this.journalPending()
+          return { scanned, clean: !before && !after }
+        })
+        if (!sample.clean) {
+          dropRawRows(this.storage)
+          if (attempt >= SNAPSHOT_ATTEMPTS) throw new Error("Token fold is in progress; snapshot unavailable")
+          await yieldToHost()
+          continue
+        }
+        if (sample.scanned.digest === history) {
+          return {
+            records,
+            rollups: sample.scanned.rollups.filter((row) => inScope(row.projectID)),
+            lifetime: sample.scanned.lifetime.filter((row) => inScope(row.projectID)),
+          }
+        }
+        dropRawRows(this.storage)
+        if (attempt >= SNAPSHOT_ATTEMPTS) throw new Error("Token history changed while reading the snapshot")
+        await yieldToHost()
       }
     })
   }
@@ -944,10 +1074,25 @@ export class TokenLedger {
 
   // Revisions move as each delete commits, so a pass that fails partway still
   // invalidates what was derived from the rows it did remove.
-  private async remove(key: string): Promise<void> {
-    await this.storage.remove(key)
+  private async remove(key: string, fill?: symbol): Promise<void> {
+    try {
+      await this.storage.remove(key)
+    } finally {
+      if (key.startsWith(PREFIX)) await this.rawRowTouched(key, fill)
+      else this.written += 1
+    }
+  }
+
+  // A failed call may still have committed, so this runs either way: only a
+  // fresh fetch can say what the key holds now, and nothing derived before it
+  // may pass for current. `fill` is the filling copy's token: a retention pass
+  // that runs inside that fill leaves its own removed keys out of the marks.
+  private async rawRowTouched(key: string, fill?: symbol): Promise<void> {
+    // All before any await, so a sibling delete that fails cannot hide this one.
+    markRawChanged(key, fill)
     this.written += 1
-    if (key.startsWith(PREFIX)) rawRowsChanged()
+    rawRowsChanged()
+    await moveRawMarker(this.storage, this.now())
   }
 
   private serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -978,29 +1123,71 @@ export class TokenLedger {
     }
   }
 
+  private async journalPending(): Promise<boolean> {
+    return (await this.storage.get(FOLD_JOURNAL_KEY)) !== undefined ||
+      (await this.storage.get(COMPACT_JOURNAL_KEY)) !== undefined
+  }
+
   /**
-   * Finish a journaled fold before any mutation or read. Targets are absolute
-   * lifetime replacements, so replaying the journal is idempotent.
+   * Apply pending journals while holding the maintenance lock. With `ownOnly`,
+   * a journal written by another process (a different owner, or an older build
+   * that wrote none) is left untouched and reported: this process cannot know
+   * whether that writer is still applying it, and replaying it would make us a
+   * second writer on the same journal. Returns true when such a journal remains.
+   */
+  private async recoverJournalsLocked(ownOnly: boolean): Promise<boolean> {
+    for (;;) {
+      let applied = false
+      const value = await this.storage.get(FOLD_JOURNAL_KEY)
+      if (value !== undefined) {
+        const journal = asJournal(value)
+        if (!journal) throw new Error("Malformed token fold journal")
+        if (ownOnly && journal.owner !== JOURNAL_OWNER) return true
+        await whileApplying(() => this.applyJournal(journal))
+        applied = true
+      }
+      const compactValue = await this.storage.get(COMPACT_JOURNAL_KEY)
+      if (compactValue !== undefined) {
+        const compact = asCompactJournal(compactValue)
+        if (!compact) throw new Error("Malformed token compact journal")
+        if (ownOnly && compact.owner !== JOURNAL_OWNER) return true
+        await whileApplying(() => this.applyCompactJournal(compact))
+        applied = true
+      }
+      if (!applied) return false
+    }
+  }
+
+  /**
+   * Replay a journal this process left behind. An apply that is under way
+   * locally is left to finish (reported as pending) rather than awaited: the
+   * maintenance lock it holds may be waiting on this caller. Foreign journals
+   * are only reported. Reads use this instead of `recoverLocked`.
+   */
+  private async recoverOwnJournals(): Promise<boolean> {
+    if (!(await this.journalPending())) return false
+    if (journalApplying()) return true
+    return exclusive(MAINTENANCE_LOCK, () => this.recoverJournalsLocked(true))
+  }
+
+  /**
+   * Finish a journaled fold before any mutation or write. Targets are absolute
+   * lifetime replacements, so replaying the journal is idempotent. Runs under
+   * the maintenance lock so no local apply can overlap it; a local apply that
+   * is already under way is left to finish.
    *
    * ponytail: single active writer per storage domain, like the rest of the
    * ledger. A multi-process host needs a CAS/lease on the journal.
    */
   private async recoverLocked(): Promise<void> {
-    const value = await this.storage.get(FOLD_JOURNAL_KEY)
-    if (value !== undefined) {
-      const journal = asJournal(value)
-      if (!journal) throw new Error("Malformed token fold journal")
-      await this.applyJournal(journal)
-    }
-    const compactValue = await this.storage.get(COMPACT_JOURNAL_KEY)
-    if (compactValue !== undefined) {
-      const compact = asCompactJournal(compactValue)
-      if (!compact) throw new Error("Malformed token compact journal")
-      await this.applyCompactJournal(compact)
-    }
+    if (!(await this.journalPending())) return
+    if (journalApplying()) return
+    await exclusive(MAINTENANCE_LOCK, async () => {
+      await this.recoverJournalsLocked(false)
+    })
   }
 
-  private async applyJournal(journal: FoldJournal): Promise<void> {
+  private async applyJournal(journal: FoldJournal, fill?: symbol): Promise<void> {
     for (const target of journal.targets) {
       await this.storage.set(target.key, target.row as unknown as Schema.Json)
     }
@@ -1008,7 +1195,7 @@ export class TokenLedger {
     for (const id of journal.tombstones) {
       await this.storage.set(tombstoneKey(id), { version: 1, foldedAt } as unknown as Schema.Json)
     }
-    for (const key of journal.rawKeys) await this.remove(key)
+    for (const key of journal.rawKeys) await this.remove(key, fill)
     await this.storage.remove(FOLD_JOURNAL_KEY)
     // A fold rewrites raw rows into lifetime rows, so any derived view is stale.
     this.written += 1
@@ -1023,15 +1210,129 @@ export class TokenLedger {
     this.written += 1
   }
 
-  private async readRaw(query: TokenLedgerQuery = {}, limit = Infinity): Promise<TokenTelemetryRecord[]> {
-    const entries = await scanAll(this.storage)
-    return entries
-      .map((entry) => ({ entry, record: asRecord(entry.value) }))
-      .filter(({ entry, record }) => record !== undefined && entry.key === keyFor(record.hostEventID))
-      .map(({ record }) => record!)
-      .filter((record) => query.projectID === undefined || record.hostProjectID === (query.projectID ?? null))
-      .sort((a, b) => a.completedAt - b.completedAt || a.hostEventID.localeCompare(b.hostEventID))
+  // One full raw scan: valid rows by key, and the keys that are not valid rows.
+  private async scanRawEntries(): Promise<RawEntries> {
+    const rows = new Map<string, TokenTelemetryRecord>()
+    const invalid: string[] = []
+    for (const { key, value } of await scanAll(this.storage)) {
+      const record = asRecord(value)
+      if (record && key === keyFor(record.hostEventID)) rows.set(key, record)
+      else invalid.push(key)
+    }
+    return { rows, invalid }
+  }
+
+  /**
+   * Folded-history snapshot: validated rollup and lifetime rows with their
+   * content fingerprint, unfiltered (shared by `snapshot` and fill pairing).
+   */
+  private async scanHistory(): Promise<{ rollups: TokenRollup[]; lifetime: TokenLifetime[]; digest: string }> {
+    const rollups = await this.readRollups()
+    const lifetime = await this.readLifetime()
+    return { rollups, lifetime, digest: historyDigest(rollups, lifetime) }
+  }
+
+  private async historyFingerprint(): Promise<string> {
+    return (await this.scanHistory()).digest
+  }
+
+  // A read's scan with the folded-history fingerprint taken before it. A
+  // pending journal on either side of a sample (ours left behind is replayed
+  // first; a foreign one is never replayed or overlapped) makes the pair
+  // unusable: `history` is undefined. When the read includes retention and the
+  // pass is due, scan, pass and fingerprint run under the process maintenance
+  // lock so no local fold can overlap them; its removals do not mark `token`'s
+  // copy. Maintenance errors are tagged so the cache never mistakes them for a
+  // miss or swallows them. Read-only sampling keeps no lock, so unrelated
+  // stores still scan concurrently.
+  private async scanForRead(maintain: boolean, token?: symbol): Promise<RawScan> {
+    const sample = async (skip: symbol | undefined, prune: boolean): Promise<RawScan> => {
+      let history: string | undefined = await this.historyFingerprint()
+      let clean = !(await this.journalPending())
+      const entries = await this.scanRawEntries()
+      clean = clean && !(await this.journalPending())
+      if (prune && clean) {
+        try {
+          // A pass that moved folded history makes the pre-scan fingerprint
+          // stale for the survivors: take it again right after the pass, with
+          // the same pending checks around it.
+          if (await this.maintainLocked(entries, skip)) {
+            history = await this.historyFingerprint()
+            clean = !(await this.journalPending())
+          } else clean = clean && !(await this.journalPending())
+        } catch (error) {
+          throw markRawMaintenanceFailure(error)
+        }
+      }
+      return { rows: entries.rows, history: clean ? history : undefined }
+    }
+    if (maintain && this.pruneDueAt(this.now())) {
+      return exclusive(MAINTENANCE_LOCK, async () => {
+        if (await this.recoverJournalsLocked(true) || await this.journalPending()) {
+          return { rows: (await this.scanRawEntries()).rows, history: undefined }
+        }
+        return sample(token, true)
+      })
+    }
+    // Read-only fill: replay our own abandoned journal under the lock; a
+    // foreign pending journal leaves the pair unverified.
+    if (await this.recoverOwnJournals() || await this.journalPending()) {
+      return { rows: (await this.scanRawEntries()).rows, history: undefined }
+    }
+    return sample(undefined, false)
+  }
+
+  // The in-memory rows, frozen and in completion order, with the fingerprint of
+  // the folded history taken before the scan they came from. See `withRawRows`.
+  // A retention-capable read also runs a due retention pass on its scan.
+  private withRows<T>(use: (rows: readonly TokenTelemetryRecord[], history: string | undefined) => T, maintain = false): Promise<T> {
+    const source: RawSource = {
+      maintenanceDue: () => maintain && this.pruneDueAt(this.now()),
+      scan: (token) => this.scanForRead(maintain, token),
+      read: async (key) => {
+        const record = asRecord(await this.storage.get(key))
+        return record && key === keyFor(record.hostEventID) ? record : undefined
+      },
+    }
+    return withRawRows(this.storage, this.now(), source, use)
+  }
+
+  private pickRaw(rows: readonly TokenTelemetryRecord[], query: TokenLedgerQuery, limit: number): ReadonlyTokenRecord[] {
+    // `slice` copies, so the caller gets an array no later write can move.
+    return (query.projectID === undefined ? rows
+      : rows.filter((record) => record.hostProjectID === (query.projectID ?? null)))
       .slice(-limit)
+  }
+
+  private readRaw(query: TokenLedgerQuery = {}, limit = Infinity): Promise<ReadonlyTokenRecord[]> {
+    return this.withRows((rows) => this.pickRaw(rows, query, limit), true)
+  }
+
+  private readRawWithHistory(query: TokenLedgerQuery, limit: number): Promise<{ records: ReadonlyTokenRecord[]; history: string | undefined }> {
+    return this.withRows((rows, history) => ({ records: this.pickRaw(rows, query, limit), history }), true)
+  }
+
+  // A fresh read for budgets: one storage scan that also carries a due
+  // retention pass, never served from or published to the in-memory rows.
+  private async readFreshRaw(query: TokenLedgerQuery, limit: number): Promise<ReadonlyTokenRecord[]> {
+    const entries = await this.entriesWithMaintenance()
+    return [...entries.rows.values()]
+      .sort(compareRawRecords)
+      .filter((record) => query.projectID === undefined || record.hostProjectID === (query.projectID ?? null))
+      .slice(-limit)
+  }
+
+  // One storage scan for a fresh read; when the retention pass is due, scan and
+  // pass run under the maintenance lock. A foreign pending journal is left to
+  // its writer and the pass waits: a read never replays or overlaps its fold.
+  private async entriesWithMaintenance(): Promise<RawEntries> {
+    if (!this.pruneDueAt(this.now())) return this.scanRawEntries()
+    return exclusive(MAINTENANCE_LOCK, async (): Promise<RawEntries> => {
+      const pending = await this.recoverJournalsLocked(true) || await this.journalPending()
+      const entries = await this.scanRawEntries()
+      if (!pending && !(await this.journalPending()) && this.pruneDueAt(this.now())) await this.maintainLocked(entries)
+      return entries
+    })
   }
 
   private async readRollups(query: TokenLedgerQuery = {}): Promise<TokenRollup[]> {
@@ -1059,7 +1360,7 @@ export class TokenLedger {
   // One row per session, agent, provider, model, and variant, all-time. A step
   // that leaves the raw window lands here; it is never written twice, and the
   // session id is kept so the sessions ledger can still name it.
-  private async foldLifetime(records: readonly TokenTelemetryRecord[]): Promise<void> {
+  private async foldLifetime(records: readonly TokenTelemetryRecord[], fill?: symbol): Promise<void> {
     for (let offset = 0; offset < records.length;) {
       const batch: TokenTelemetryRecord[] = []
       let slots = FOLD_BATCH
@@ -1111,6 +1412,7 @@ export class TokenLedger {
       }
       const journal: FoldJournal = {
         version: 1,
+        owner: JOURNAL_OWNER,
         targets: [...targets].map(([key, row]) => ({ key, row })),
         rawKeys: batch.map((record) => keyFor(record.hostEventID)),
         tombstones: batch.map((record) => record.hostEventID),
@@ -1118,41 +1420,68 @@ export class TokenLedger {
       const checked = asJournal(journal)
       if (!checked) throw new Error("Invalid token fold journal")
       await this.storage.set(FOLD_JOURNAL_KEY, checked as unknown as Schema.Json)
-      await this.applyJournal(checked)
+      await this.applyJournal(checked, fill)
     }
   }
 
-  // Age only. Every step inside the window is kept, so a range filter is exact.
-  private async pruneLocked(): Promise<void> {
-    await this.recoverLocked()
+  private pruneDueAt(now: number): boolean {
+    return this.lastPrunedAt === undefined || now - this.lastPrunedAt >= DAY_MS
+  }
+
+  /**
+   * The retention pass over one raw scan, in place: folded and invalid keys are
+   * removed from `entries.rows` so a fill can publish the survivors. `fill` is
+   * the filling copy's token, so removals made here do not mark that copy.
+   * Throws on any failure; nothing may publish a scan whose pass failed. Returns
+   * whether it moved folded history (a fold or a lifetime compaction), so a
+   * caller can retake the history fingerprint after its own pass.
+   */
+  private async maintainLocked(entries: RawEntries, fill?: symbol): Promise<boolean> {
     const now = this.now()
-    if (this.lastPrunedAt !== undefined && now - this.lastPrunedAt < DAY_MS) return
+    if (!this.pruneDueAt(now)) return false
+    // A journal from another writer is pending: never overwrite it with ours.
+    if (await this.journalPending()) throw new Error("Token fold is in progress")
     const cutoff = now - this.retentionMs
-    const rows = (await scanAll(this.storage)).map((entry) => ({
-      key: entry.key,
-      record: asRecord(entry.value),
-    }))
     const folder: TokenTelemetryRecord[] = []
     const invalid: string[] = []
-    for (const { key, record } of rows) {
-      if (record && key === keyFor(record.hostEventID)) {
-        if (record.completedAt < cutoff) folder.push(record)
-      } else {
-        const value = (await this.storage.get(key))
-        if (typeof value === "object" && value !== null && "apiPrice" in value) {
-          throw new Error("Malformed token record api price")
-        }
-        invalid.push(key)
+    for (const key of entries.invalid) {
+      const value = (await this.storage.get(key))
+      if (typeof value === "object" && value !== null && "apiPrice" in value) {
+        throw new Error("Malformed token record api price")
       }
+      invalid.push(key)
     }
-    await this.foldLifetime(folder)
-    // Runs right after folding, before junk and tombstone maintenance.
-    this.onRemove?.(folder)
-    for (const key of invalid) await this.remove(key)
-    const prunedTombstones = await this.pruneTombstonesLocked(now)
-    const compactedLifetime = await this.compactLifetimeSessionsLocked(now)
-    this.lastPrunedAt = now
-    if (folder.length > 0 || invalid.length > 0 || prunedTombstones > 0 || compactedLifetime > 0) this.written += 1
+    for (const record of entries.rows.values()) {
+      if (record.completedAt < cutoff) folder.push(record)
+    }
+    return whileApplying(async () => {
+      await this.foldLifetime(folder, fill)
+      // Runs right after folding, before junk and tombstone maintenance.
+      this.onRemove?.(folder)
+      for (const key of invalid) await this.remove(key, fill)
+      for (const record of folder) entries.rows.delete(keyFor(record.hostEventID))
+      for (const key of invalid) entries.rows.delete(key)
+      const prunedTombstones = await this.pruneTombstonesLocked(now)
+      const compactedLifetime = await this.compactLifetimeSessionsLocked(now)
+      await pruneRawMarkers(this.storage, now)
+      this.lastPrunedAt = now
+      if (folder.length > 0 || invalid.length > 0 || prunedTombstones > 0 || compactedLifetime > 0) this.written += 1
+      return folder.length > 0 || compactedLifetime > 0
+    })
+  }
+
+  // Age only. Every step inside the window is kept, so a range filter is exact.
+  // Ingest and listLifetime run this directly; list and snapshot share the
+  // pass with the scan they already need.
+  private async pruneLocked(): Promise<void> {
+    if (!this.pruneDueAt(this.now())) return
+    await exclusive(MAINTENANCE_LOCK, async () => {
+      if (!this.pruneDueAt(this.now())) return
+      // Own interrupted journals are replayed; a foreign pending journal is
+      // left to its writer rather than overwritten by ours.
+      if (await this.recoverJournalsLocked(true) || await this.journalPending()) return
+      await this.maintainLocked(await this.scanRawEntries())
+    })
   }
 
   private async pruneTombstonesLocked(now: number): Promise<number> {
@@ -1283,6 +1612,7 @@ export class TokenLedger {
       }
       const journal: CompactJournal = {
         version: 1,
+        owner: JOURNAL_OWNER,
         targets: [...targets].map(([key, row]) => ({ key, row })),
         removeKeys: batch.map((item) => item.key),
       }

@@ -7,6 +7,7 @@ import { join } from "node:path"
 import test from "node:test"
 import plugin, { startCheckoutLocalUi } from "../src/index.ts"
 import { MODULE_COOLDOWN_STORAGE_KEY, type ModuleSelection } from "../src/modules.ts"
+import { TokenLedger } from "../src/telemetry/ledger.ts"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 
 function fakeRpc(status = async () => ({})) {
@@ -60,6 +61,98 @@ test("plugin loads and disposes without changing agent configuration", async () 
 
   const cleanup = await plugin.setup(fakeContext({ rpc: fakeRpc() }) as never)
   if (typeof cleanup === "function") await cleanup()
+})
+
+test("plugin disposal releases the in-memory rows of its own storage handle only", async () => {
+  const RAW = "quartermaster:telemetry:v1:"
+  const values = new Map<string, unknown>()
+  let rawScans = 0
+  const domain = () => ({
+    get: async (key: string) => structuredClone(values.get(key)),
+    set: async (key: string, value: unknown) => { values.set(key, structuredClone(value)) },
+    remove: async (key: string) => { values.delete(key) },
+    scan: async ({ prefix, after, limit = 100 }: { prefix: string; after?: string; limit?: number }) => {
+      if (prefix === RAW && after === undefined) rawScans++
+      const keys = [...values.keys()].filter((key) => key.startsWith(prefix) && (!after || key > after)).sort()
+      const page = keys.slice(0, limit)
+      return { entries: page.map((key) => ({ key, value: structuredClone(values.get(key)) })), ...(keys.length > limit ? { next: page.at(-1)! } : {}) }
+    },
+  })
+  const storage = domain()
+  const ledger = new TokenLedger(storage as never)
+  await ledger.ingest({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended", hostEventID: "one", hostMessageID: "message-one",
+    hostSessionID: "session", hostProjectID: "project-x", parentSessionID: null, hostAgentID: null,
+    providerID: "p", modelID: "m", variant: null, completedAt: Date.now(),
+    counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, usageStatus: "reported", partial: false, hostCostUSD: null,
+  })
+  const other = new TokenLedger(domain() as never) // Another instance's handle over the same store.
+  await other.list()
+  await ledger.list() // This handle's rows are now held in memory.
+  const scans = rawScans
+
+  const cleanup = await plugin.setup(fakeContext({ rpc: fakeRpc(), storage }) as never)
+  if (typeof cleanup !== "function") throw new Error("plugin setup did not return cleanup")
+  await cleanup()
+  assert.deepEqual((await ledger.list()).map((row) => row.hostEventID), ["one"])
+  assert.equal(rawScans, scans + 1, "disposal released this instance's rows, so the read scanned again")
+  await other.list()
+  assert.equal(rawScans, scans + 1, "the other handle keeps its rows")
+})
+
+// Setup's configured budget read is fresh and fills no copy, so there is no
+// real setup step that warms the token raw cache before the injected failure.
+// The copy is therefore warmed on the same handle by an independent read here;
+// the failure must release that handle's rows and leave another handle's copy.
+test("failed setup releases the cached rows warmed on its own handle, leaving another handle's cache", async () => {
+  const RAW = "quartermaster:telemetry:v1:"
+  const values = new Map<string, unknown>()
+  let rawScans = 0
+  const domain = () => ({
+    get: async (key: string) => structuredClone(values.get(key)),
+    set: async (key: string, value: unknown) => { values.set(key, structuredClone(value)) },
+    remove: async (key: string) => { values.delete(key) },
+    scan: async ({ prefix, after, limit = 100 }: { prefix: string; after?: string; limit?: number }) => {
+      if (prefix === RAW && after === undefined) rawScans++
+      const keys = [...values.keys()].filter((key) => key.startsWith(prefix) && (!after || key > after)).sort()
+      const page = keys.slice(0, limit)
+      return { entries: page.map((key) => ({ key, value: structuredClone(values.get(key)) })), ...(keys.length > limit ? { next: page.at(-1)! } : {}) }
+    },
+  })
+  const storage = domain()
+  const ledger = new TokenLedger(storage as never)
+  await ledger.ingest({
+    hostContractVersion: "2.0.18", sourceEvent: "session.step.ended", hostEventID: "one", hostMessageID: "message-one",
+    hostSessionID: "session", hostProjectID: "project-x", parentSessionID: null, hostAgentID: null,
+    providerID: "p", modelID: "m", variant: null, completedAt: Date.now(),
+    counts: { input: 1, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 }, usageStatus: "reported", partial: false, hostCostUSD: null,
+  })
+  const other = new TokenLedger(domain() as never)
+  await other.list()
+  await ledger.list()
+  const directory = await settingsProject({
+    budgets: [{ id: "cap", dimension: "project", limitTokens: 1, windowMs: 10000 }],
+  })
+  try {
+    await assert.rejects(
+      async () => plugin.setup(fakeContext({
+        location: { directory, project: { id: "project-x" } },
+        quartermasterConfigurationReader: fixtureConfiguration,
+        rpc: Object.assign(() => ({ status: async () => ({}) }), {
+          register: async () => { throw new Error("rpc boom") },
+        }),
+        storage,
+      }) as never),
+      /rpc boom/,
+    )
+    const scansAfterSetup = rawScans
+    assert.deepEqual((await ledger.list()).map((row) => row.hostEventID), ["one"])
+    assert.equal(rawScans, scansAfterSetup + 1, "failed setup released this instance's rows, so the read scanned again")
+    await other.list()
+    assert.equal(rawScans, scansAfterSetup + 1, "the other handle keeps its rows")
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })
 
 test("plugin rejects settings left on the plugin entry", async () => {
