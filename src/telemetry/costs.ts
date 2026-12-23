@@ -380,17 +380,6 @@ export interface FrozenApiCost extends ApiComponentCost {
 const positivePrice = (row: CatalogPrice): boolean =>
   row.input > 0 || row.output > 0 || row.cacheRead > 0 || row.cacheWrite > 0
 
-/** All-zero catalog rows are subscription metadata, not a $0 API price. */
-export function positiveCatalogPrices(prices?: PriceTable): PriceTable {
-  const table = new Map<string, CatalogPrice[]>()
-  if (!prices) return table
-  for (const [key, rows] of prices) {
-    const positive = rows.filter(positivePrice)
-    if (positive.length) table.set(key, positive)
-  }
-  return table
-}
-
 function hasUnpricedCache(counts: NonNullable<TokenTelemetryRecord["counts"]>, price?: CatalogPrice): boolean {
   return (counts.cacheRead > 0 && (price === undefined || price.cacheReadKnown === false)) ||
     (counts.cacheWrite > 0 && (price === undefined || price.cacheWriteKnown === false))
@@ -419,7 +408,7 @@ export function frozenApiCost(record: TokenTelemetryRecord): Readonly<FrozenApiC
   if (known) return known
   const identified = Boolean(record.providerID && record.modelID)
   const counts = record.counts
-  // All-zero rows are subscription metadata, as in positiveCatalogPrices.
+  // All-zero rows are subscription metadata, not a $0 API price.
   const rows = identified ? snapshot.prices.filter(positivePrice) : undefined
   const price = counts && rows?.length ? selectPrice(rows, counts.input + counts.cacheRead) : undefined
   const cost = blankApiComponent()

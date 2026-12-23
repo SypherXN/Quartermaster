@@ -155,11 +155,11 @@ test("assignment editor locks pending loads and saves, then restores Cancel on s
     })
     runInContext(script, context)
     const review = () => JSON.parse(runInContext("JSON.stringify(draft.plans.review)", context)) as string[]
-    runInContext('saved=JSON.parse(initial);revision=1;canWrite=true;show(saved);setPlanModels("review", ["fixture/draft"])', context)
+    runInContext('saved=JSON.parse(initial);revision=1;canWrite=true;show(saved);draft.plans.review=["fixture/draft"];renderBoard()', context)
     click("#cancel-options")
     assert.equal(requests, 0)
     assert.deepEqual(review(), ["fixture/old"])
-    runInContext('setPlanModels("review", ["fixture/new"])', context)
+    runInContext('draft.plans.review=["fixture/new"];renderBoard()', context)
     const pending = click(`#${action}-options`)
     assert.equal(element("#options-fields").disabled, true)
     const status = element("#options-status").textContent
@@ -175,7 +175,7 @@ test("assignment editor locks pending loads and saves, then restores Cancel on s
     assert.equal(element("#options-fields").disabled, false)
     assert.match(element("#options-status").textContent, ok ? /^(Loaded|Applied)/ : /Fixture failure/)
     assert.deepEqual(persisted.plans.review, [ok && action === "apply" ? "fixture/new" : "fixture/old"])
-    runInContext('setPlanModels("review", ["fixture/another-draft"])', context)
+    runInContext('draft.plans.review=["fixture/another-draft"];renderBoard()', context)
     click("#cancel-options")
     assert.equal(requests, 1)
     const expected = !ok && action === "load" ? ["fixture/another-draft"] : !ok ? ["fixture/old"] : persisted.plans.review

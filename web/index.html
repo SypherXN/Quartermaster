@@ -81,8 +81,6 @@ details.panel:not([open])>summary{margin-bottom:0}
 summary.panel-head{grid-template-columns:1fr;justify-items:start}
 summary.panel-head .badge{grid-area:auto;margin-top:8px}
 }
-.grid-two{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:20px}
-.stack{display:grid;gap:20px}
 .empty{padding:36px 16px;text-align:center;color:var(--muted);font-size:13px}
 .empty strong{display:block;font:23px Georgia,serif;color:var(--ink);margin-bottom:7px}
 .footer{display:flex;justify-content:space-between;gap:16px;padding-top:16px;margin-top:28px;border-top:3px double #9ba58a;color:var(--muted);font:10px var(--mono)}
@@ -153,10 +151,6 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .wh-details{margin-top:12px;min-width:0}
 .wh-details summary{cursor:pointer;font-size:12px;font-weight:700;width:fit-content;padding:4px 0}
 .wh-details .ledger-wrap{overflow-x:auto;margin-top:8px}
-.route-item{padding:15px 0;border-bottom:1px solid var(--line)}
-.route-item:first-child{padding-top:0}
-.route-item:last-child{border:0;padding-bottom:0}
-.route-item .chain{margin-top:6px}
 .note{padding:14px 16px;border-left:3px solid #899773;background:#ebeedf;border-radius:0;font-size:12px;color:#505e42}
 .note strong{color:var(--ink)}
 .status-line{font:11px/1.6 var(--mono);color:var(--muted);margin-top:14px;overflow-wrap:anywhere}
@@ -177,7 +171,6 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .row{display:grid;grid-template-columns:24px minmax(120px,1.5fr) minmax(100px,.8fr) minmax(100px,auto);gap:10px;align-items:center;margin:10px 0}
 .row>span:first-child{color:var(--muted);font:11px var(--mono)}
 .row button{font-size:11px;padding:6px 8px;margin:2px}
-.binding{grid-template-columns:minmax(110px,.8fr) minmax(140px,1.2fr) minmax(120px,.8fr) auto}
 .binding-plan{position:relative;display:grid;gap:8px;min-width:0}
 .binding-menu{position:absolute;z-index:6;left:0;right:0;top:calc(100% - 4px);max-height:180px;overflow:auto;background:#fffdf6;border:1px solid #aeb49b;box-shadow:2px 3px 0 #e0ddcd}
 .binding-option{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;box-shadow:none;padding:8px 10px;font:12px var(--mono)}
@@ -220,9 +213,6 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .banked-events li{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 8px;padding:4px 0}
 .banked-values{flex:1 0 100%;border-left:2px solid var(--line);padding-left:8px;font-size:12px}
 .banked-values p{margin:0}
-.usage-totals{display:flex;gap:28px;margin:22px 0}
-.usage-totals strong{font:26px Georgia,serif;display:block}
-.usage-totals span{font-size:11px;color:var(--muted)}
 .no-margin{margin:0}
 .ledger-wrap{overflow-x:auto}
 .ledger{width:100%;border-collapse:collapse;font-size:12px}
@@ -271,9 +261,6 @@ summary.panel-head .badge{grid-area:auto;margin-top:8px}
 .project-detail .ledger{font-size:11px}
 .project-detail .ledger td{padding:6px 8px}
 .project-detail .hint{margin:0 0 10px}
-.ledger .ctx{display:flex;align-items:center;gap:8px;min-width:150px}
-.ledger .ctx .bar-track{flex:1;min-width:48px}
-.ledger .ctx span{font:11px var(--mono);white-space:nowrap}
 .range-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:24px 0}
 .tab-strip+fieldset .editor-actions{padding-top:24px}
 .range-bar button{font-size:12px;padding:6px 11px}
@@ -295,13 +282,11 @@ to{opacity:1;transform:none}
 .sidebar{padding:26px 14px}
 .content{margin:20px;padding:28px 24px 32px 44px}
 .topbar{padding:18px 26px}
-.grid-two{grid-template-columns:1fr}
 .stats{gap:0}
 .stat{padding:17px}
 .row{grid-template-columns:20px minmax(90px,1fr) minmax(80px,.7fr)}
 .row>span:last-child{grid-column:2/-1}
-.binding,.pool-row{grid-template-columns:1fr 1fr}
-.binding button{grid-column:2}
+.pool-row{grid-template-columns:1fr 1fr}
 .usage-grid{grid-template-columns:1fr}
 }
 @media(max-width:700px){.shell{display:block}
@@ -328,13 +313,11 @@ to{opacity:1;transform:none}
 .row{grid-template-columns:22px minmax(0,1fr)}
 .row input:nth-of-type(2){grid-column:2}
 .row>span:last-child{grid-column:2}
-.binding,.pool-row{grid-template-columns:1fr}
-.binding select,.binding button{grid-column:1}
+.pool-row{grid-template-columns:1fr}
 .toolbar input{width:100%}
 .plan{padding:16px}
 .footer{flex-direction:column;gap:6px}
 h1{letter-spacing:-1.3px}
-.usage-totals{gap:24px}
 .editor-actions button{flex:1 1 40%}
 }
 
@@ -1162,10 +1145,6 @@ const expandedProjects=new Set()
 const expandedModels=new Set()
 function compactCount(value){return !known(value)?'':value>=1e6?`${+(value/1e6).toFixed(1)}M`:value>=1e3?`${+(value/1e3).toFixed(1)}k`:String(value)}
 function cachedShare(item){const read=item?.cacheRead, input=item?.input;return known(read)&&known(input)&&input+read>0?read/(input+read)*100:null}
- function hostCostLabel(item){
-  if(!item||item.hostCostMissing>0||!known(item.hostCostUSD))return 'unknown'
-  return usd(item.hostCostUSD)
- }
  function cacheHitLabel(item){
   if(!item||item.cacheQualityComplete===false)return 'unknown'
   return known(item.cacheHitRate)?`${Math.round(item.cacheHitRate*100)}%`:'—'
@@ -1175,12 +1154,6 @@ function cachedShare(item){const read=item?.cacheRead, input=item?.input;return 
   const after=known(item.cacheWriteAfterCompaction)?number(item.cacheWriteAfterCompaction):'0'
   const other=known(item.cacheWriteOther)?number(item.cacheWriteOther):'0'
   return `Cache writes: ${after} after a compaction in that session, ${other} other. No other cause is named.`
- }
- function childShareLabel(item){
-  if(!known(item?.sessions)||item.sessions<2)return '—'
-  const tokens=known(item.childTokenShare)?`${Math.round(item.childTokenShare*100)}%`:'unknown'
-  const cost=known(item.childHostCostShare)?`${Math.round(item.childHostCostShare*100)}%`:'unknown'
-  return `${tokens} tokens · ${cost} cost`
  }
 // Steps whose counters were partial or missing can only undercount, so every table
 // that totals them says so.
@@ -1605,16 +1578,6 @@ function apiComponentTotal(item){
   if(!api)return '—'
   if(!(api.priced>0)||api.total===undefined)return 'price not recorded'
   return `≈ ${api.total.toFixed(2)} USD`
-}
-function apiEquivalentScope(api){
-  // Whole-ledger coverage for tab totals; the backend aggregate already includes everything shown here.
-  if(!api)return '—'
-  const bits=[`${number(api.priced)} of ${number(api.priced+api.unpriced)} steps priced`]
-  if(api.unknownTokens>0)bits.push(`${number(api.unknownTokens)} steps with unknown tokens`)
-  if(api.legacyUnknown>0)bits.push(`${number(api.legacyUnknown)} with historical price not recorded`)
-  if(api.partial>0)bits.push(`${number(api.partial)} partial`)
-  if(api.cacheUnpriced>0)bits.push(`${number(api.cacheUnpriced)} steps without cache rates`)
-  return bits.join(' · ')
 }
 function catalogRate(value){return known(value)&&value>=0?value:undefined}
 function catalogPrice(value){return catalogRate(value)===undefined?'Not provided':`$${String(value)}`}
@@ -3891,7 +3854,6 @@ function editedOptions(){
   return out
 }
 function show(options){draft=ownCopy(options);allowanceDraftText=null;usageSourcesDraftText=null;bankedHorizonDraftText=null;if(!draft.categories||typeof draft.categories!=='object'||Array.isArray(draft.categories))draft.categories={};renderBoard();paintAccess()}
-function setPlanModels(plan,models){if(!draft?.plans)throw Error('Load project options before applying');draft.plans[plan]=models.slice();renderBoard()}
 function moveItem(list,index,delta){const target=index+delta;if(target<0||target>=list.length)return;list.splice(target,0,list.splice(index,1)[0]);renderBoard()}
 function moveKey(object,key,delta){
   const keys=Object.keys(object), index=keys.indexOf(key), target=index+delta

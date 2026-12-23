@@ -160,7 +160,6 @@ test("public docs describe module delivery without claiming live provider servin
   assert.match(deployment, /permission-reviewer\.jsonc/)
   assert.match(deployment, /does not build, install, or activate/)
   assert.match(deployment, /Retry-After/)
-  assert.match(deployment, /2026-10-13 archive/)
   assert.doesNotMatch(`${guide}\n${deployment}`, /live Jev provider (is|was) verified|real Jev rate limit passed/i)
 })
 

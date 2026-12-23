@@ -84,15 +84,6 @@ export function projectWindow(messages: readonly unknown[]): WindowCounts {
   return buckets
 }
 
-// Number of user prompts ("turns") present in the message list.
-export function countPrompts(messages: readonly unknown[]): number {
-  let count = 0
-  for (const message of messages) {
-    if (isObject(message) && message.type === "user") count += 1
-  }
-  return count
-}
-
 export function windowHasText(counts: WindowCounts) {
   return counts.user + counts.assistant + counts.tool + counts.other > 0
 }

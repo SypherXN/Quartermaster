@@ -164,7 +164,7 @@ export class QuotaEstimates {
           window.usedPercent < 0 ||
           window.usedPercent > 100
         ) continue
-        changed = this.record(key, at, window, now) || changed
+        changed = this.record(key, at, window) || changed
       }
     }
     for (const key of [...this.series.keys()]) {
@@ -255,7 +255,7 @@ export class QuotaEstimates {
     this.prune(now)
   }
 
-  private record(key: string, at: number, window: UsageWindow, now: number): boolean {
+  private record(key: string, at: number, window: UsageWindow): boolean {
     const resetsAt = window.resetsAt ?? null
     const resetEstimated = window.resetEstimated === true
     const percent = window.usedPercent as number

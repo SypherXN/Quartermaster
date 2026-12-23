@@ -134,9 +134,7 @@ rotation, not the consumer's review deadline and not a discovered `Retry-After`
 or provider quota window. The consumer owns its deadline. Module helpers default
 to a two-second RPC budget and share the caller's abort signal.
 
-The [2026-10-13 archive](#verified-private-artifact-2026-10-13) predates
-`selectModule` and `reportModuleCooldown`, so its hash is not evidence for those
-exports. Permission-reviewer checks that mock Quartermaster
+Permission-reviewer checks that mock Quartermaster
 and the System One client are not a live Quartermaster process, a real Jev
 limit or an activated install. OpenCode V1 has no Quartermaster RPC client;
 enabling the reviewer route there fails closed.
@@ -202,31 +200,5 @@ the wire trace is authoritative. Exhaustion can show a generic stopped-turn
 message; native failed-idle history supplies the outcome. Do not infer serving
 identity from a transient model picker during catalog loading.
 
-## Verified private artifact (2026-10-13)
-
-The local release gate passed for `opencode-quartermaster@0.1.0`, SDK dependency
-`@opencode/plugin@2.0.23`, with 55 allowlisted files and archive SHA-256:
-
-`6f23194e7ceb56e78bacba602426a73bd2bfda926ba9d891de4c1c24a68ff0a1`
-
-This applies only to the exact private archive and tested combinations recorded
-below. That archive does not include the direct-call module API. Its embedded docs are a pre-verification snapshot; final evidence is
-recorded externally without changing the archive's bytes/hash. Other versions,
-macOS, Linux-managed OpenChamber and physical mobile devices remain untested.
-The queue/UI limitations above remain; no fork/proxy workaround, universal tool
-exactly-once guarantee or registry publication is implied.
-
-| Environment | Node | Host | Installed-copy result |
-| --- | --- | --- | --- |
-| Windows 11 Home, build 26200, x64 | 24.14.1 | Standalone OpenCode 2.0.27 | Clean install, imports/types, admission/child/controls/no-eligible; archive replacement/rollback preserved config and unrelated files |
-| Ubuntu 24.04.3 LTS, WSL2, x64 | 24.14.1 | Standalone OpenCode 2.0.26 | Same archive/hash; clean install, imports/types and native admission/child/controls/no-eligible |
-| Windows 11 Home, build 26200, x64 | 24.14.1 | Stock OpenChamber 2.3.1 / managed OpenCode 2.0.27 | Active installed-source identity; admission, native child, controls, queue/cancel, lifecycle/isolation, offline/synthetic quota, retry/recovery and terminal exhaustion |
-
-Diagnostics and supported source lookup agreed with the actual managed receiving
-process, not a substitute CLI server. Chrome 155.0.8059.40 verified painted
-1440x900 desktop and 390x844 Android-emulated layouts, real model-search/composer
-keyboard focus and Tab/Shift+Tab draft-agent cycling without sending. Native
-session model/agent and the full UI settings hash were unchanged after approved
-test-history restoration. Owned browsers/fixtures stopped; Ubuntu was restored
-to its initially stopped state. Tests passed 179/179 and typecheck passed. Keep
-the printed package/boundary/tail/UI receipts together with the archive hash.
+macOS, Linux-managed OpenChamber and physical mobile devices are untested. No
+universal tool exactly-once guarantee is implied.

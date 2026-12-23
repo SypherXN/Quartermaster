@@ -6,7 +6,7 @@ import { connect as connectNet } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
-import { createLocalUiServer, ensureLocalUi, localUiListenError, redactDetail, localUiOwnerCount, releaseLocalUi, shouldOpenLocalUiBrowser, watchLocalUiParent } from "../src/local-ui.mjs"
+import { createLocalUiServer, ensureLocalUi, localUiListenError, redactDetail, localUiOwnerCount, shouldOpenLocalUiBrowser, watchLocalUiParent } from "../src/local-ui.mjs"
 import { fixtureConfiguration } from "./configuration-fixture.ts"
 
 const report = { apiVersion: 1, status: "ok", projectID: "project-a", generatedAt: 1, totals: {}, costs: {} }

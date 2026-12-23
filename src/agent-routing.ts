@@ -395,7 +395,6 @@ export async function registerAgentRouting(
     }
   }
 
-  let reloadTimer: ReturnType<typeof setTimeout> | undefined
   let reloadPromise: Promise<void> | undefined
   let refreshPromise: Promise<boolean> | undefined
   let persistence = Promise.resolve()
@@ -457,8 +456,7 @@ export async function registerAgentRouting(
     reloadPending = true
     if (reloadPromise) return reloadPromise
     reloadPromise = new Promise<void>((resolve, reject) => {
-      reloadTimer = setTimeout(() => {
-        reloadTimer = undefined
+      setTimeout(() => {
         void ctx.agent.reload().then(() => {
           reloadPending = false
           resolve()

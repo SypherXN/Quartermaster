@@ -1412,7 +1412,6 @@ test("bound agents route automatically by default and support manual release", a
     agent: "reviewer",
     model: { providerID: "composer", id: "default" },
   }
-  const { editor } = editorWith({ reviewer: { id: "reviewer" } })
   const routing = await registerAgentRouting({
     model: { list: async () => ({ data: [
       { providerID: "provider-a", id: "primary", enabled: true },

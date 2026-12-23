@@ -67,7 +67,7 @@ alone, not a full OpenCode config. For other config locations, see
 
 ### Documentation guide
 
-- [Deployment](docs/DEPLOYMENT.md): installation, updates and dated host evidence.
+- [Deployment](docs/DEPLOYMENT.md): installation and updates.
 - [Plugin integration](docs/PLUGIN_INTEGRATION.md): native selection, direct-call modules and options RPCs.
 - [Telemetry](docs/TOKEN_TELEMETRY.md) and [budgets](docs/TOKEN_BUDGETS.md):
   observed usage, unknown attribution and advisory limits.
@@ -92,10 +92,8 @@ source, so no build is needed. `npm run build` produces the `dist` files that
 the packaged `index.js` main and the `./rpc` export use.
 
 The plugin/client dependencies are pinned to 2.5.1. This is not the running
-OpenCode server version. The recorded private archive passed Windows standalone
-OpenCode 2.0.27, Ubuntu standalone 2.0.26, and stock OpenChamber 2.3.1 with managed
-OpenCode 2.0.27. See the [exact archive and tested matrix](docs/DEPLOYMENT.md#verified-private-artifact-2026-10-13).
-That historical record does not certify later source changes or untested hosts.
+OpenCode server version. macOS, Linux-managed OpenChamber and physical mobile
+devices are untested.
 
 For updates, retain the previous archive/hash and back up the exact destination config. Install a specific replacement archive, verify its root/RPC imports and receiving-runtime diagnostics, then restart only with authorization if required. Roll back by reinstalling the retained archive and restoring the changed plugin registration and `quartermaster.jsonc` from the backup. After a separately authorized registry release, `opencode-quartermaster@<exact-version>` will be the npm entry; it is not an available install route yet. Publishing, removing the private guard, credentials, registry uploads and release tags require separate approval.
 
@@ -627,11 +625,6 @@ Safe, correlated primary failures can select a remaining eligible backup during 
 
 ### Managed-host verification limits
 
-The [2026-10-13 deployment record](docs/DEPLOYMENT.md#verified-private-artifact-2026-10-13)
-identifies the exact private archive, tested hosts, provider-request traces,
-desktop/mobile-emulated UI, keyboard and cleanup checks. It is historical
-evidence, not certification of the current checkout or every host version.
-
 **Queued-input limitation:** stock OpenCode 2.0.26 does not support transparent
 reselection when queued input begins execution. It can retain a still-eligible
 captured model; an ineligible automatic selection is rejected before sending
@@ -639,7 +632,7 @@ and must be resent when idle. Queue safety is not queue reselection.
 
 With explicit authorization and `OPENCODE_PERMISSION_REVIEWER_HOST_URL` pointing at the actual loopback receiving server, run `node scripts/verify-managed-host-boundaries.mjs` for queued/tool-child checks, append `--ownership-only` for ownership/child idle-turn/cancellation checks, or `--failed-switch-only` for injected failure/cleanup. `--case=ownership`, `--case=cancellation` or `--case=toolChild` narrows the ownership run. These use the normal authenticated CLI, create disposable project sessions, write `boundary-proof.json` in the printed project directory, and stop their own fake provider. The default run currently exits nonzero for the known queue failure; it is a regression check, not a passing support claim.
 
-Append `--lifecycle-only` for backed-up scoped reload, deletion and two-project instance-isolation checks. It evicts only its disposable location through stock `/api/debug/location`, not every loaded location. For approved setup edits, run `node scripts/verify-managed-setup.mjs <global-pre-edit-backup> <project-pre-edit-backup>`: it checks only quota-map differences, registered IDs, cached usage, direct project options and a bounded credential-free NInfer health GET. No prompts or quota refresh are sent; sanitized evidence is saved under the approved temporary root. Confirm account mappings yourself: `openai -> codex` applies to a Codex OAuth account, not an arbitrary OpenAI API-key account.
+Append `--lifecycle-only` for backed-up scoped reload, deletion and two-project instance-isolation checks. It evicts only its disposable location through stock `/api/debug/location`, not every loaded location. Confirm account mappings yourself: `openai -> codex` applies to a Codex OAuth account, not an arbitrary OpenAI API-key account.
 
 Keep one Quartermaster entry per document; ambiguous duplicates fail closed. Higher-priority registrations replace the whole lower-priority settings file, not individual keys. Global, ancestor, and pathless winners are readable and not writable. A pathless winner has no sibling file, so its settings are empty. Only a winning registration inside the project can be written, and the writer rewrites that `quartermaster.jsonc` without changing the OpenCode config. The project-options reader uses the receiving server's ordered native documents, including ancestor/global layers, when exact-server provenance is available. Inherited and inline winners are read-only; unavailable provenance refuses editing without guessing files or starting another server. See the [options RPC contract](docs/PLUGIN_INTEGRATION.md#configuration-editing-capability) for discovery and JSONC boundaries. Back up config before authorized changes. The stock config watcher can reload other locations after a global edit; a scoped disposable-location eviction is preferable for fixture-only reloads. Auxiliary reviewer config is startup-read and needs an authorized runtime reload.
 

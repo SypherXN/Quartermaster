@@ -50,10 +50,6 @@ export class ExclusiveLeases {
     return this.live(modelKey(model)) !== undefined
   }
 
-  claim(model: Pick<ModelRef, "providerID" | "modelID">, sessionID: string, agentID: string): "acquired" | "nested" | "busy" {
-    return this.tryAcquire(modelKey(model), sessionID, agentID)
-  }
-
   reserve(model: Pick<ModelRef, "providerID" | "modelID">, sessionID: string, agentID: string): "acquired" | "nested" | "busy" {
     const key = modelKey(model)
     const hold = this.live(key)

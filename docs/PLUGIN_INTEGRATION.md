@@ -471,7 +471,7 @@ create a model-switch loop. Use `apiVersion` for protocol compatibility and
 ## Native same-prompt retry fallback
 
 The package pins `@opencode/plugin` **2.5.1**; that dependency version is not
-the server version. See the [deployment record](DEPLOYMENT.md) for tested hosts.
+the server version.
 To reproduce the isolated retry matrix, build the checkout and run
 `node scripts/verify-retry-host-contract.mjs` with an installed **2.0.31** binary.
 The script rejects other versions and contacts only its loopback fake provider.

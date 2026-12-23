@@ -245,7 +245,7 @@ for (const separateProcess of [false, true]) {
     let pending: Promise<unknown> | undefined
     try {
       const path = await writeProject(root)
-      const otherPath = await writeProject(other)
+      await writeProject(other)
       const revision = (await readProjectQuartermasterOptions(root)).revision
       const options = { plans: { review: ["provider-a/winner"] } }
       pending = applyProjectQuartermasterOptions({ directory: root, revision, options }, {
@@ -429,7 +429,7 @@ test("does not change another project", async () => {
   const root = await mkdtemp(join(tmpdir(), "qm-options-"))
   const other = await mkdtemp(join(tmpdir(), "qm-options-other-"))
   try {
-    const path = await writeProject(root)
+    await writeProject(root)
     const otherPath = await writeProject(other)
     const before = await readFile(otherPath, "utf8")
     await applyProjectQuartermasterOptions({

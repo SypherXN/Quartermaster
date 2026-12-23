@@ -111,7 +111,7 @@ test("apply controls exist on routing categories and shared pools with accessibl
 test("apply from Routing > Categories posts the whole draft with unrelated edits preserved and mirrors status", async () => {
   const harness = await applyHarness(initialOptions)
   harness.load()
-  runInContext('setPlanModels("review", ["fixture/new"])', harness.context)
+  runInContext('draft.plans.review=["fixture/new"];renderBoard()', harness.context)
   runInContext('draft.categories.main=["fixture/cat-a"]', harness.context)
   const pending = harness.click("#apply-routing")
   assert.ok(pending)

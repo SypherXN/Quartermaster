@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { Schema } from "effect"
 import type { StorageDomain } from "@opencode/plugin/promise/storage"
-import { countPrompts, WindowLedger } from "../../src/telemetry/window.ts"
+import { WindowLedger } from "../../src/telemetry/window.ts"
 
 class MemoryStorage implements StorageDomain {
   values = new Map<string, Schema.Json>()
@@ -17,14 +17,6 @@ class MemoryStorage implements StorageDomain {
 }
 
 const base = { projectID: "project-a", sessionID: "session-1", observedAt: 900, user: 1, assistant: 2, tool: 3, other: 4 }
-
-test("countPrompts counts only user entries", () => {
-  assert.equal(countPrompts([
-    { type: "user", text: "a" }, { type: "assistant", content: [] }, { type: "shell" },
-    { type: "compaction" }, { type: "user", text: "b" }, null, "user",
-  ]), 2)
-  assert.equal(countPrompts([]), 0)
-})
 
 test("window ledger keeps the prompt high-water mark and loads legacy rows", async () => {
   const storage = new MemoryStorage()
