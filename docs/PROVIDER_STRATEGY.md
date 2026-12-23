@@ -53,6 +53,27 @@ and among equals prefers the one that has already consumed more.
 otherwise leave unused. It also costs nothing: the clocks are read from the
 cached `opencode-usage` snapshot, so ordering never polls a provider.
 
+**Where it is weak**, and worth knowing before you rely on it:
+
+- With nested windows the soonest clock is nearly always the short one, so in
+  practice it ranks by *5h reset time* and ignores the weekly and monthly
+  windows that will actually stop you. [Pace](#the-rule-that-uses-every-window-pace)
+  is the strategy that looks at all of them.
+- Its second rule prefers the provider that has used **more** quota. For a
+  binding long window that is the wrong direction: it spends the tight account
+  before the roomy one.
+- It only sees models the eligibility gate left standing. A window at or above
+  `QUOTA_BLOCK_PERCENT` (100), or an earlier provider-reported limit, skips its
+  models before ordering happens; ordering cannot override a provider's limit.
+  Antigravity's `antigravity` source is the one exception: its `gemini_*`
+  windows stop being eligible and report zero headroom at
+  `ANTIGRAVITY_GEMINI_BLOCK_PERCENT` (99.5), because that provider reports its
+  Gemini cap as ordinary assistant text just before the window reaches 100%.
+  A completed `google-agy-acp` assistant text starting with "individual quota
+  reached" also records a model-scoped temporary-rate-limit cooldown until the
+  compact "Resets in ..." duration it states (capped at 30 days), and falls
+  back on the next turn. Other sources and windows keep the 100 ceiling.
+
 **Banked resets (opt-in preference; display-only by default).**
 `opencode-usage` may publish an optional `bankedResets` list per source
 (`kind`, optional `model`, `count`, `expiresAt`, optional `spendable`).
@@ -129,7 +150,7 @@ reset can then be redeemed. The preference applies as soon as the reset is held:
 
 ### `boostedModels` in status and `/api/dashboard`
 
-The status RPC and `/api/dashboard` report which category models the promotion
+The status RPC, `/api/dashboard` and `/api/workspace-status` report which category models the promotion
 currently applies to, as a top-level list sorted soonest expiry first:
 
 ```json
@@ -157,28 +178,6 @@ currently applies to, as a top-level list sorted soonest expiry first:
   and is not reported: an active sticky model stays ahead of boosted ones. A
   manual pin also stays ahead, and a model held by an exclusive reservation is
   left out even though its holder may still use it.
-
-**Where it is weak**, and worth knowing before you rely on it:
-
-- With nested windows the soonest clock is nearly always the short one, so in
-  practice it ranks by *5h reset time* and ignores the weekly and monthly
-  windows that will actually stop you. [Pace](#the-rule-that-uses-every-window-pace)
-  is the strategy that looks at all of them.
-- Its second rule prefers the provider that has used **more** quota. For a
-  binding long window that is the wrong direction: it spends the tight account
-  before the roomy one.
-- It only sees models the eligibility gate left standing. A window at or above
-  `QUOTA_BLOCK_PERCENT` (100), or an earlier provider-reported limit, skips its
-  models before ordering happens. The last 10% stays usable; ordering cannot
-  override a provider's limit.
-  Antigravity's `antigravity` source is the one exception: its `gemini_*`
-  windows stop being eligible and report zero headroom at
-  `ANTIGRAVITY_GEMINI_BLOCK_PERCENT` (99.5), because that provider reports its
-  Gemini cap as ordinary assistant text just before the window reaches 100%.
-  A completed `google-agy-acp` assistant text starting with "individual quota
-  reached" also records a model-scoped temporary-rate-limit cooldown until the
-  compact "Resets in ..." duration it states (capped at 30 days), and falls
-  back on the next turn. Other sources and windows keep the 100 ceiling.
 
 ## The rule that uses every window: pace
 
@@ -233,6 +232,13 @@ encodes quality rather than availability: flagship first, cheap backstop after.
 **Where it is weak.** It ignores quota completely, so it keeps aiming at a
 provider whose window is nearly spent until the eligibility gate or a real 429
 takes that model out.
+
+## Preferred providers
+
+The top-level `providerPriority` list (provider IDs, or `providerID:family`,
+most preferred first) moves listed providers ahead inside each category after
+`in-order`, `reset-soonest` and `pace`. On the three strategies below it only
+breaks ties. It never moves a plan slot.
 
 ## Weighted pace: distribute new assignments
 

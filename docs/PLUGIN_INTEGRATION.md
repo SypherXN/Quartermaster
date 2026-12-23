@@ -77,8 +77,7 @@ Configuration rules:
   Consumers must validate selected models against their own trusted allowlists;
   a module name is not authenticated caller identity or spending authorization.
 
-**Implementation status:** Profile validation, project/module-scoped persisted
-cooldowns and ordered recommendation runtime are implemented. When profiles are
+When profiles are
 configured, `quartermaster.status({})` adds a `modules` map keyed by
 module name. Its entries are fresh recommendations, not evidence of inference.
 Modules-only setup does not require native plans, agent bindings, chat catalog
@@ -220,7 +219,8 @@ or `usage-unavailable`. An active cooldown wins over usage and includes
 an estimated subscription reset, never creates a deadline and never clears a cooldown.
 
 Quota uses the existing `usageSources` map. There is no second subscription list.
-Providers mapped to `go`, `codex`, or `cursor` are tracked. A mapped model listed
+Any provider mapped there (`go`, `codex`, `cursor`, `claude-agent` or
+`antigravity`) is tracked. A mapped model listed
 in `quotaExemptModels` as `providerID/modelID` is exempt. Unmapped models,
 including Jev while `opencode` is unmapped, stay cooldown-only with
 `quota: "unknown"`. A module whose candidates are all unmapped or exempt does
@@ -252,7 +252,7 @@ agent-catalog reload as the periodic refresh; that reload does not switch an
 active session.
 
 - `selectModule({ module })`, through `requestModuleSelection`, reads
-  `modules.<name>.models`. Mapped Codex, Cursor, and Go candidates also need
+  `modules.<name>.models`. Candidates with a `usageSources` mapping also need
   available usage, as described above. Jev-only profiles stay cooldown-only.
 - `select({ agent, workType? })`, through `requestSelection`, still resolves an
   agent binding, work type, and that agent's pin.
@@ -409,17 +409,22 @@ project. The offline draft at
 
 ## Browser UI serving and authentication
 
-The OpenCode V2 2.0.23 plugin surface used by this project does not provide this server plugin a web UI/router/static-asset mount; `app` is metadata, and the CLI/TUI router is not a server web mount. CORS is not authentication. Quartermaster does not claim an authenticated OpenCode UI mount or browser-safe active-project session.
+The OpenCode plugin surface used here gives this server plugin no web UI,
+router or static-asset mount. CORS is not authentication. Quartermaster does not
+claim an authenticated OpenCode UI mount or browser-safe active-project session.
 
 Loading a checkout starts the loopback gateway on `127.0.0.1` port `4175`
 (`QUARTERMASTER_LOCAL_UI_PORT`). A port that is already accepting connections
 is left running. The process a checkout load starts stops when that host exits. That start does not open a browser and does not start an
-OpenCode server. `QUARTERMASTER_LOCAL_UI=0` skips it. An installed archive has
-no page to serve, so it does not start the gateway. `npm run local-ui` can
+OpenCode server. `QUARTERMASTER_LOCAL_UI=0` skips it. An installed archive does
+not ship the gateway script, so it does not start the gateway. `npm run local-ui` can
 start the same gateway manually. It binds to IPv4 loopback, keeps credentials
 server-side, uses Basic local-service auth, fixes the directory at startup and
 checks report ownership. Its routes load
-reports and read/apply project options; it is not a general proxy. Local processes
+reports, status, quota history and the provider catalog, read/apply project
+options, and prune usage rows of unlisted projects; it is not a general proxy.
+`GET /api/workspace-status` returns only the status data (plans, bindings,
+quota and `boostedModels`) without scanning the usage ledger. Local processes
 can access the listener, including its writer. Stop a manual gateway when finished and treat
 telemetry as sensitive. It does not follow host project switches. See
 [`web/README.md`](../web/README.md).
@@ -465,11 +470,9 @@ create a model-switch loop. Use `apiVersion` for protocol compatibility and
 
 ## Native same-prompt retry fallback
 
-The isolated retry matrix below is historical OpenCode **2.0.24** evidence,
-not certification of a new archive. The package pins `@opencode/plugin`
-**2.0.23**; that dependency version is not the server version. See the exact
-installed artifact and tested hosts in the [deployment record](DEPLOYMENT.md).
-To reproduce this matrix, build the checkout and run
+The package pins `@opencode/plugin` **2.5.1**; that dependency version is not
+the server version. See the [deployment record](DEPLOYMENT.md) for tested hosts.
+To reproduce the isolated retry matrix, build the checkout and run
 `node scripts/verify-retry-host-contract.mjs` with an installed **2.0.31** binary.
 The script rejects other versions and contacts only its loopback fake provider.
 Rate-limit is the default; `--failure=internal` and `--failure=transport` prove
@@ -489,9 +492,11 @@ that mirrors the host's own plain-text retry rule; it persists no raw errors.
 Rate limits (429, `provider.rate-limit`, or that text) create a model-scoped
 temporary cooldown. Confirmed quota errors (`provider.quota` or 402) also
 create a model-scoped cooldown, and OpenCode Zen reports its shared free-tier
-bucket that way. Models listed together in `sharedRateLimits` copy either
+bucket that way. A rate-limit or quota cooldown on a `*-free` model lasts at
+least until the next 00:00 UTC, when the free daily allowance resets.
+Models listed together in `sharedRateLimits` copy either
 cooldown to every member, so the next selection skips the whole shared bucket.
-Model outages, provider outages, and success do not spread across the group.
+Model outages, provider outages, and `reportSuccess` do not spread across the group.
 Groups are disjoint, contain at least two `providerID/modelID` strings, and
 are reread when project options are adopted.
 
@@ -500,17 +505,15 @@ hook exposes the response headers of requests that were already sent, so
 Quartermaster reads `retry-after` and `x-ratelimit-reset*` from those
 responses. A stated reset time extends the cooldown the failure applies;
 `providerCooldownMs` remains the floor, so a stated reset can make a cooldown
-longer but never shorter. Only a rate-limit or quota response states when the
-limit frees, so a later success never shortens a cooldown by itself. The
-read costs no request and no tokens, and Quartermaster never sends a probe
-request to ask whether a model is still rate limited: a probe against an
-exhausted shared bucket spends that bucket's own request quota. The observed
+longer but never shorter. The read costs no request and no tokens; probes are
+sent only for models listed in `probeRateLimits`. A successful finished turn or
+a successful probe clears that model's rate-limit or quota cooldown (and its
+shared group's) early. The observed
 state is reported read-only as `providerRateLimits` in the session
 diagnostics, with the stated reset, remaining quota, limit and source header.
 Retry-approved internal/transport and 408,
 409, or 5xx outage signals may switch to an eligible backup. Confirmed quota
-errors (402 or `provider.quota`) create a model-scoped cooldown for subsequent
-assignments, but do not trigger immediate retry fallback. Auth and permission
+errors (402 or `provider.quota`) do not trigger immediate retry fallback. Auth and permission
 errors neither create cooldowns nor switch models.
 Missing-model/no-route errors may cool down that model for later assignments
 but remain terminal in the current execution. Context overflow, content
@@ -573,7 +576,7 @@ On 2.0.31 it switches the session model inside the compaction hook and proves
 the current compact still dispatches the captured primary model. A second
 explicit compact, with no intervening prompt, dispatches fallback and completes
 native summary validation, but the session's primary model is also permanently
-changed. The user approved this primary-selection side effect for managed recovery. The installed
+changed. The installed
 hooks expose read-only request models; compaction-only selection needs a
 supported host boundary rather than an assumed effect of `switchModel`.
 
@@ -615,7 +618,7 @@ smoke guidance and safety boundaries.
 (`providerID/modelID`, optional `variant`), `probeIntervalMs` is the base
 interval in milliseconds (default 300000) and `probeMaxBackoffMs` is the
 longest backoff between two probes of one bucket in milliseconds (default
-3600000). The feature is off by default: with
+1800000). The feature is off by default: with
 no list, no provider is ever asked whether it is still rate limited, and the
 behaviour described above is unchanged.
 
@@ -651,31 +654,20 @@ retrying. A 429 that carries the limit state instead (`retry-after`,
 is retried on its own delay, so that shape can cost several request slots of the
 bucket. Raise `probeIntervalMs` for a provider that answers that way.
 
-A model is probed only when all of the following hold: it is listed in
-`probeRateLimits`; it is rate limited or a member of a `sharedRateLimits`
-group whose bucket is exhausted; the bucket's first probe waited for its own
-cooldown floor to expire, so a probe never runs while the model is still
-known-limited and never extends a known penalty window; no provider-stated
-reset lands within one backoff window, because that time already says when the
-limit clears and waiting it out is cheaper than a probe -- a reset further away
-than the cap is usually a longer window of the same account, so it does not
-suppress probing; the
-backoff window since the last probe of that bucket has elapsed (the interval
-doubles per failed probe and is capped at `probeMaxBackoffMs`, default 30
-minutes); no primary request is
-running, so a probe never adds load next to real work; and at most one probe is
-sent per shared bucket per cycle. The probe interval is the poll cadence, not
-the skip window: after the first probe of a bucket the backoff alone drives the
-schedule, so a provider floor never swallows the backoff and polling keeps
-running.
+Probe cycles run with the 60-second availability refresh. A model is probed only
+when all of the following hold: it is listed in `probeRateLimits`; it (or a
+member of its `sharedRateLimits` group) is known rate limited; the first probe of
+a bucket has waited for the cooldown to end, or for `probeMaxBackoffMs` after the
+failure when the cooldown is longer; no provider-stated reset lands within
+`probeMaxBackoffMs` (that time already says when the limit clears, while a reset
+further away is usually a longer window of the same account); the backoff since
+the last probe of that bucket has elapsed; no primary request is running; and at
+most one probe is sent per shared bucket per cycle.
 
-With the default interval of 5 minutes and the default cap of 30 minutes, the
-gaps between probes of a bucket that stays limited are 5, 10, 20 and then 30
-minutes, and 30 minutes after that. The long cap is deliberate: a shared
-free-tier bucket can stay capped for hours, and a short heartbeat would
-spend a lot of requests against it. The trade-off is honest: a longer cap means
-the recovery of a bucket can go unnoticed for up to the cap, so lower
-`probeMaxBackoffMs` if you want the model back sooner.
+The backoff is `probeIntervalMs` doubled for each probe that found the bucket
+still limited, capped at `probeMaxBackoffMs`. With the defaults, the gaps for a
+bucket that stays limited are 10, 20 and then 30 minutes. A longer cap spends
+fewer requests but can leave a recovery unnoticed for up to the cap.
 
 Outcomes: a resolved generation means the model recovered, so the cooldown of
 that model and of every member of its shared group is cleared; a rate-limit or
@@ -689,17 +681,22 @@ network, unknown) changes nothing and is only recorded. A recovered bucket
 leaves an unrelated outage cooldown of a group member alone: that model did
 not recover, only the bucket did. Both Zen free-tier shapes are handled the
 same way: a quota-shaped error and a retryable 429 both keep the whole shared
-bucket out of rotation and both clear on a successful probe.
+bucket out of rotation and both clear on a successful probe. A refusal that
+says the free usage limit applies or free models work only in OpenCode is
+recorded as `inconclusive` and changes nothing: a bare generation is not a chat
+turn.
 
 The probe state is reported read-only as `rateLimitProbes` in the session
-diagnostics, with provider, model, outcome (`success`, `still-limited` or
-`error`) and time, and no error text, prompt or response content.
+diagnostics, with provider, model, outcome (`success`, `still-limited`,
+`inconclusive` or `error`), time, and for failures a `detail` holding the status
+or type and up to 160 characters of the error message. No prompt or response
+content is included.
 
 Two limits are worth stating plainly. Whether the host itself retries a failed
 session-free generation internally is unverified on the tested host, so one
 probe may in principle consume more than one request slot; and whether
 repeated probing while over the cap extends the provider's penalty window is
-unverified. The opt-in list, the doubling backoff with its 15 minute cap and
+unverified. The opt-in list, the capped doubling backoff and
 the conservative default interval are the protection in both cases.
 
 ## Optional RPC methods
@@ -712,14 +709,27 @@ operations:
   `select` or `explain`, even though internal handlers can use it. As a result,
   RPC callers cannot request owner-aware exclusive-model availability; omitted
   session identity treats an occupied model as busy.
-- `status({})` returns Quartermaster's current status.
+- `status({})` returns Quartermaster's current status: expanded `plans`,
+  `agents`, `workTypes`, quota `sources` (with `bankedResets` when published),
+  `bankedResetExpiryHorizonMs`, `boostedModels` when any
+  ([shape](PROVIDER_STRATEGY.md#boostedmodels-in-status-and-apidashboard)), and
+  `modules` when configured.
+- `quotaHistory({ kind?, sourceID, windowName, ... })` reads the archived quota
+  points, closed windows (`kind: "windows"`) or per-model rates
+  (`kind: "model-rates"`, which takes no paging fields).
+- `pruneUnattributed`, `pruneProject` and `pruneUnlisted` delete stored usage
+  rows and require their exact `confirm` value. Call them only for an explicit
+  user action.
 - `diagnoseSession({ sessionID })` reads bounded session/runtime diagnostics and
   cached availability without changing routing or sending inference. See the
   [diagnostic guide](../README.md#diagnose-the-handling-runtime).
-- `report({ since?, until?, limit?, offset?, refresh?, projectID? })` reads the
-  active project's bounded telemetry summary; `projectID` must match the active
-  project and is otherwise refused. `requestReport` adds timeout/response
-  validation. Plugin attribution uses the separate `reportPluginUsage` method.
+- `report({ since?, until?, limit?, offset?, refresh?, compact?, projects?, projectID? })`
+  reads a bounded telemetry summary. Usage is grouped across all projects;
+  budgets apply to the active project. A supplied `projectID` must match the
+  active project and is otherwise refused. `projects` passes host project names,
+  merged buckets and exclusions. `compact: true` omits `pluginAttribution`,
+  `planAttribution` and `breakdown`. `requestReport` adds timeout/response
+  validation and expects a full (not compact) report. Plugin attribution uses the separate `reportPluginUsage` method.
   A call that never became a host step, such as a direct Jev request, is
   submitted with `reportDirectUsage({ pluginID, pluginName, usageID, providerID,
   modelID, variant?, counts })`. `counts` requires `input` and `output`;

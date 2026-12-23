@@ -6,14 +6,12 @@ billing or complete event capture.
 
 ## Verified host contract
 
-The manifest pins `@opencode/plugin` and `@opencode/client` to **2.0.23**.
-The lockfile also resolves `@opencode/schema` to **2.0.23**. This records
-the locked schema, not a runtime host version gate; reverify upgrades. The upstream
-event/server source links below were reviewed against OpenCode tag
-[`v2.0.18`](https://github.com/anomalyco/opencode/tree/v2.0.18) and are retained
-as historical source references, not a claim that the current host runs that tag.
-Telemetry tests use the locked 2.0.23 types and synthetic events. The cited source
-commit is [`cd9a14a6b688d4021bee381dfd39d2cef9c0f862`](https://github.com/anomalyco/opencode/commit/cd9a14a6b688d4021bee381dfd39d2cef9c0f862):
+The manifest and lockfile pin `@opencode/plugin` and `@opencode/client` to
+**2.5.1** (`@opencode/schema` resolves to the same). This is the locked schema,
+not a runtime host version gate; reverify upgrades. Each token record's
+`hostContractVersion` is the fixed label `2.0.18`, the OpenCode tag
+[`v2.0.18`](https://github.com/anomalyco/opencode/tree/v2.0.18) whose sources
+are referenced here:
 
 - [`session-event.ts`](https://github.com/anomalyco/opencode/blob/v2.0.18/packages/schema/src/session-event.ts)
   defines step, retry, and compaction events.
@@ -235,7 +233,7 @@ unfiltered. The offline report cache does not include `modelVersions`.
 
 ## Observed model performance
 
-Timing uses only live step evidence in the locked 2.0.23 schema. The dispatch
+Timing uses only live step evidence in the locked 2.5.1 schema. The dispatch
 boundary is `session.step.started.data.started`; latency ends at the envelope
 `created` of the first observed nonempty `session.text.delta`. This is observed
 time to first visible text (TTFT), not provider-internal first token latency.
@@ -406,9 +404,12 @@ events retained for 180 days in the `quartermaster:banked-reset:v1:` keyspace
 (one record per source, no prompt, session, or response content). A source's
 first defined `bankedResets` observation is a baseline only and emits no events;
 `undefined` never changes state and `[]` means checked with none banked.
-Observations are keyed by `(kind, model, expiresAt)` and ordered by the source's
-`checkedAt`: repeated or older clocks are ignored. A new key or count increase
-is `earned`; a count decrease or a disappearance before `expiresAt` (or with a
+A reset is identified by `(kind, model)`; its expiry is metadata, so a changed,
+added or dropped expiry date alone is not an event (entries sharing an identity
+add their counts and keep the soonest known expiry). Earned/used pairs that
+differ only in whether an expiry was known, stored for one observation, are
+dropped on read. Observations are ordered by the source's `checkedAt`: repeated
+or older clocks are ignored. A new identity or count increase is `earned`; a count decrease or a disappearance before `expiresAt` (or with a
 null expiry) is `used` (used or removed; Quartermaster cannot tell spent from
 revoked and never spends resets); a full disappearance at/after `expiresAt`
 (within a 5-minute clock tolerance) is `expired`, meaning only that the entry
@@ -417,7 +418,8 @@ reads count: a source that is unauthenticated or reports an `error` never
 changes state (staleness is not gated), and a `checkedAt` more than 5 minutes
 in the future is ignored. Each accepted observation rewrites the source record
 with the latest clean window snapshot and observation clock, but `lastCheckedAt`
-stays the time of the last inventory or event change, not the last check. A damaged
+stays the time of the last inventory (including expiry) or event change, not the
+last check. A damaged
 stored inventory keeps its events and re-baselines on the next read. Because
 `parseBankedResets` drops malformed entries and keeps at most 20, an entry
 dropped or truncated upstream can look like a disappearance (`used`). The additive
@@ -445,9 +447,7 @@ are omitted on `earned` and `expired` events, on existing stored events (no
 migration), when no drop is corroborated, when the prior reading is
 missing/stale/errored or has a null or unparseable `resetsAt`, when the target
 window is ambiguous or unidentifiable (including `claude-agent` `general`
-resets, whose scope the provider does not state), when an entry appears
-re-keyed in the same observation (e.g. `expiresAt` changing from `null` to a
-date), or when two separate `used` events in one observation claim the same
+resets, whose scope the provider does not state), or when two separate `used` events in one observation claim the same
 window. The ledger stores the latest clean window snapshot and pending drops in
 the source record, rewritten on every new observation (so a repeated snapshot is
 ignored by its observation clock, and `lastCheckedAt` stays the last change
@@ -485,8 +485,7 @@ historical choice. Error rows without verified
 session-to-project attribution are omitted and `unattributedExcluded` is true;
 error counts are retained observations, not a complete history.
 Budget windows read the project's retained rows directly from storage on every
-configured refresh (not from the in-memory raw rows; the assignment-warning gate
-reads only the newest 1,000), not the report's since/until filter, so a write
+configured refresh (not from the in-memory raw rows), not the report's since/until filter, so a write
 that left no change marker is enforced on the next refresh; observed usage is a
 lower bound, `complete` is false, and remaining tokens are unknown.
 
@@ -548,7 +547,7 @@ provider polling. Rates are current user-configured values, so the report's
 
 ### Totals, retention and archived usage
 
-Reports now read every retained host row, not only the newest 10,000. Explicit
+Reports read every retained host row. Explicit
 ledger `limit` requests still return the newest requested rows. Host and direct
 ledger scans use 1,000-row cursor pages and yield to the event loop between
 pages; headline accumulation also yields every 1,000 steps. Session joins and

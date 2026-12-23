@@ -11,11 +11,11 @@ npm run typecheck
 The integration test is synthetic: it sends duplicate terminal host-event
 fixtures through `consumeTokenEvents`, persists them in the project-partitioned
 ledger, and reads them through the registered reporting RPC. Its assertions
-check event-ID upsert behavior, project isolation, lower-bound totals, retry
-timestamps, incomplete budget semantics, and that the RPC response omits host
-event IDs. Other telemetry tests cover unknown project/model attribution,
-retention/restart, and concurrent writes; malformed requests and the absent-RPC
-outcome are asserted in `test/rpc.test.ts` (lines 238 and 265).
+check event-ID upsert behavior, cross-project usage totals, lower-bound totals,
+incomplete budget semantics, and that the RPC response omits host event IDs.
+Other telemetry tests cover unknown project/model attribution, retention/restart,
+and concurrent writes; unbounded or cross-project `projectID` requests and the
+absent-RPC outcome are asserted in `test/rpc.test.ts`.
 
 ## Live-host status
 
@@ -33,10 +33,10 @@ prompts, credentials, raw errors and session/message IDs.
 - The live event stream has no cursor/replay recovery; missed events remain
   missing and report totals are incomplete lower bounds.
 - The collector does not infer a step's provider/model from the current
-  session model. Direct calls and unattributed sessions remain unknown.
+  session model. It takes them from the step's start event, or else from that
+  step's own assistant message; direct calls and unmatched steps remain unknown.
 - Retry errors are best-effort observations with local timestamps; there is no
-  durable host request ID for replay deduplication. Only verified session
-  project attribution is included in project reports.
+  durable host request ID for replay deduplication.
 - Budget reports never claim a hard cap or known remaining capacity.
-- The RPC is scoped to its active project context; the handler has no caller
-  identity for cross-project authorization.
+- Report usage is grouped across all projects, while budgets are scoped to the
+  active project. The handler has no caller identity for authorization.

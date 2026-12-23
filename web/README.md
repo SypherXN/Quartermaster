@@ -1,79 +1,71 @@
 # Opt-in local tools
 
-These tools require a repository checkout; they are not included in the installed
-plugin archive. Loading that checkout starts the gateway on `127.0.0.1` port
-`4175` (`QUARTERMASTER_LOCAL_UI_PORT`). Set `QUARTERMASTER_LOCAL_UI=0` to keep
-it from starting. A port that is already accepting connections is left as it is.
-The process a checkout load starts stops when that host exits.
-Startup does not open a browser and does not start an OpenCode server. It uses
-the loaded project's directory and the existing loopback service credentials.
-An installed archive has no page to serve, so it does not start the gateway.
+Loading the plugin, from a repository checkout or an installed archive, starts the
+gateway on `127.0.0.1` port `4175` (`QUARTERMASTER_LOCAL_UI_PORT`). Set
+`QUARTERMASTER_LOCAL_UI=0` to keep it from starting. A Quartermaster gateway
+already on that port is reused; any other listener there is reported as a warning.
+The process a plugin load starts stops when that host exits. Startup does not open
+a browser and does not start an OpenCode server. It uses the loaded project's
+directory and the host's own loopback endpoint or the registered OpenCode service.
+`config.html` is in the repository only.
 
-## Reports and local gateway
+## Local gateway
 
-Open `index.html` to import a saved report without a server. The dashboard has four
-bookmarkable views: **Overview**, **Plans**, **Providers & models**, and **Quota**.
-For live information and explicit configuration editing, use the local gateway. A checkout load starts it. It stays bound
-to one configured project; it does not follow active-project switches.
+The dashboard has seven bookmarkable views: **Overview**, **Usage**, **Plans**,
+**Routing**, **Providers & models**, **Quota**, and **Settings**. It gets its data
+from the local gateway, which stays bound to one configured project; it does not
+follow active-project switches.
 
-From the repository root, configure these environment variables:
+To start it manually from the repository root, use these environment variables:
 
 | Variable | Value |
 | --- | --- |
-| `OPENCODE_URL` | Existing server URL using `127.0.0.1`, such as `http://127.0.0.1:4096`. Optional when the local OpenCode service registration is present. |
-| `OPENCODE_TOKEN` | That server's local-service password; keep it out of shared history. Optional when the registration includes it. |
-| `QUARTERMASTER_PROJECT_DIR` | Absolute directory of the intended project |
+| `OPENCODE_URL` | Existing loopback server origin, such as `http://127.0.0.1:4096`. Set it together with `OPENCODE_TOKEN`, or set neither to use the registered local OpenCode service. |
+| `OPENCODE_TOKEN` | That server's local-service password; keep it out of shared history. |
+| `QUARTERMASTER_PROJECT_DIR` | Absolute directory of the intended project; required for a manual start |
 | `QUARTERMASTER_LOCAL_UI_PORT` | Optional gateway port; defaults to `4175` |
+| `QUARTERMASTER_NODE` | Optional Node executable for a plugin load whose host process is not Node; otherwise Node is looked up |
 
-A checkout load stops its gateway when that host exits. `npm run local-ui` can start it manually and leaves that process running until you stop it. Unless `QUARTERMASTER_LOCAL_UI_OPEN_BROWSER=0`, the manual start opens the plans view. Open the printed loopback URL. Opening Quota reads the provider-quota snapshot once; **Refresh quota** reads it again. Opening Providers & models reads the catalog once; **Refresh catalog** reads it again. Catalog entries are metadata, not proof that a provider is connected or
+`npm run local-ui` starts the gateway manually and leaves that process running until you stop it. Unless `QUARTERMASTER_LOCAL_UI_OPEN_BROWSER=0`, a manual start in a terminal opens the Plans view. Opening Providers & models, Plans, or Routing reads the catalog once; **Refresh catalog** reads it again. Catalog entries are metadata, not proof that a provider is connected or
 authenticated. A page opened as a file does not fetch. These reads do not run inference or recovery
 probes. Status reads may read quota sources; quota timestamps identify freshness,
-and rereading does not guarantee new observations. Stop a manual gateway when finished.
-It does not start an OpenCode server.
+and rereading does not guarantee new observations. While the page is visible,
+Overview, Usage, Routing, and Quota reread every 30 seconds.
 
-**Working offline? Import a report** is a secondary control on Overview. It reads
-the report in the browser and displays partial telemetry and routing information;
-it does not invent catalog entries or account quota from that report.
+**Overview** shows observed tokens, plan and catalog-provider counts, estimated
+cost, and banked resets with a suggestion on when to use each. The **Estimated
+cost** stat prefers the host's own per-step USD total and says when steps have no
+figure; the catalog estimate is the fallback.
 
-Overview also has a **Sessions ledger**: one row per root session, with its
-subagents rolled in and identified by a hashed session key rather than a session
-id, sorted by host-reported USD and limited to 25 rows. A root with any missing
-step cost stays **unknown** and sorts after the priced rows. When more exist,
-the page says how many are not listed. Each row shows messages, that host cost,
-observed tokens, cache hit rate (cache read divided by cache read plus cache
-write), the child sessions' share of tokens and host cost, cached share,
-context occupancy as a bar with a percentage (or **unknown**), a character
-split of the session's current context (user, assistant, tool, other), model,
-and last seen in local time. The cache-hit title splits cache writes into the
-first write after a compaction in that session and every other write. It does
-not guess any other cause. The **24h**,
-**7 days**, **30 days**, and **All** buttons reload the dashboard for that range
-and keep the choice in the URL hash. If the reload fails, the previous snapshot
-stays and the status line says so. **Export usage CSV** saves the rows shown,
-plus the raw token fields, the host-reported step cost, the cache hit rate and
-write split, the child share, and the character split, as a file from the
-browser; it makes no request. The **Estimated cost** stat
-prefers the host's own per-step USD total and says when steps have no figure;
-the catalog estimate is the fallback. **Plugin-reported calls**
-lists counts a plugin submitted for a request that never became a host step.
-Those rows stay separate from the session total. **Compaction by model** lists
-the summarizer's own tokens beside the model that ran the compaction and that
-model's context window. Those counts stay out of the session total, cost, and
-budgets. In Settings, a budget
-with a USD limit shows used, limit and remaining. If the cost cannot be fully
-priced, it says unknown instead of a number. Budgets always count all history,
-whatever range is selected. Token-only budgets read as before.
+**Usage** has Models, Projects, Agents, Providers, and Plugins tabs. The **24h**,
+**7 days**, **30 days**, and **All** buttons set the range and keep the choice in
+the URL hash. If a reload fails, the previous snapshot stays and the status line
+says so. Models shows cost quality, a by-model table (split by concrete Claude
+version where known), the models behind each alias, and **Compaction by model**
+(the summarizer's own tokens, outside the session total, cost, and budgets).
+Opening a project or agent row lists up to 25 of its root sessions, with
+subagents rolled in: messages, turns, tokens, cache hit rate, context occupancy,
+child token share, cache writes (after a compaction and other), and last seen.
+**Export usage CSV** on Projects saves the project rows shown, without a request.
+**Plugin-reported calls** on Plugins are counts a plugin submitted for requests
+that never became a host step; they stay separate from session totals.
 
-The gateway listens on IPv4 loopback and accepts only a `127.0.0.1` upstream. It
-keeps credentials server-side, using Basic `opencode:<token>` authentication.
+In Settings, a budget with a USD limit shows used, limit and remaining. If the
+cost cannot be fully priced, it says unknown instead of a number. Budgets always
+count all history, whatever range is selected.
+
+The gateway listens on IPv4 loopback and accepts only a loopback upstream. It
+keeps credentials server-side, using Basic authentication.
 It validates the fixed directory's project ID and rejects mismatched reports.
-Its routes are limited to dashboard/catalog reads, reports and project-options load/apply, not arbitrary
-proxy requests.
+Its routes are limited to health, dashboard, status, catalog, quota-history and
+report reads, project-options load/apply, and `POST /api/prune-unlisted` (deletes
+stored usage for projects the host no longer lists), not arbitrary proxy
+requests.
 
 **Use only on a trusted machine.** Other local processes or users can access
 these reads and writes. Do not forward the port or put credentials in the
 browser. Reports and options are sensitive. Reports are read-only, but explicit
-**Apply plans** can write the winning settings file through the server-side
+**Apply changes** can write the winning settings file through the server-side
 writer; it does not switch active session models.
 
 ## Live options editing
@@ -91,7 +83,7 @@ at the end of that category and assigns it there. Choosing a category in the
 filter shows that group. Categories do
 not change routing or the saved file. Plans has three tabs: Plans for chains, Agent bindings for agent assignments, and Modules for each module's ordered chain and cooldowns. Modules use the same browser-only category panel as Plans: filter, collapsed headings, and a create row under New category. These categories do not change the saved file. Each agent binding is a text field that opens a dropdown of existing plan names. Typing filters that dropdown. A name that is not listed yet stays marked until that plan exists. Agents can be grouped with categories kept in this browser, separate from plan categories. Those headings start collapsed. Expand a heading to show the agents under it during the session, and both agents and category headings can be dragged by their `⋮⋮` handle to reorder; the heading arrows move a category without a mouse. Dropping an agent on another agent moves it before that agent, and dropping one on a category heading puts it at the end of that category and assigns it there. Choosing a category in the filter shows that group. Agent categories do not change routing or the saved file. Work-type bindings are not edited on this page; a loaded file still keeps them.
 
-**Routing** previews each strategy against the newest quota snapshot. Like the router, the preview paces no window over more than seven days, leaves unreadable windows out of fresh pace and headroom, counts a window with no reset time toward headroom, and treats Antigravity Gemini windows as full from 99.5%. Reset soonest and Balanced pace sort only on fresh quota (cached or out-of-date figures are still shown but rank last), and a reset time that has passed is ignored. Category previews put preferred providers from Settings where the router does: first on In order, Reset soonest and Balanced pace, and only as a tie-break on the others. When `preferExpiringBankedResets` is on, the router puts eligible models with a usable banked reset first, however far away its expiry is, so the current window is used up sooner. The soonest expiry leads; resets with no reported expiry come after dated ones. Affected rows are highlighted and labelled **reset priority** with the expiry time, or "no expiry reported", across every strategy card and category preview. On provider-ranking cards the provider row stays in its strategy rank and names the affected model(s); on In order and Categories the affected models move to the front and weighted shares are marked as overridden. This comes from `boostedModels` in the newest `GET /api/workspace-status` or `GET /api/dashboard` response and disappears when the model is no longer listed there (it became ineligible, for example full or rate-limited, or the reset was used), when the reset expires, or when no read has succeeded for five minutes. `bankedResetExpiryHorizonMs` only sets when a reset is flagged as expiring soon. A session's current model or a manual pin can still come first. **Refresh routing** reads the quota status again; it does not read the report.
+**Routing** has Strategies and Categories tabs; category edits join the same draft. Strategies previews each strategy against the newest quota snapshot. Like the router, the preview paces no window over more than seven days, leaves unreadable windows out of fresh pace and headroom, counts a window with no reset time toward headroom, and treats Antigravity Gemini windows as full from 99.5%. Reset soonest and Balanced pace sort only on fresh quota (cached or out-of-date figures are still shown but rank last), and a reset time that has passed is ignored. Category previews put preferred providers from Settings where the router does: first on In order, Reset soonest and Balanced pace, and only as a tie-break on the others. When `preferExpiringBankedResets` is on, the router puts eligible models with a usable banked reset first, however far away its expiry is, so the current window is used up sooner. The soonest expiry leads; resets with no reported expiry come after dated ones. Affected rows are highlighted and labelled **reset priority** with the expiry time, or "no expiry reported", across every strategy card and category preview. On provider-ranking cards the provider row stays in its strategy rank and names the affected model(s); on In order and Categories the affected models move to the front and weighted shares are marked as overridden. This comes from `boostedModels` in the newest `GET /api/workspace-status` or `GET /api/dashboard` response and disappears when the model is no longer listed there (it became ineligible, for example full or rate-limited, or the reset was used), when the reset expires, or when no read has succeeded for five minutes. `bankedResetExpiryHorizonMs` only sets when a reset is flagged as expiring soon. A session's current model or a manual pin can still come first. **Refresh routing** reads the quota status again; it does not read the report.
 
 The separate **Settings** page holds general workspace and routing options, including the cooldown floor. Plans and Settings share one draft; Apply changes or Cancel edits on either page acts on the whole draft. Shared pools and recovery probes stay on Providers & models, below the catalog, and edit that same draft.
 
@@ -124,8 +116,8 @@ variant. Preferred models stay inside their provider's own list and sort above
 the rest; **Preferred models only** hides every other model. Saved IDs absent
 from the current catalog stay stored but are not listed.
 
-Preferred IDs are listed first in Plans' native suggestions; all other catalog
-models and custom text entry remain available. Saving preferences does not rebuild
+Plans' model suggestions list categories, then preferred IDs, then the rest of the
+catalog; custom text entry remains available. Saving preferences does not rebuild
 plan inputs or discard unsaved edits. Shortlists are local to this browser and
 origin (including the gateway port), not shared with OpenCode or other browsers.
 Storage errors or malformed data are reported visibly and disable editing rather
@@ -152,20 +144,29 @@ card keeps the ordered chain visible and can be opened independently.
 
 ## Reading quota
 
-Quota lists provider windows only: name, percent used, window state, and provider
-reset. It does not show observed tokens, estimated cost, the unattributed telemetry
-bucket, catalog providers that have no quota source, or Quartermaster cooldowns.
-Observed token usage stays on Overview until a usage page is added.
+Quota has four tabs. **Usage** lists provider windows (name, percent used, window
+state, and provider reset) with banked resets and their history. **Estimates**
+shows forecasts and API-equivalent dollar estimates per window, **Efficiency**
+compares models' quota use, and **Window usage** charts how much of each closed
+window was used. Quota does not show observed token totals, catalog providers
+that have no quota source, or Quartermaster cooldowns.
 Reset timestamps include both local absolute time and relative time;
 they describe the loaded snapshot, not a countdown. Unknown, stale, unsupported,
 and missing readings stay explicit. No missing quota percentage or reset is guessed.
-If telemetry is unsupported or unavailable, the latest dashboard clears older
-report values and displays the report error. Project identity, routing plans,
-bindings and quota windows remain independently available. Quartermaster cooldowns stay in the snapshot and are not shown on Quota.
+If a later dashboard read returns no telemetry, the last report stays on screen
+and the status line shows the report error. Project identity, routing plans,
+bindings and quota windows remain independently available.
+
+### Value per banked reset
+
+Shown in **Quota** → **Banked reset history**.
+
+A reset is identified by its kind and model; a change of expiry date alone is not
+an event. A **used / removed** entry means a reset disappeared before expiry. It may not have been spent. Each window shows the percentage used before a drop that looked like a reset ahead of its scheduled reset (either on the removal poll within 15 minutes, or captured up to 6.5 hours earlier when inventory stayed cached). Timing is the only link, so a figure can be wrong (for example, after an account switch or a provider correction). A drop does not tell us how much quota the reset restored. Read each window separately, even when multiple resets disappeared together. Events without a corroborated drop have no figure.
 
 ## Saving plans
 
-**Apply plans** saves the winning `quartermaster.jsonc` when that file is known,
+**Apply changes** saves the winning `quartermaster.jsonc` when that file is known,
 including a user or ancestor file outside the project. Load, Apply, Cancel, and
 Download stay disabled while a load or save is in flight. Cancel discards idle,
 unsaved edits; it cannot cancel a submitted Apply request. Controls return after
@@ -216,19 +217,15 @@ report grant remains read-only. This local gateway does not provide that
 active-project bridge. See the [options RPC contract](../docs/PLUGIN_INTEGRATION.md#configuration-editing-capability)
 and [historical bridge evidence](../docs/OPENCHAMBER_BRIDGE.md).
 
-### Value per banked reset
-
-In **Quota → Banked reset history**, a **used / removed** entry means a reset disappeared before expiry. It may not have been spent. Each window shows the percentage used before a drop that looked like a reset ahead of its scheduled reset (either on the removal poll within 15 minutes, or captured up to 6.5 hours earlier when inventory stayed cached). Timing is the only link, so a figure can be wrong (for example, after an account switch or a provider correction). A drop does not tell us how much quota the reset restored. Read each window separately, even when multiple resets disappeared together. Older entries and events without a corroborated drop have no figure.
-
 ## Checking the layout without a gateway
 
-Open `index.html` directly. It does not fetch anything. In the browser console, `render`, `renderCatalog`, and `renderDashboard` accept local objects. Use fixture ids such as `fixture`. Then set `location.hash` to `#overview`, `#plans`, `#providers`, or `#quota`. `#usage` opens Quota.
+Open `index.html` directly. It does not fetch anything. In the browser console, `renderCatalog` and `renderDashboard` accept local objects. Use fixture ids such as `fixture`. Then set `location.hash` to `#overview`, `#usage`, `#plans`, `#routing`, `#providers`, `#quota`, or `#settings`.
 
 `renderDashboard` accepts `{apiVersion:1, projectID, generatedAt, plans, agents, workTypes, availability, report, reportError?, cooldowns?}`. `report` can be a valid telemetry report or `null`; status plans and project identity do not depend on it. `availability.sources` is keyed by provider, with `usedPercent`, `resetsAt`, `stale`, and `checkedAt` on source windows/readings. `cooldowns` entries have `providerID`, `modelID`, and `until` in epoch milliseconds. `renderCatalog` accepts `{apiVersion:1, generatedAt, providers:[{id,name,models:[{id,name,enabled?,reasoning?,variants:[string],limit?,cost?}]}]}`. A boolean `reasoning` value wins. Otherwise the thinking badge reads known effort IDs and Cursor effort suffixes; unrecognized names stay unknown. Missing percents, resets, prices, and cooldowns stay unknown.
 
 Opening Quota or Providers through the local gateway fetches that page once. Refresh calls `GET /api/workspace-status` or `GET /api/providers` again. A file page does not fetch, and those routes are not required for the console fixtures.
 
-Routing and Quota open, poll and refresh with `GET /api/workspace-status`, which returns quota, plans and reset-soon models without the telemetry report, so a slow report does not hold them back. Overview and Usage read `GET /api/dashboard`. Until that answers, their figures say they are loading. Returning to them, or opening Settings after Routing or Quota has read status, reads the report again if it is 30 seconds old or predates applied options. If the gateway answers 404 for the status route, the page uses `GET /api/dashboard` everywhere until it is reloaded. **Refresh workspace** is the button that forces a report rebuild.
+Routing and Quota open, poll and refresh with `GET /api/workspace-status`, which returns quota, plans and reset-priority models without the telemetry report, so a slow report does not hold them back. Overview and Usage read `GET /api/dashboard`. Until that answers, their figures say they are loading. Returning to them, or opening Settings after Routing or Quota has read status, reads the report again if it is 30 seconds old or predates applied options. If the gateway answers 404 for the status route, the page uses `GET /api/dashboard` everywhere until it is reloaded. **Refresh workspace** is the button that forces a report rebuild.
 
 ## Verification limits
 

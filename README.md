@@ -78,19 +78,20 @@ alone, not a full OpenCode config. For other config locations, see
 
 On an OpenChamber build that includes the Quartermaster panel, allow `quartermaster` to read reports and `quartermaster-options` to save. The read grant cannot save. The panel is part of OpenChamber, not this package. See [the bridge](docs/OPENCHAMBER_BRIDGE.md).
 
-Loading a checkout starts the local page at `http://127.0.0.1:4175/` without opening a browser, and that process stops when the host exits. A listener that is already up is left alone. Set `QUARTERMASTER_LOCAL_UI=0` to skip it. `npm run local-ui` starts it manually and leaves it running until you stop it. See [`web/README.md`](web/README.md).
+Loading the plugin, from a checkout or an installed archive, starts the local page at `http://127.0.0.1:4175/` without opening a browser, and that process stops when the host exits. A listener that is already up is left alone. Set `QUARTERMASTER_LOCAL_UI=0` to skip it. `npm run local-ui` starts it manually and leaves it running until you stop it. See [`web/README.md`](web/README.md).
 
 ### Package policy and updates
 
-The archive includes compiled JavaScript, type declarations, public docs and the
-MIT license. It excludes source/tests, examples, the web UI and local state.
+The archive includes compiled JavaScript, type declarations, public docs, the
+local page (`web/index.html`) and the MIT license. It excludes source, tests,
+examples, the other `web/` files and local state.
 Links to examples/web refer to the repository, not archive contents. To load a
 checkout directly, run `npm ci` for dependencies and register the plugin by
 path: the host loads the root `index.ts`, which re-exports the TypeScript
 source, so no build is needed. `npm run build` produces the `dist` files that
 the packaged `index.js` main and the `./rpc` export use.
 
-The plugin/client dependencies are pinned to 2.0.23. This is not the running
+The plugin/client dependencies are pinned to 2.5.1. This is not the running
 OpenCode server version. The recorded private archive passed Windows standalone
 OpenCode 2.0.27, Ubuntu standalone 2.0.26, and stock OpenChamber 2.3.1 with managed
 OpenCode 2.0.27. See the [exact archive and tested matrix](docs/DEPLOYMENT.md#verified-private-artifact-2026-10-13).
@@ -146,7 +147,9 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   `pick.by: "weighted-pace"` distributes independent session assignments in
   proportion to the square root of remaining headroom — 100 minus the most-used
   window's percentage — counting each provider once. The square root pulls the
-  split toward equal, so one provider's lead does not dominate. Window length is
+  split toward equal, so one provider's lead does not dominate. A source that
+  reports two or more window families (such as `antigravity`) draws once per
+  family instead. Window length is
   excluded, so a freshly reset 5-hour block does not outbid a monthly allowance.
   A provider behind its monthly allowance — about twice a weekly one, so 50% must
   be spent with a week to go — gets `1 + deficit/25` times the weight.
@@ -159,8 +162,8 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   preference that usage can still overturn. Set explicit numbers with
   `pick.weights`, keyed `providerID/modelID`; a model left out keeps `1`, and
   without any weights each step down the list keeps half the weight of the one
-  above it. Both new strategies require authenticated, error-free
-  quota observations no older than five minutes; missing evidence sorts last.
+  above it. Every quota-based strategy uses only authenticated, error-free
+  observations no older than five minutes; missing evidence sorts last.
   Automatic
   routing keeps the exact model (and variant) it last assigned or confirmed at
   admission inside its category for up to an hour of idle time; earlier plan
@@ -171,14 +174,15 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
 - **Work types:** `workTypes` maps a work-type name to an existing plan. The
   `select` RPC checks the work-type binding before the agent binding; an
   unknown alias falls back to the agent binding.
-- **Quota:** `usageSources` maps provider IDs to `go`, `codex`, `cursor`, or `claude-agent`. Claude Agent windows come from the quota plugin's observed rate-limit metadata; until it observes a Claude call, quota stays unknown. Older snapshots without Claude remain supported.
+- **Quota:** `usageSources` maps provider IDs to `go`, `codex`, `cursor`, `claude-agent`, or `antigravity`. Claude Agent windows come from the quota plugin's observed rate-limit metadata; until it observes a Claude call, quota stays unknown. Snapshots without the `claude-agent` or `antigravity` sources remain valid.
   Limits skip all mapped models except explicit `quotaExemptModels` (fully
   qualified IDs, all variants). Only fresh, confirmed `limited` usage skips a
   model; absent, stale, or unusable usage reads as available and stays a
   candidate. Estimated resets alone do not restore eligibility. Unmapped
    providers are unaffected by quota status.
-   Automatic routing can use the full quota: numeric usage blocks at 100%,
-   or earlier if the provider reports a limit. There is no reserved 10% buffer.
+   Automatic routing can use the full quota: numeric usage blocks at 100%
+   (Antigravity Gemini windows at 99.5%), or earlier if the provider reports a
+   limit.
    The Quota page's Estimates tab forecasts time to 100% usage from fresh percentage
    observations spanning at least 15 minutes, using up to one hour of recent readings.
     Forecasts stay separate from reported resets. Only the opt-in
@@ -224,14 +228,23 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   refers to the 5-hour window only and is ignored by routing on every source; it
   still shows on the dashboard and in history. Eligibility, cooldowns, blocking, group
   scores, pins, and plan slot order are unchanged, and Quartermaster never
-  spends a reset.
+  spends a reset. The local page labels promoted models **reset priority**.
+- **Banked reset history:** Quota lists when resets were earned, used (or
+  removed) or expired, kept for 180 days (up to 500 events per source). A used reset can
+  show the [value recorded per window](web/README.md#value-per-banked-reset).
+- **Allowances and budgets:** `goAllowanceTier` (`go`, `go-plus` or `go-teams`;
+  unset by default) and `planAllowances` (`providerID/modelID` to monthly
+  dollars, overriding the catalog) feed only Quota → Efficiency, never routing.
+  `tokenRates` sets your own per-million prices and `budgets` defines advisory or
+  strict limits; see [token budgets](docs/TOKEN_BUDGETS.md).
 - **Preferred providers:** `providerPriority` lists provider IDs, most preferred
   first (default `[]`). Inside `in-order`, `reset-soonest`, and `pace`
   categories it moves listed providers ahead of other models, whereas inside
   `weighted-pace`, `weighted-priority`, and `window-protection` categories it
   acts as a tie-breaker (ahead of `pick.path`) so quota and weight signals still
-  govern selection. Plan slot order, eligibility, and cooldowns are unchanged,
-  and an empty list changes nothing.
+  govern selection. An entry may be `providerID:family` (such as
+  `antigravity:gemini`) to rank one model family. Plan slot order, eligibility,
+  and cooldowns are unchanged, and an empty list changes nothing.
 - **Shared rate limits:** `sharedRateLimits` lists groups of fully qualified
   model IDs that share one limit bucket. A temporary rate limit or confirmed
   quota error on any member cools the whole group for `providerCooldownMs`.
@@ -328,7 +341,8 @@ stored history continue; removing an entry restores visibility. Budgets,
 routing and error counts are unchanged. Direct report RPC callers retain their
 existing caller-supplied project view. Only projects currently listed by the
 host can be matched; use their canonical directory spelling (no symlink
-resolution). User ignores never change the projects retained by **prune unlisted**.
+resolution). User ignores never change the projects retained by the
+`pruneUnlisted` RPC.
 If settings cannot be read, user exclusions are not applied.
 
 ### Direct-call module profiles
@@ -607,7 +621,7 @@ catalog for later assignments, not an active response.
 
 OpenCode keeps a session's selected model separate from its agent. At an idle prompt boundary, Quartermaster selects from a bound agent's current plan, awaits `switchModel` if needed, and confirms the authoritative selection before admission. An out-of-plan default or changed model/variant does not imply a manual opt-out. `/qm-manual` preserves host choices at admission and retry selection until `/qm-auto` resumes; the opt-out is scoped to the stored project/session/agent and survives plugin reload. Agent changes and session deletion clear old ownership. Failed ownership reads, no eligible model or an unconfirmed switch reject automatic admission and release reservations.
 
-Quartermaster does not switch an active primary response for queued/steered input or spend inference to choose a route. Automatically owned bound primary requests now recheck ownership, plan membership and availability in `model.request`, before acquiring an exclusive request lease or sending. A stale/ineligible captured model is rejected and its reservation released; no model or HTTP request is rewritten. Manual opt-outs, unbound agents and auxiliary requests bypass this safety guard. Health uses the existing five-second cache and usage remains cached, so this is not continuous availability monitoring. Execution-boundary reselection remains unsupported on stock OpenCode 2.0.26: after rejection, send again when idle to select a fallback. The prompt hook runs at enqueue; execution hooks cannot replace the captured model. Configured subagents receive the agent transform, but direct generation/custom reviewer paths are not automatically covered by an agent name. Transforms replay in registration order: later transforms may override Quartermaster. Load it after model transforms it should take precedence over.
+Quartermaster does not switch an active primary response for queued/steered input or spend inference to choose a route. Automatically owned bound primary requests recheck ownership, plan membership and availability in `model.request`, before acquiring an exclusive request lease or sending. A stale/ineligible captured model is rejected and its reservation released; no model or HTTP request is rewritten. Manual opt-outs, unbound agents and auxiliary requests bypass this safety guard. Health uses the existing five-second cache and usage remains cached, so this is not continuous availability monitoring. Execution-boundary reselection remains unsupported on stock OpenCode 2.0.26: after rejection, send again when idle to select a fallback. The prompt hook runs at enqueue; execution hooks cannot replace the captured model. Configured subagents receive the agent transform, but direct generation/custom reviewer paths are not automatically covered by an agent name. Transforms replay in registration order: later transforms may override Quartermaster. Load it after model transforms it should take precedence over.
 
 Safe, correlated primary failures can select a remaining eligible backup during a host-approved native retry and create a scoped outage/rate-limit cooldown. Quartermaster does not create another retry loop or change the host's retry approval/delay. Auth, confirmed quota, cancellation and generic errors do not create outage cooldowns or select a backup. Other owned outcomes can use the reportFailure/reportSuccess RPCs. Cooldowns persist; recovery affects a later automatic admission, never an idle session or active response. Availability refresh reads cached usage and configured loopback health, not provider APIs.
 
@@ -623,20 +637,11 @@ reselection when queued input begins execution. It can retain a still-eligible
 captured model; an ineligible automatic selection is rejected before sending
 and must be resent when idle. Queue safety is not queue reselection.
 
-Earlier managed-host checks on 2.0.26 covered automatic routing, manual
-opt-out/resume, native children and rejected admission. Switch-failure cleanup
-used an injected client exception, not a naturally occurring host rejection.
-
-The recorded lifecycle checks cover persistent manual choices, child idle turns,
-cancellation, reload/deletion and independent project/plugin instances. They do
-not establish cross-instance lease coordination or live quota-driven recovery.
-Fixtures use unique provider IDs rather than clearing production cooldowns.
-
 With explicit authorization and `OPENCODE_PERMISSION_REVIEWER_HOST_URL` pointing at the actual loopback receiving server, run `node scripts/verify-managed-host-boundaries.mjs` for queued/tool-child checks, append `--ownership-only` for ownership/child idle-turn/cancellation checks, or `--failed-switch-only` for injected failure/cleanup. `--case=ownership`, `--case=cancellation` or `--case=toolChild` narrows the ownership run. These use the normal authenticated CLI, create disposable project sessions, write `boundary-proof.json` in the printed project directory, and stop their own fake provider. The default run currently exits nonzero for the known queue failure; it is a regression check, not a passing support claim.
 
 Append `--lifecycle-only` for backed-up scoped reload, deletion and two-project instance-isolation checks. It evicts only its disposable location through stock `/api/debug/location`, not every loaded location. For approved setup edits, run `node scripts/verify-managed-setup.mjs <global-pre-edit-backup> <project-pre-edit-backup>`: it checks only quota-map differences, registered IDs, cached usage, direct project options and a bounded credential-free NInfer health GET. No prompts or quota refresh are sent; sanitized evidence is saved under the approved temporary root. Confirm account mappings yourself: `openai -> codex` applies to a Codex OAuth account, not an arbitrary OpenAI API-key account.
 
-Keep one Quartermaster entry per document; ambiguous duplicates fail closed. Higher-priority registrations replace the whole lower-priority settings file, not individual keys. Global, ancestor, and pathless winners are readable and not writable. A pathless winner has no sibling file, so its settings are empty. Only a winning registration inside the project can be written, and the writer rewrites that `quartermaster.jsonc` without changing the OpenCode config. The current source project-options reader uses the receiving server's ordered native documents, including ancestor/global layers, when exact-server provenance is available. Inherited and inline winners are read-only; unavailable provenance refuses editing without guessing files or starting another server. See the [options RPC contract](docs/PLUGIN_INTEGRATION.md#configuration-editing-capability) for discovery and JSONC boundaries. This repair does not re-certify historical deployment archives. Back up config before authorized changes. The stock config watcher can reload other locations after a global edit; a scoped disposable-location eviction is preferable for fixture-only reloads. Auxiliary reviewer config is startup-read and needs an authorized runtime reload.
+Keep one Quartermaster entry per document; ambiguous duplicates fail closed. Higher-priority registrations replace the whole lower-priority settings file, not individual keys. Global, ancestor, and pathless winners are readable and not writable. A pathless winner has no sibling file, so its settings are empty. Only a winning registration inside the project can be written, and the writer rewrites that `quartermaster.jsonc` without changing the OpenCode config. The project-options reader uses the receiving server's ordered native documents, including ancestor/global layers, when exact-server provenance is available. Inherited and inline winners are read-only; unavailable provenance refuses editing without guessing files or starting another server. See the [options RPC contract](docs/PLUGIN_INTEGRATION.md#configuration-editing-capability) for discovery and JSONC boundaries. Back up config before authorized changes. The stock config watcher can reload other locations after a global edit; a scoped disposable-location eviction is preferable for fixture-only reloads. Auxiliary reviewer config is startup-read and needs an authorized runtime reload.
 
 The queued-input limit comes from [stock v2.0.26](https://github.com/anomalyco/opencode/tree/9b4ec5714d481559990db0a816d5dec19541a814):
 `packages/core/src/session/runner/llm.ts` resolves the model before promoting

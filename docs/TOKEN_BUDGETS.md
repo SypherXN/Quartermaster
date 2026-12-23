@@ -49,17 +49,15 @@ exactly. Rows that could belong to the budget but lack required attribution,
 or have missing counts, increment `unknownRecords` instead of being guessed
 into or out of the total.
 
-Current telemetry can associate some events with a host project, but the
-collector cannot reliably link provider/model identity to each step. It also
-has no verified plugin ownership: stored self-reported plugin claims are for
-reporting only and never count toward budgets. Project is the only currently
-supported budget dimension when its project ID is known. Provider/model/plugin
-targets are accepted configuration, not attribution evidence. Unknown project
-IDs likewise remain unknown. The live
-event stream has no replay/completeness watermark, so readings always report
+The collector records a step's host project and, when the step's start event or
+its assistant message names one, its provider and model. Project, provider and
+model budgets count those records; records without the needed attribution stay
+unknown. There is no verified plugin ownership: stored self-reported plugin
+claims are for reporting only and never count toward budgets. The live event
+stream has no replay/completeness watermark, so readings always report
 `complete: false`.
 `remainingTokens` is always `null`; `limitReached` is true only when the
-observed lower bound alone reaches the configured limit. Do not present these
+observed lower bound alone reaches a configured limit. Do not present these
 readings as complete usage or remaining capacity.
 
 A `limitUSD` reading adds `usedUSD`, `remainingUSD`, `costComplete` and
@@ -92,11 +90,8 @@ assignments, but cannot affect an active session or retroactively guarantee a
 cap. Consumer-plugin requests are outside this Quartermaster-owned warning
 boundary.
 
-Project is usable when the host session lookup supplies a project ID. A model
-budget is valid configuration, but is meaningful only for records with exact
-per-step provider/model correlation; the current collector leaves those IDs
-unknown, so this example currently reports unknown attribution rather than a
-model total:
+Project budgets need the host session lookup to supply a project ID. A model
+budget counts only records that name that exact provider and model:
 
 ```json
 {
@@ -119,8 +114,7 @@ model total:
 ```
 
 Plugin budgets are also accepted but unsupported: self-reported plugin claims
-do not establish verified ownership, so their usage remains unknown. A
-configured target does not make its dimension attributable.
+do not establish verified ownership, so their usage remains unknown.
 
 With no `budgets` configured, evaluation returns no readings and routing is
 unchanged. Invalid dimensions, targets, duplicate IDs, non-positive windows,

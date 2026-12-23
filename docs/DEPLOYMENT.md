@@ -8,7 +8,8 @@ development package is installed from a locally supplied archive.
 ## Prerequisites and archive
 
 - Node.js >=23.6 and npm for local installation; the archive contains compiled
-  JavaScript and declarations, not a build toolchain.
+  JavaScript, declarations and the local page, not a build toolchain. Loading it
+  starts that page on `127.0.0.1:4175`; `QUARTERMASTER_LOCAL_UI=0` skips it.
 - OpenCode V2 with awaited prompt admission and confirmed model switching.
   Record the actual server version, not just a CLI version.
 - For OpenChamber, use its actual managed server's ordinary authenticated
@@ -50,7 +51,7 @@ permissions, MCPs, agents and plugins; merge an entry, not a whole config file.
   installed relative/absolute destination path, never a maintainer checkout.
   Do not also enable an autoloaded copy.
 - The highest-priority Quartermaster registration wins. Its sibling `quartermaster.jsonc` replaces lower-priority settings **as a whole**, not per field. Repeat required plans, bindings and maps. Keep one matching entry per document; ambiguous duplicates fail closed. Non-empty `plugins[].options` is rejected. Omit plugin options, or leave them empty.
-- Native discovery searches ancestors and applies `.opencode` layers after direct files. The current source settings writer consumes the receiving server's ordered native documents rather than guessing that order. It reads comments and trailing-comma JSONC. It rewrites only `quartermaster.jsonc` beside a winning registration inside the project. Global, ancestor, and pathless winners are read-only. A pathless winner has no sibling file, so its settings are empty. A missing settings file means `{}`. The OpenCode config bytes stay unchanged. Unavailable exact-server provenance makes editing unavailable. See the [options RPC contract](PLUGIN_INTEGRATION.md#configuration-editing-capability) for the same-PID, no-start discovery boundary. This source repair does not re-certify previously recorded deployment archives.
+- Native discovery searches ancestors and applies `.opencode` layers after direct files. The settings writer consumes the receiving server's ordered native documents rather than guessing that order. It reads comments and trailing-comma JSONC. It rewrites only `quartermaster.jsonc` beside a winning registration inside the project. Global, ancestor, and pathless winners are read-only. A pathless winner has no sibling file, so its settings are empty. A missing settings file means `{}`. The OpenCode config bytes stay unchanged. Unavailable exact-server provenance makes editing unavailable. See the [options RPC contract](PLUGIN_INTEGRATION.md#configuration-editing-capability) for the same-PID, no-start discovery boundary.
 
 Define the agent **and** bind its exact ID; bindings do not create agents. Replace
 every `YOUR_...` below with enabled `providerID/modelID` values from the receiving
@@ -88,8 +89,8 @@ ones. No eligible candidate or an unconfirmed switch rejects automatic admission
 
 Usage integration is optional. Map actual provider IDs with `usageSources` only
 after verifying `opencode-usage.status({})`: `opencode-go -> go`, OAuth
-`openai -> codex` (not an API-key account), `cursor -> cursor`, and
-`anthropic -> claude-agent`. Do not invent quota from an absent mapping. When any
+`openai -> codex` (not an API-key account), `cursor -> cursor`,
+`anthropic -> claude-agent`, and your Antigravity provider to `antigravity`. Do not invent quota from an absent mapping. When any
 authenticated snapshot source is stale, Quartermaster makes one plugin-wide
 `refresh: true` call, with its own ten-second budget and no extension of the cached read. A
 failed or slow poll keeps the cached observation; per source, the newer
@@ -134,14 +135,11 @@ or provider quota window. The consumer owns its deadline. Module helpers default
 to a two-second RPC budget and share the caller's abort signal.
 
 The [2026-10-13 archive](#verified-private-artifact-2026-10-13) predates
-`selectModule` and `reportModuleCooldown`. This checkout's `npm test`,
-`npm run typecheck` and `npm run build` cover the current source. Artifact
-creation was not rerun for the module work, so that historical hash is not
-evidence for the new exports. Permission-reviewer checks that mock Quartermaster
+`selectModule` and `reportModuleCooldown`, so its hash is not evidence for those
+exports. Permission-reviewer checks that mock Quartermaster
 and the System One client are not a live Quartermaster process, a real Jev
 limit or an activated install. OpenCode V1 has no Quartermaster RPC client;
-enabling the reviewer route there fails closed. Publishing, restarts and paid
-live validation were not run.
+enabling the reviewer route there fails closed.
 
 ## Receiving runtime and updates
 
@@ -168,7 +166,7 @@ Then verify imports and the receiving runtime. Existing routing hooks can adopt
 plans and bindings at idle boundaries. Changes to startup-built services or hook
 registration, such as budgets, reporting or exclusivity, may require an
 **authorized** reload. Do not restart live servers merely to test.
-The current source options-save RPC resolves native precedence when provenance is available and backs up only an existing winning project `quartermaster.jsonc`. It leaves the OpenCode config unchanged. Roll back the archive and only the changed registration and settings file, not somebody else's later edits. Verify the reloaded instance.
+The options-save RPC resolves native precedence when provenance is available and backs up only an existing winning project `quartermaster.jsonc`. It leaves the OpenCode config unchanged. Roll back the archive and only the changed registration and settings file, not somebody else's later edits. Verify the reloaded instance.
 
 ## Release checklist
 

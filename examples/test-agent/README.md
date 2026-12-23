@@ -57,7 +57,8 @@ an agent or binding as a diagnostic shortcut. Check `/api/plugin` and
 `qm-auto`/`qm-manual` commands. A missing plugin or RPC is a setup failure;
 `status: "unconfigured"` with empty sources is different: Quartermaster loaded,
 but no usage source is configured for Quartermaster in this project. The separate
-`opencode-usage.status` RPC publishes the source IDs `go`, `codex`, and `cursor`;
+`opencode-usage.status` RPC publishes the source IDs `go`, `codex`, and `cursor`,
+plus `claude-agent` and `antigravity` when the usage plugin reports them;
 its cached provider status can be healthy while Quartermaster remains
 unconfigured until this project's `usageSources` map selects them.
 
