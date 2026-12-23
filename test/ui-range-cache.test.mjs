@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm"
 const settle = () => new Promise(resolve => setImmediate(resolve))
 const text = (node) => [node.textContent, ...node.children.map(text)].filter(Boolean).join(" ")
 
-// A visible http page whose /api/dashboard answers are released by hand.
+// A visible http page whose /api/dashboard and /api/workspace-status answers are released by hand.
 async function harness(hash = "#usage") {
   const page = await readFile(new URL("../web/index.html", import.meta.url), "utf8")
   const script = page.match(/<script>([\s\S]*?)<\/script>/)[1]
@@ -34,7 +34,7 @@ async function harness(hash = "#usage") {
   const context = createContext({ document, location, window: { location, addEventListener() {} }, addEventListener() {},
     history: { replaceState(_state, _title, url) { location.hash = url } },
     fetch: (url) => new Promise((resolve, reject) => {
-      if (!String(url).startsWith("/api/dashboard")) return
+      if (!/^\/api\/(dashboard|workspace-status)/.test(url)) return
       reads.push({ url: String(url), fail: () => reject(Error("down")), ok: (body) => resolve({ ok: true, json: async () => body }) })
     }),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, setInterval() {}, clearInterval() {} })
@@ -49,6 +49,7 @@ async function harness(hash = "#usage") {
     pressed: () => Object.keys(presets).filter(range => presets[range].attributes["aria-pressed"] === "true"),
     async answer(index, body) { reads[index].ok(body); await settle() },
     async fail(index) { reads[index].fail(); await settle() },
+    urls: () => reads.map(read => read.url),
   }
 }
 
@@ -63,8 +64,14 @@ const body = (name, minutes, over = {}) => ({
     projects: { items: [{ projectID: name, projectName: `project-${name}`, sessions: 1, records: 1, observedTokens: 100, models: [] }] } },
   ...over,
 })
+const STATUS = "/api/workspace-status"
+// The dashboard envelope as the status route sends it: no report, reportReused or reportError.
+const quota = (minutes, over = {}) => {
+  const { report, ...status } = body("", minutes)
+  return { ...status, ...over }
+}
 
-test("first load, range switches and polls never force a rebuild; the Refresh buttons do", async () => {
+test("first load, range switches and polls never force a rebuild; Refresh workspace does", async () => {
   const h = await harness()
   assert.deepEqual(h.reads.map(read => read.url), ["/api/dashboard"], "startup reads once, without refresh=1")
   assert.match(h.see("#models-table"), /Loading all history…/)
@@ -77,13 +84,11 @@ test("first load, range switches and polls never force a rebuild; the Refresh bu
   h.run("autoRefresh()")
   assert.equal(h.reads.length, 3, "a poll does not stack on a running read")
   await h.answer(2, body("week", 3))
-  for (const [index, id] of ["#refresh-dashboard", "#refresh-quota"].entries()) {
-    h.click(id)
-    assert.match(h.reads[3 + index].url, /\?since=\d+&refresh=1$/, id)
-    assert.equal(h.node(id).disabled, true)
-    await h.answer(3 + index, body("week", 4 + index))
-    assert.equal(h.node(id).disabled, false)
-  }
+  h.click("#refresh-dashboard")
+  assert.match(h.reads[3].url, /\?since=\d+&refresh=1$/)
+  assert.equal(h.node("#refresh-dashboard").disabled, true)
+  await h.answer(3, body("week", 4))
+  assert.equal(h.node("#refresh-dashboard").disabled, false)
 })
 
 test("an unvisited range shows loading, never the previous range's figures or zeros", async () => {
@@ -229,21 +234,22 @@ test("Routing follows the newest read for reset soon, whatever range is cached",
   h.run("saved={plans:{},categories:{mix:['codex/a','go/b']}};void loadRouting()")
   const boost = (...ids) => ({ boostedModels: ids.map((id, index) => ({ providerID: id.split("/")[0], modelID: id.split("/")[1], expiresAt: Date.now() + (index + 1) * 3600000 })) })
   const order = () => h.run("routingOrder(saved.categories.mix).map(row=>row.id).join()")
-  assert.equal(h.reads.length, 1, "opening Routing directly reads the dashboard once")
-  await h.answer(0, body("all", 1, boost("go/b", "codex/a")))
+  assert.deepEqual(h.urls(), [STATUS], "opening Routing directly reads the status once")
+  await h.answer(0, quota(1, boost("go/b", "codex/a")))
   assert.match(h.see("#routing-groups"), /go\/b reset soon · expires/)
   assert.match(h.see("#routing-strategies"), /codex reset soon · expires .* a\b/)
   assert.match(h.see("#routing-strategies"), /go\/b reset soon · expires/)
   assert.equal(order(), "go/b,codex/a")
 
   h.click("#refresh-routing")
-  assert.equal(h.reads[1].url, "/api/dashboard", "Refresh reads again without forcing a rebuild")
-  await h.answer(1, body("all", 2))
+  assert.equal(h.reads[1].url, STATUS, "Refresh reads the status again, not the report")
+  await h.answer(1, quota(2))
   assert.doesNotMatch(h.see("#routing-groups") + h.see("#routing-strategies"), /reset soon · expires/, "an absent field clears all highlights")
   assert.equal(h.node("#refresh-routing").disabled, false)
 
   h.run("autoRefresh()")
-  await h.answer(2, body("all", 3, boost("go/b")))
+  assert.equal(h.reads[2].url, STATUS)
+  await h.answer(2, quota(3, boost("go/b")))
   assert.match(h.see("#routing-groups"), /reset soon · expires/, "a poll repaints Routing")
   assert.match(h.see("#routing-strategies"), /go\/b reset soon · expires/)
 

@@ -226,7 +226,9 @@ Open `index.html` directly. It does not fetch anything. In the browser console, 
 
 `renderDashboard` accepts `{apiVersion:1, projectID, generatedAt, plans, agents, workTypes, availability, report, reportError?, cooldowns?}`. `report` can be a valid telemetry report or `null`; status plans and project identity do not depend on it. `availability.sources` is keyed by provider, with `usedPercent`, `resetsAt`, `stale`, and `checkedAt` on source windows/readings. `cooldowns` entries have `providerID`, `modelID`, and `until` in epoch milliseconds. `renderCatalog` accepts `{apiVersion:1, generatedAt, providers:[{id,name,models:[{id,name,enabled?,reasoning?,variants:[string],limit?,cost?}]}]}`. A boolean `reasoning` value wins. Otherwise the thinking badge reads known effort IDs and Cursor effort suffixes; unrecognized names stay unknown. Missing percents, resets, prices, and cooldowns stay unknown.
 
-Opening Quota or Providers through the local gateway fetches that page once. Refresh calls `GET /api/dashboard` or `GET /api/providers` again. A file page does not fetch, and those routes are not required for the console fixtures.
+Opening Quota or Providers through the local gateway fetches that page once. Refresh calls `GET /api/workspace-status` or `GET /api/providers` again. A file page does not fetch, and those routes are not required for the console fixtures.
+
+Routing and Quota open, poll and refresh with `GET /api/workspace-status`, which returns quota, plans and reset-soon models without the telemetry report, so a slow report does not hold them back. Overview and Usage read `GET /api/dashboard`. Until that answers, their figures say they are loading. Returning to them, or opening Settings after Routing or Quota has read status, reads the report again if it is 30 seconds old or predates applied options. If the gateway answers 404 for the status route, the page uses `GET /api/dashboard` everywhere until it is reloaded. **Refresh workspace** is the button that forces a report rebuild.
 
 ## Verification limits
 

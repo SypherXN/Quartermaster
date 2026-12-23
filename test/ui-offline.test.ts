@@ -110,7 +110,7 @@ test("dashboard uses only opt-in same-origin endpoints", async () => {
   assert.match(page, /current session is unchanged/)
   assert.doesNotMatch(page, /password|OPENCODE_TOKEN/)
   assert.doesNotMatch(page, /\b(?:XMLHttpRequest|WebSocket|EventSource)\b/)
-  assert.doesNotMatch(page, /fetch\((?!['`]\/api\/(?:quota-history|options|dashboard|providers))/)
+  assert.doesNotMatch(page, /fetch\((?!['`]\/api\/(?:quota-history|options|dashboard|providers|workspace-status))/)
 })
 
 test("assignment editor locks pending loads and saves, then restores Cancel on success or failure", async () => {
@@ -919,11 +919,11 @@ test("usage page loads quota windows on an http gateway", async () => {
       // paintUsage also asks for saved window estimates; this test only counts workspace reads.
       if (path.startsWith("/api/quota-history")) return { ok: false, json: async () => ({}) }
       calls += 1
-      // The range presets append ?since=…&refresh=1; the endpoint itself must stay /api/dashboard.
-      assert.match(path, /^\/api\/dashboard(?:\?|$)/)
+      // Quota loads workspace status without requesting a telemetry range.
+      assert.equal(path, "/api/workspace-status")
       return { ok: true, json: async () => ({
         apiVersion: 1, projectID: "fixture", generatedAt: "2026-10-23T00:00:00.000Z",
-        plans: { review: ["fixture/a"] }, agents: {}, workTypes: {}, report: null,
+        plans: { review: ["fixture/a"] }, agents: {}, workTypes: {},
         availability: { status: "ok", updatedAt: 1780000000000, sources: { openai: {
           sourceID: "codex", stale: false, checkedAt: 1780000000000, availability: "available",
           windows: [{ name: "Weekly", usedPercent: 18, state: "ok", resetsAt: 1780003600000 }],

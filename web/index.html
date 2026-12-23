@@ -1401,7 +1401,10 @@ function navigate(){
   if(route==='plans'||route==='routing')void maybeLoadCatalog()
   if(route==='quota')void maybeLoadWorkspace()
   if(route==='routing')void loadRouting()
-  if(route==='usage')void maybeLoadWorkspace()
+  if(route==='usage'||route==='overview'&&document.visibilityState==='visible')void maybeLoadWorkspace()
+  // Settings shows budget readings from the report, so fill them in after a status-only page,
+  // including one still loading or one whose refresh after Apply is under way.
+  if(route==='settings'&&(dashboardData||statusRequest)&&reportDue())void maybeLoadWorkspace()
 }
 function maybeLoadPlans(){
   if(saved!==undefined)return
@@ -1415,12 +1418,20 @@ function maybeLoadCatalog(){
   try{const protocol=location.protocol;if(protocol!=='http:'&&protocol!=='https:')return}catch{return}
   return refreshCatalog()
 }
+// Routing and Quota need only the status read; every other page needs the report too.
+const statusRoute=hash=>['routing','quota'].includes(resolveRoute(hash).route)
+// No report for this range, one read under older options, or one that fell behind while
+// Routing or Quota was open and polling status only.
+function reportDue(){
+  const own=rangeSnapshots.get(activeRange)
+  return !own||own.generation!==readGeneration||!!latestWorkspace?.status&&Date.now()-own.at>=AUTO_REFRESH_MS
+}
 function maybeLoadWorkspace(){
-  if(dashboardData||rangeRequests.size)return
-  const button=document.querySelector('#refresh-quota')
-  if(!button||button.disabled)return
+  if(!document.querySelector('#refresh-quota'))return
   try{const protocol=location.protocol;if(protocol!=='http:'&&protocol!=='https:')return}catch{return}
-  return refreshWorkspace()
+  const statusOnly=statusRoute(location.hash)
+  if(statusOnly?dashboardData||statusRequest:rangeRequests.has(activeRange)||!reportDue())return
+  return statusOnly?refreshStatus():refreshWorkspace()
 }
 function setMessage(selector,text){const node=document.querySelector(selector);if(node)node.textContent=text}
 // Workspace status appears on both the overview and the usage page.
@@ -3276,13 +3287,13 @@ function showRouting(){
  setMessage('#routing-status',`${workspaceUnreachable?dashboardData?'Could not refresh quota. Showing the previous snapshot. ':'Could not read quota. Start the local gateway, then refresh. ':''}Five strategies · ${categories} categor${categories===1?'y':'ies'} in the saved plans. Previews show ranking or target shares; session stickiness and eligibility still apply.`)
 }
 // Opening the page uses the snapshot in hand, or waits for a read already under way. The Refresh
-// button reads again, without forcing a report rebuild: routing needs only quota and boosts.
+// button reads again. Neither waits for a report: routing needs only quota and boosts.
 function loadRouting(reread=false){
  const button=document.querySelector('#refresh-routing')
  try{const protocol=location.protocol;if(protocol!=='http:'&&protocol!=='https:'){paintRouting();return}}catch{paintRouting();return}
  if(button)button.disabled=true
  setMessage('#routing-status','Reading the quota snapshot…')
- const workspace=reread?refreshWorkspace(activeRange,true):dashboardData?undefined:rangeRequests.get(activeRange)?.promise??maybeLoadWorkspace()
+ const workspace=reread||!dashboardData?refreshStatus():undefined
  return Promise.allSettled([maybeLoadPlans(),workspace]).then(()=>{
   routingReady=true
   showRouting()
@@ -3440,14 +3451,16 @@ function renderDashboard(data){
   dashboardData=data
   const report=asReport(data.report)||asReport(data)
    currentReport=report
-   status.textContent=report?`Report for project ${report.projectID} · generated ${new Date(report.generatedAt).toLocaleString()}`:telemetryIssue()
+   // While the report is still pending the status lines keep saying so; only quota and plans are new.
+   const pending=!report&&rangePending()
+   if(!pending)status.textContent=report?`Report for project ${report.projectID} · generated ${new Date(report.generatedAt).toLocaleString()}`:telemetryIssue()
   const listed=Array.isArray(data.cooldowns)?data.cooldowns:report?.cooldowns
   const usage=Array.isArray(data.usage)?data.usage.map(item=>usageEntry(typeof item?.providerID==='string'?item.providerID:typeof item?.id==='string'?item.id:'',item)):usageFromSources(data.availability?.sources, data.availability)||usageFromSources(data.sources, data)||(report?usageFromSources(report.availability?.sources, report.availability):null)
   const hasUsage=Array.isArray(data.usage)||!!data.availability||!!data.sources||!!report?.availability||Array.isArray(listed)
   usageData=hasUsage?attachCooldowns(usage||[], listed):null
   paintOverview();paintUsage()
   const when=snapshotTime(data)
-    setDashboardStatus(`Workspace snapshot ${timeText(when)}. ${telemetryIssue()||'Telemetry shown from the report timestamp.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`)
+    if(!pending)setDashboardStatus(`Workspace snapshot ${timeText(when)}. ${telemetryIssue()||'Telemetry shown from the report timestamp.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`)
   const quotaStatus=data.availability?.status||report?.availability?.status
     setMessage('#quota-status',`${hasUsage?`Quota snapshot ${timeText(epoch(data.availability?.updatedAt)??epoch(data.updatedAt))}.${typeof quotaStatus==='string'?` Source status: ${quotaStatus}.`:''}`:'No quota payload in this workspace snapshot.'} No inference or recovery probes. Quota timestamps identify freshness; rereading does not guarantee new observations.`.trim())
 }
@@ -3456,32 +3469,90 @@ function renderDashboard(data){
 const rangeSnapshots=new Map(), rangeRequests=new Map()
 let latestWorkspace=null, readSeq=0, readGeneration=0, forcedReads=0, shownRange=null, failedRange=null, rangeFailure=''
 let boosts={seq:0,at:0,list:[]}, workspaceUnreachable=false, routingReady=false
+// The status read behind Routing and Quota. statusMissing: this gateway predates it, so use the dashboard.
+let statusRequest=null, statusMissing=false
 function readBoosts(data){
  return (Array.isArray(data.boostedModels)?data.boostedModels:[]).filter(item=>typeof item?.providerID==='string'&&typeof item.modelID==='string'&&finite(item.expiresAt)!==undefined)
 }
 // Quota, plans and cooldowns do not depend on the range, so an older range snapshot takes them
 // from the newest response instead of moving them back in time.
-// Returns false when the response cannot be painted; that snapshot is dropped so it never blocks the range.
-function renderRange(range){
- const own=rangeSnapshots.get(range).data, latest=latestWorkspace?.data
- const views=[own]
- if(latest&&latest!==own&&'report' in latest&&'report' in own)views.unshift({...latest,report:own.report,reportError:own.reportError,reportReused:own.reportReused,generatedAt:own.generatedAt})
- for(const view of views){
-  try{renderDashboard(view)}catch{latestWorkspace=null;continue}
-  shownRange=range
-  if(rangeState==='updating')setDashboardStatus(`Workspace snapshot ${timeText(snapshotTime(dashboardData))}. Updating in the background…`)
-  return true
+// Capture the workspace screen and status lines so a payload that cannot paint leaves them intact.
+const REPORT_TEXT=['#status','#dashboard-status','#usage-status'], DISPLAY_TEXT=[...REPORT_TEXT,'#quota-status']
+function captureText(selectors){return selectors.map(selector=>{const node=document.querySelector(selector);return [node,node?.textContent]})}
+function restoreText(saved){for(const [node,text] of saved)if(node&&text!==undefined)node.textContent=text}
+function captureDisplay(){
+ return {dashboardData,currentReport,usageData,shownRange,rangeState,texts:captureText(DISPLAY_TEXT)}
+}
+function restoreDisplay(saved){
+ dashboardData=saved.dashboardData;currentReport=saved.currentReport;usageData=saved.usageData;shownRange=saved.shownRange;rangeState=saved.rangeState
+ try{paintOverview();paintUsage()}catch{}
+ restoreText(saved.texts)
+}
+// Quota and boosts are staged for the merge while a candidate paints, and kept only once the
+// screen accepts it; a failed paint rolls them back to the last accepted read.
+function stageWorkspace(seq,data,statusOnly){
+ const saved={latestWorkspace,boosts,workspaceUnreachable}
+ const nextLatest=latestWorkspace?.seq>seq?latestWorkspace:{seq,data,status:statusOnly}
+ const nextBoosts=boosts.seq<seq?{seq,at:Date.now(),list:readBoosts(data)}:boosts
+ latestWorkspace=nextLatest
+ if(nextBoosts!==boosts){boosts=nextBoosts;workspaceUnreachable=false}
+ return saved
+}
+function rollbackWorkspace(saved){latestWorkspace=saved.latestWorkspace;boosts=saved.boosts;workspaceUnreachable=saved.workspaceUnreachable}
+function rangeView(own){
+ const latest=latestWorkspace?.data
+ return latest&&latest!==own&&(latestWorkspace.status||'report' in latest)&&'report' in own
+  ?{...latest,report:own.report,reportError:own.reportError,reportReused:own.reportReused,generatedAt:own.generatedAt}
+  :own
+}
+// Paint a range from its snapshot and the newest quota/plans. The snapshot's envelope is
+// promoted only if the screen accepts it; failure restores the previous screen and state.
+function paintSnapshotRange(range,snapshot=rangeSnapshots.get(range)){
+ if(!snapshot)return false
+ const savedDisplay=captureDisplay()
+ let staged
+ try{
+  staged=stageWorkspace(snapshot.seq,snapshot.data,false)
+  renderDashboard(rangeView(snapshot.data))
+ }catch{
+  if(staged)rollbackWorkspace(staged)
+  restoreDisplay(savedDisplay)
+  return false
  }
- rangeSnapshots.delete(range)
- dashboardData=currentReport=usageData=null
- paintUsage()
- return false
+ shownRange=range
+ if(rangeState==='updating')setDashboardStatus(`Workspace snapshot ${timeText(snapshotTime(dashboardData))}. Updating in the background…`)
+ return true
+}
+function workspaceOnly(data){
+ const view={}
+ for(const key of Object.keys(data))if(key!=='report'&&key!=='reportError'&&key!=='reportReused')view[key]=data[key]
+ return view
+}
+// Workspace-only updates (a status read, a full response for another range, or a response with
+// no report) share this path: stage quota/plans/boosts, repaint the active range with its own
+// report, and keep report status lines intact. A failed paint rolls back, caching no report and
+// leaving the last accepted workspace on screen.
+function paintWorkspace(seq,data){
+ const savedDisplay=captureDisplay(), reportLines=captureText(REPORT_TEXT)
+ const own=rangeSnapshots.get(activeRange)
+ let staged
+ try{
+  staged=stageWorkspace(seq,workspaceOnly(data),true)
+  renderDashboard(own?rangeView(own.data):workspaceOnly(latestWorkspace.data))
+ }catch{
+  if(staged)rollbackWorkspace(staged)
+  restoreDisplay(savedDisplay)
+  return false
+ }
+ restoreText(reportLines)
+ if(own)shownRange=activeRange
+ return true
 }
 function openRange(range,silent,force){
  const changed=range!==activeRange
  activeRange=range
  let shown=rangeSnapshots.has(range)
- if(shown&&(changed||!silent)){rangeState='updating';shown=renderRange(range)}
+ if(shown&&(changed||!silent)){rangeState='updating';shown=paintSnapshotRange(range);if(!shown)rangeSnapshots.delete(range)}
  if(!shown){
   if(rangeState!=='loading'||changed){rangeState='loading';currentReport=null;paintOverview()}
   status.textContent=`Loading ${RANGES[range].label}…`
@@ -3490,8 +3561,48 @@ function openRange(range,silent,force){
  }
  if(force)setMessage('#quota-status','Reading quota…')
 }
-function paintRefreshButtons(){for(const selector of ['#refresh-dashboard','#refresh-quota']){const node=document.querySelector(selector);if(node)node.disabled=forcedReads>0}}
-// Only the Refresh buttons force a rebuild. Everything else may be answered from the report memo.
+// Refresh quota waits for a report rebuild only on a gateway without the status read.
+function paintRefreshButtons(){for(const [selector,busy] of [['#refresh-dashboard',forcedReads>0],['#refresh-quota',!!statusRequest?.force||statusMissing&&forcedReads>0]]){const node=document.querySelector(selector);if(node)node.disabled=busy}}
+// Quota, plans and boosts without the report. Never touches a kept report; force is the Refresh
+// quota button, which only marks the read as the button's own.
+function refreshStatus(force=false){
+ if(statusMissing)return refreshWorkspace(activeRange,!force,force)
+ if(!rangeSnapshots.has(activeRange)&&!rangePending())openRange(activeRange,true,false)
+ if(force||!dashboardData)setMessage('#quota-status','Reading quota…')
+ const request=statusRequest??{force:false}
+ if(force)request.force=true
+ if(request!==statusRequest){
+  statusRequest=request
+  request.promise=readStatus(request).then(()=>{if(routingReady&&resolveRoute().route==='routing')showRouting()})
+ }
+ paintRefreshButtons()
+ return request.promise
+}
+async function readStatus(request){
+ const seq=++readSeq, generation=readGeneration
+ // Applied options, or a newer read that already landed, make this answer out of date.
+ const outdated=()=>generation!==readGeneration||latestWorkspace?.seq>seq
+ try{
+  const response=await fetch('/api/workspace-status',{cache:'no-store',credentials:'same-origin'})
+  if(response.status===404){
+   statusMissing=true
+   return outdated()?undefined:refreshWorkspace(activeRange,!request.force,request.force)
+  }
+  if(!response.ok)throw Error('Gateway unavailable')
+  const data=await response.json()
+  if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Unsupported status')
+  if(outdated())return
+  if(!paintWorkspace(seq,data))throw Error('Unsupported status')
+ }catch{
+  if(outdated())return
+  if(boosts.seq<seq)workspaceUnreachable=true
+  setMessage('#quota-status','Could not refresh quota. Any previous snapshot stays visible; its timestamps have not changed.')
+ }finally{
+  if(statusRequest===request)statusRequest=null
+  paintRefreshButtons()
+ }
+}
+// Only the Refresh workspace button forces a rebuild. Everything else may be answered from the report memo.
 function refreshWorkspace(range=activeRange,silent=false,force=false){
  if(!Object.hasOwn(RANGES,range))range=activeRange
  openRange(range,silent,force)
@@ -3504,22 +3615,20 @@ function refreshWorkspace(range=activeRange,silent=false,force=false){
 }
 async function readRange(range,request){
  const seq=++readSeq, generation=readGeneration
- let failure='', unreachable=false, kept
+ let failure='', unreachable=false, data=null, kept
  if(request.force){forcedReads++;paintRefreshButtons()}
  try{
   const params=[];if(RANGES[range].ms)params.push(`since=${Date.now()-RANGES[range].ms}`);if(request.force)params.push('refresh=1')
   const response=await fetch(`/api/dashboard${params.length?`?${params.join('&')}`:''}`,{cache:'no-store',credentials:'same-origin'})
   if(!response.ok)throw Error('Gateway unavailable')
-  const data=await response.json()
+  data=await response.json()
   if(!data||typeof data!=='object'||Array.isArray(data))throw Error('Unsupported dashboard')
   // Applied options make earlier reads out of date; a newer read of this range also wins.
   kept=rangeSnapshots.get(range)
-  if(generation!==readGeneration||kept?.seq>seq)return
-  if(!(latestWorkspace?.seq>seq))latestWorkspace={seq,data}
-  if(boosts.seq<seq){boosts={seq,at:Date.now(),list:readBoosts(data)};workspaceUnreachable=false}
+  if(generation!==readGeneration||kept?.seq>seq){data=null;return}
   if(!reportOf(data)&&reportOf(kept?.data))failure=typeof data.reportError==='string'&&data.reportError?`${data.reportError}.`:'Telemetry unavailable.'
-  else rangeSnapshots.set(range,{seq,data})
  }catch{
+  data=null
   if(generation!==readGeneration||rangeSnapshots.get(range)?.seq>seq)return
   failure='Start the opted-in local gateway, then try again.';unreachable=true
   if(boosts.seq<seq)workspaceUnreachable=true
@@ -3527,19 +3636,43 @@ async function readRange(range,request){
   if(rangeRequests.get(range)===request)rangeRequests.delete(range)
   if(request.force){forcedReads--;paintRefreshButtons()}
  }
- // A late answer for a range the user has left is kept for later, not shown.
- if(range!==activeRange)return
+ // A late answer for a range the user has left caches its report for later without showing
+ // it, while its newest workspace fields still update quota, plans and boosts.
+ if(range!==activeRange){
+  if(data&&!unreachable){
+   const keepsReport=!reportOf(data)&&reportOf(kept?.data)
+   // An older response cannot update workspace fields newer than it; cache only its report.
+   if(latestWorkspace?.seq>seq){if(!keepsReport)rangeSnapshots.set(range,{seq,data,generation,at:Date.now()})}
+   else if(paintWorkspace(seq,data)&&!keepsReport)rangeSnapshots.set(range,{seq,data,generation,at:Date.now()})
+  }
+  return
+ }
  const label=RANGES[range].label, busy=rangeRequests.has(range)
- if(!failure){
-  rangeState=busy?'updating':'idle'
-  if(renderRange(range))return
-  failure='The gateway sent a response this page cannot show.'
-  if(kept)rangeSnapshots.set(range,kept)
-  if(busy){openRange(range,false,false);return}
+ if(data&&!unreachable){
+  if(!reportOf(data)&&reportOf(kept?.data)){
+   if(busy)return
+   // The report is missing but its quota may be newer: paint it with the kept report, and
+   // keep the new quota and boosts only if the screen accepts them.
+   if(!paintWorkspace(seq,data))failure='The gateway sent a response this page cannot show.'
+  }else{
+   rangeState=busy?'updating':'idle'
+   let staged
+   try{
+    staged=stageWorkspace(seq,data,false)
+    const candidate={seq,data,generation,at:Date.now()}
+    if(!paintSnapshotRange(range,candidate))throw Error('Unsupported dashboard')
+    rangeSnapshots.set(range,candidate)
+    return
+   }catch{
+    if(staged)rollbackWorkspace(staged)
+    failure='The gateway sent a response this page cannot show.'
+   }
+   if(busy){openRange(range,false,false);return}
+  }
  }
  if(busy)return
  rangeFailure=failure
- const show=(target,state)=>{if(!rangeSnapshots.has(target))return false;activeRange=target;rangeState=state;if(unreachable&&target===range){paintRange();return true}return renderRange(target)}
+ const show=(target,state)=>{if(!rangeSnapshots.has(target))return false;activeRange=target;rangeState=state;if(unreachable&&target===range){paintRange();return true}return paintSnapshotRange(target)}
  if(show(range,'failed')){
   setDashboardStatus(`Could not refresh ${label}. ${failure} Still showing the snapshot from ${timeText(snapshotTime(dashboardData))}.`)
  }else if(shownRange&&shownRange!==range&&(failedRange=range,show(shownRange,'reverted'))){
@@ -3551,7 +3684,8 @@ async function readRange(range,request){
   status.textContent='No report loaded.'
   setDashboardStatus(`Could not load ${label}. ${failure}`)
  }
- if(unreachable||!dashboardData)setMessage('#quota-status','Could not refresh quota. Any previous snapshot stays visible; its timestamps have not changed.')
+ // A newer accepted status already has quota on screen; keep its snapshot and message.
+ if(unreachable&&!(latestWorkspace?.seq>seq)||!dashboardData)setMessage('#quota-status','Could not refresh quota. Any previous snapshot stays visible; its timestamps have not changed.')
 }
 function syncRangeHash(){if(resolveRoute().route==='usage')history.replaceState(null,'',activeRange==='all'?'#usage':`#usage?range=${activeRange}`)}
 async function refreshCatalog(){
@@ -4963,10 +5097,10 @@ async function applyChanges(){
     if(capsChanged){modelRatesGeneration++;modelRatesCache.clear();paintUsage()}
     optionsStatus.textContent='Applied. The current session is unchanged. The next assignment uses these options.'
     // New options can change every range, so drop the other snapshots and any read already under way.
-    if(dashboardData||rangeRequests.size){
-      readGeneration++;rangeRequests.clear();boosts={...boosts,list:[]}
+    if(dashboardData||rangeRequests.size||statusRequest){
+      readGeneration++;rangeRequests.clear();statusRequest=null;boosts={...boosts,list:[]}
       for(const range of [...rangeSnapshots.keys()])if(range!==activeRange)rangeSnapshots.delete(range)
-      void refreshWorkspace(activeRange,true)
+      void (statusRoute()?refreshStatus():refreshWorkspace(activeRange,true))
     }
   }catch(error){optionsStatus.textContent=error.message||'Could not apply changes.'}
   finally{lockOptions(false);paintAccess()}
@@ -4975,7 +5109,7 @@ document.querySelector('#apply-options').addEventListener('click',applyChanges)
 for(const applySelector of['#apply-routing','#apply-pools']){const button=document.querySelector(applySelector);if(button)button.addEventListener('click',applyChanges)}
 function bind(selector,type,handler){const node=document.querySelector(selector);if(node&&typeof node.addEventListener==='function')node.addEventListener(type,handler)}
 bind('#refresh-dashboard','click',()=>{void refreshWorkspace(activeRange,false,true)})
-bind('#refresh-quota','click',()=>{void refreshWorkspace(activeRange,false,true)})
+bind('#refresh-quota','click',()=>{void refreshStatus(true)})
 bind('#export-usage-csv','click',exportUsageCsv)
 for(const button of document.querySelectorAll?.('#range-presets button[data-range]') ?? [])button.addEventListener('click',()=>{
  const range=button.getAttribute('data-range')
@@ -5056,8 +5190,10 @@ for(const [index,view] of quotaViews.entries()){
 function autoRefresh(){
   if(document.visibilityState!=='visible')return
   if(quietRefreshRoutes.has(resolveRoute().route))return
-  const guard=document.querySelector('#refresh-quota')
-  if(!guard||guard.disabled||rangeRequests.has(activeRange))return
+  if(!document.querySelector('#refresh-quota'))return
+  // Routing and Quota keep reading quota even while a slow report is still on its way.
+  if(statusRoute()&&!statusMissing){if(!statusRequest)void refreshStatus();return}
+  if(forcedReads>0||rangeRequests.has(activeRange))return
   void refreshWorkspace(activeRange,true)
 }
 setInterval(autoRefresh,AUTO_REFRESH_MS)

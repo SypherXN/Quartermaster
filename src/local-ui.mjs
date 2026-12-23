@@ -958,6 +958,78 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
 
   let server
   let lastAvailability
+  const sanitizeStatus = (plans) => {
+    const sources = plans.availability?.sources ?? plans.sources ?? {}
+    if (!sources || typeof sources !== "object" || Array.isArray(sources)) throw new Error("status")
+    return Object.entries(sources).map(([providerID, source]) => {
+      if (!source || typeof source !== "object" ||
+        (source.sourceID !== undefined && !["go", "codex", "cursor", "claude-agent", "antigravity"].includes(source.sourceID)) ||
+        (source.authenticated !== undefined && typeof source.authenticated !== "boolean") || typeof source.stale !== "boolean" ||
+        !["available", "limited", "unknown"].includes(source.availability) ||
+        !(source.checkedAt === undefined || source.checkedAt === null || Number.isFinite(source.checkedAt)) ||
+        !(source.nextAvailableAt === undefined || source.nextAvailableAt === null || Number.isFinite(source.nextAvailableAt)) ||
+        !(source.windows === undefined || Array.isArray(source.windows))) throw new Error("status")
+      const windows = (source.windows ?? []).map((window) => {
+        if (!window || typeof window.name !== "string" ||
+          !(window.usedPercent === null || Number.isFinite(window.usedPercent)) ||
+          !["ok", "rate-limited", "unknown"].includes(window.state) ||
+          !(window.resetsAt === undefined || window.resetsAt === null || Number.isFinite(window.resetsAt))) throw new Error("status")
+        const estimate = quotaEstimate(window.estimate)
+        // The backend gates dollars to a fresh source at the exact observation
+        // clock; the gateway repeats the check so a stale value cannot cross it.
+        const value = quotaApiValue(window.apiValue, window.name)
+        const apiValue = !source.stale && source.authenticated !== false && value?.observedAt === source.checkedAt ? value : undefined
+        const instanceAnchorAt = wholeNumber(window.instanceAnchorAt) && wholeNumber(source.checkedAt) &&
+          window.instanceAnchorAt <= source.checkedAt ? window.instanceAnchorAt : undefined
+        return { name: window.name, usedPercent: window.usedPercent, state: window.state,
+          resetsAt: window.resetsAt, ...(typeof window.resetEstimated === "boolean" ? { resetEstimated: window.resetEstimated } : {}),
+          ...(estimate ? { estimate } : {}), ...(apiValue ? { apiValue } : {}),
+          ...(instanceAnchorAt === undefined ? {} : { instanceAnchorAt }) }
+      })
+      const bankedResets = sanitizeBankedResets(source.bankedResets)
+      const bankedResetHistory = sanitizeBankedResetHistory(source.bankedResetHistory)
+      return { providerID, ...(source.sourceID ? { sourceID: source.sourceID } : {}),
+        ...(typeof source.authenticated === "boolean" ? { authenticated: source.authenticated } : {}),
+        checkedAt: source.checkedAt ?? null, stale: source.stale,
+        availability: source.availability ?? source.status ?? "unknown",
+        ...(source.nextAvailableAt === undefined ? {} : { nextAvailableAt: source.nextAvailableAt }),
+        ...(bankedResets === undefined ? {} : { bankedResets }),
+        ...(bankedResetHistory === undefined ? {} : { bankedResetHistory }), windows }
+    })
+  }
+  const statusEnvelope = (projectID, plans, status) => {
+    const cooldowns = Array.isArray(plans.failureCooldowns)
+      ? plans.failureCooldowns.filter((item) => item && typeof item.providerID === "string" && Number.isFinite(item.until))
+        .map(({ providerID, modelID, until }) => ({ providerID, ...(typeof modelID === "string" ? { modelID } : {}), until }))
+      : undefined
+    const availability = { status: plans.availability?.quota ?? plans.status ?? "unknown",
+      ...(Number.isFinite(plans.availability?.quotaUpdatedAt) ? { updatedAt: plans.availability.quotaUpdatedAt } :
+        Number.isFinite(plans.updatedAt) ? { updatedAt: plans.updatedAt } : {}),
+      ...(typeof plans.reason === "string" ? { reason: plans.reason } : {}),
+      cached: false,
+      sources: Object.fromEntries(status.map(({ providerID, ...source }) => [providerID, source])) }
+    // The host reports an empty source list while it refreshes quota; keep the last
+    // good snapshot so a poll does not blank the page. Mark it cached: the router
+    // requires usage.status === "ok", so these observations must not feed fresh
+    // pace, forecasts or weighted shares.
+    const olderThanCached = Number.isFinite(availability.updatedAt) && Number.isFinite(lastAvailability?.updatedAt) &&
+      availability.updatedAt < lastAvailability.updatedAt
+    if (!status.length && lastAvailability?.sources && Object.keys(lastAvailability.sources).length) {
+      availability.sources = lastAvailability.sources
+      availability.cached = true
+      if (lastAvailability.updatedAt !== undefined) availability.updatedAt = lastAvailability.updatedAt
+      if (lastAvailability.status !== "unknown") availability.status = lastAvailability.status
+    } else if (status.length && !olderThanCached) lastAvailability = availability
+    // Never paired with cached quota: an unknown boost is reported as none.
+    const boostedModels = availability.cached ? [] : sanitizeBoostedModels(plans.boostedModels)
+    return { apiVersion: 1, projectID, generatedAt: new Date().toISOString(),
+      ...(boostedModels.length ? { boostedModels } : {}),
+      plans: plans.plans, agents: plans.agents, workTypes: plans.workTypes,
+      availability,
+      ...(Number.isSafeInteger(plans.bankedResetExpiryHorizonMs) && plans.bankedResetExpiryHorizonMs > 0
+        ? { bankedResetExpiryHorizonMs: plans.bankedResetExpiryHorizonMs } : {}),
+      ...(cooldowns ? { cooldowns } : {}) }
+  }
   const handleRequest = async (req, res) => {
     const address = req.socket.remoteAddress === "::ffff:127.0.0.1" ? "127.0.0.1" : req.socket.remoteAddress
     if (address !== "127.0.0.1" || isIP(address) !== 4) return send(res, 403, { error: "local requests only" })
@@ -1136,6 +1208,21 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
       }
       return
     }
+    if (req.method === "GET" && (req.url === "/api/workspace-status" || req.url?.startsWith("/api/workspace-status?"))) {
+      try {
+        const projectID = await projectIDForDirectory()
+        let statusError
+        const plans = await rpc("status", {}).catch((error) => { statusError = error; return null })
+        if (plans?.apiVersion !== 1 || !plans.plans || !plans.agents || !plans.workTypes)
+          return send(res, 502, { error: "Quartermaster status unavailable",
+            detail: statusError === undefined ? "status returned no catalogue" : failureDetail(statusError) })
+        const status = sanitizeStatus(plans)
+        send(res, 200, statusEnvelope(projectID, plans, status))
+      } catch (error) {
+        send(res, 502, { error: "Quartermaster status unavailable", detail: failureDetail(error) })
+      }
+      return
+    }
     if (req.method === "GET" && (req.url === "/api/dashboard" || req.url?.startsWith("/api/dashboard?"))) {
       const since = Number(requestUrl.searchParams.get("since"))
       const range = Number.isSafeInteger(since) && since > 0 ? { since } : {}
@@ -1179,43 +1266,10 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
           // words are what distinguish a slow read from a rejected one.
           return send(res, 502, { error: "Quartermaster status unavailable",
             detail: statusError === undefined ? "status returned no catalogue" : failureDetail(statusError) })
-        const sources = plans.availability?.sources ?? plans.sources ?? {}
-        if (!sources || typeof sources !== "object" || Array.isArray(sources)) throw new Error("status")
-        const status = Object.entries(sources).map(([providerID, source]) => {
-          if (!source || typeof source !== "object" ||
-            (source.sourceID !== undefined && !["go", "codex", "cursor", "claude-agent", "antigravity"].includes(source.sourceID)) ||
-            (source.authenticated !== undefined && typeof source.authenticated !== "boolean") || typeof source.stale !== "boolean" ||
-            !["available", "limited", "unknown"].includes(source.availability) ||
-            !(source.checkedAt === undefined || source.checkedAt === null || Number.isFinite(source.checkedAt)) ||
-            !(source.nextAvailableAt === undefined || source.nextAvailableAt === null || Number.isFinite(source.nextAvailableAt)) ||
-            !(source.windows === undefined || Array.isArray(source.windows))) throw new Error("status")
-          const windows = (source.windows ?? []).map((window) => {
-            if (!window || typeof window.name !== "string" ||
-              !(window.usedPercent === null || Number.isFinite(window.usedPercent)) ||
-              !["ok", "rate-limited", "unknown"].includes(window.state) ||
-              !(window.resetsAt === undefined || window.resetsAt === null || Number.isFinite(window.resetsAt))) throw new Error("status")
-            const estimate = quotaEstimate(window.estimate)
-            // The backend gates dollars to a fresh source at the exact observation
-            // clock; the gateway repeats the check so a stale value cannot cross it.
-            const value = quotaApiValue(window.apiValue, window.name)
-            const apiValue = !source.stale && source.authenticated !== false && value?.observedAt === source.checkedAt ? value : undefined
-            const instanceAnchorAt = wholeNumber(window.instanceAnchorAt) && wholeNumber(source.checkedAt) &&
-              window.instanceAnchorAt <= source.checkedAt ? window.instanceAnchorAt : undefined
-            return { name: window.name, usedPercent: window.usedPercent, state: window.state,
-              resetsAt: window.resetsAt, ...(typeof window.resetEstimated === "boolean" ? { resetEstimated: window.resetEstimated } : {}),
-              ...(estimate ? { estimate } : {}), ...(apiValue ? { apiValue } : {}),
-              ...(instanceAnchorAt === undefined ? {} : { instanceAnchorAt }) }
-          })
-          const bankedResets = sanitizeBankedResets(source.bankedResets)
-          const bankedResetHistory = sanitizeBankedResetHistory(source.bankedResetHistory)
-          return { providerID, ...(source.sourceID ? { sourceID: source.sourceID } : {}),
-            ...(typeof source.authenticated === "boolean" ? { authenticated: source.authenticated } : {}),
-            checkedAt: source.checkedAt ?? null, stale: source.stale,
-            availability: source.availability ?? source.status ?? "unknown",
-            ...(source.nextAvailableAt === undefined ? {} : { nextAvailableAt: source.nextAvailableAt }),
-            ...(bankedResets === undefined ? {} : { bankedResets }),
-            ...(bankedResetHistory === undefined ? {} : { bankedResetHistory }), windows }
-        })
+        const status = sanitizeStatus(plans)
+        // Update availability cache before waiting on report so a slow full
+        // dashboard response cannot overwrite a newer status snapshot.
+        const envelope = statusEnvelope(projectID, plans, status)
         const reportResult = await reportRequest
         const report = reportResult?.apiVersion === 1 && reportResult.status === "ok" &&
           reportResult.totals && reportResult.costs ? reportResult : null
@@ -1234,35 +1288,7 @@ export function createLocalUiServer({ openCodeURL, token, resolveEndpoint, redis
             }
           } catch { /* decoration only: never blank the page for a title */ }
         }
-        const cooldowns = Array.isArray(plans.failureCooldowns)
-          ? plans.failureCooldowns.filter((item) => item && typeof item.providerID === "string" && Number.isFinite(item.until))
-            .map(({ providerID, modelID, until }) => ({ providerID, ...(typeof modelID === "string" ? { modelID } : {}), until }))
-          : undefined
-        const availability = { status: plans.availability?.quota ?? plans.status ?? "unknown",
-          ...(Number.isFinite(plans.availability?.quotaUpdatedAt) ? { updatedAt: plans.availability.quotaUpdatedAt } :
-            Number.isFinite(plans.updatedAt) ? { updatedAt: plans.updatedAt } : {}),
-          ...(typeof plans.reason === "string" ? { reason: plans.reason } : {}),
-          cached: false,
-          sources: Object.fromEntries(status.map(({ providerID, ...source }) => [providerID, source])) }
-        // The host reports an empty source list while it refreshes quota; keep the last
-        // good snapshot so a poll does not blank the page. Mark it cached: the router
-        // requires usage.status === "ok", so these observations must not feed fresh
-        // pace, forecasts or weighted shares.
-        if (!status.length && lastAvailability?.sources && Object.keys(lastAvailability.sources).length) {
-          availability.sources = lastAvailability.sources
-          availability.cached = true
-          if (lastAvailability.updatedAt !== undefined) availability.updatedAt = lastAvailability.updatedAt
-          if (lastAvailability.status !== "unknown") availability.status = lastAvailability.status
-        } else if (status.length) lastAvailability = availability
-        // Never paired with cached quota: an unknown boost is reported as none.
-        const boostedModels = availability.cached ? [] : sanitizeBoostedModels(plans.boostedModels)
-        send(res, 200, { apiVersion: 1, projectID, generatedAt: new Date().toISOString(),
-          ...(boostedModels.length ? { boostedModels } : {}),
-          plans: plans.plans, agents: plans.agents, workTypes: plans.workTypes,
-          availability,
-          ...(Number.isSafeInteger(plans.bankedResetExpiryHorizonMs) && plans.bankedResetExpiryHorizonMs > 0
-            ? { bankedResetExpiryHorizonMs: plans.bankedResetExpiryHorizonMs } : {}),
-          ...(cooldowns ? { cooldowns } : {}),
+        send(res, 200, { ...envelope, generatedAt: new Date().toISOString(),
           // The page reads none of the three stripped sections; the report RPC
           // still returns them to other consumers.
           report: report ? dashboardReport(report) : null,
