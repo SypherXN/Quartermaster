@@ -196,18 +196,19 @@ All settings belong in `quartermaster.jsonc` next to the OpenCode config that re
   to 300000; `localHealthTimeoutMs` to 2000; `probeIntervalMs` to 300000;
   `probeMaxBackoffMs` to 1800000; `bankedResetExpiryHorizonMs` to 86400000
   (24 hours).
-- **Expiring banked resets:** `preferExpiringBankedResets` (default `false`)
-  opts in to preferring already-eligible models inside a category when an
-  unambiguously applicable banked reset (`kind: "model"` matching `modelID` or
-  `providerID/modelID`, or `kind: "general"` scoped to the provider's own model
-  family on multi-family sources — `antigravity`'s own family is always
-  `gemini` regardless of which windows the snapshot currently reports —
-  source-wide on single-/no-family sources, and fail-closed on unknown
-  multi-family sources) has `count > 0` and is due on a fresh usage
-  observation: you are behind on using up the window the reset would refill,
-  and it expires within 7 days (or `bankedResetExpiryHorizonMs` if longer).
-  When pace cannot be measured, expiry within the horizon alone decides. See
-  [When a reset is due](docs/PROVIDER_STRATEGY.md#when-a-reset-is-due). Promoted models
+- **Banked resets:** `preferExpiringBankedResets` (default `false`)
+  opts in to preferring already-eligible models inside a category while their
+  provider holds an unambiguously applicable banked reset (`kind: "model"`
+  matching `modelID` or `providerID/modelID`, or `kind: "general"` scoped to the
+  provider's own model family on multi-family sources — `antigravity`'s own
+  family is always `gemini` regardless of which windows the snapshot currently
+  reports — source-wide on single-/no-family sources, and fail-closed on unknown
+  multi-family sources) with `count > 0` on a fresh usage observation. Quota
+  pace and distance to expiry do not matter, so the reset gets used as early as
+  possible; `bankedResetExpiryHorizonMs` only affects expiry notices. Soonest
+  expiry goes first, and a reset with no known expiry goes after those. See
+  [When a reset takes priority](docs/PROVIDER_STRATEGY.md#when-a-reset-takes-priority).
+  Promoted models
   rank ahead of the category strategy's normal order on all strategies: on
   `weighted-pace`, `weighted-priority`, and `window-protection` (where
   `providerPriority` is only a tie-break) they rank ahead of the

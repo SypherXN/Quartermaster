@@ -314,7 +314,7 @@ test("weighted priority shares use positional or strongest explicit model weight
 })
 
 const ids = (h, name) => JSON.parse(h.run(`JSON.stringify(routingOrder(saved.categories.${name}).map(row=>row.id+(row.variant?':'+row.variant:'')))`))
-const boost = (h, entries) => h.run(`boosts={seq:1,at:Date.now(),list:${JSON.stringify(entries)}.map(([providerID,modelID,hours])=>({providerID,modelID,expiresAt:Date.now()+hours*3600000}))}`)
+const boost = (h, entries) => h.run(`boosts={seq:1,at:Date.now(),list:${JSON.stringify(entries)}.map(([providerID,modelID,hours])=>({providerID,modelID,expiresAt:hours===null?null:Date.now()+hours*3600000}))}`)
 
 test("preferred providers reorder hard strategies and only break ties on the others", async () => {
   const h = await routingHarness()
@@ -367,7 +367,7 @@ test("weighted previews never swap models between two quota families of one prov
   assert.deepEqual(ids(h, "two"), ["ag/claude-sonnet", "ag/gemini-3"], "a single family is one group, as in the router")
 })
 
-test("reset soon highlights affected rows across all strategy cards and categories, without reordering providers", async () => {
+test("reset priority highlights affected rows across all strategy cards and categories, without reordering providers", async () => {
   const page = await readPage()
   assert.doesNotMatch(page, /id="routing-boost"/, "top boost bar is removed")
   assert.match(page, /\.ledger tr\.reset-imminent td:first-child\{border-left:4px solid var\(--accent\)/, "highlight includes a non-color left accent border")
@@ -406,7 +406,7 @@ test("reset soon highlights affected rows across all strategy cards and categori
     const highlighted = collect(card).filter(n => n.attributes?.class === "reset-imminent")
     assert.equal(highlighted.length, 1, "only the boosted provider row is highlighted")
     const rowText = textOf(highlighted[0])
-    assert.match(rowText, /^2 ag reset soon · expires in \d+h claude-sonnet \(in \d+h\), claude-opus \(in \d+h\)/)
+    assert.match(rowText, /^2 ag reset priority · expires in \d+h claude-sonnet \(in \d+h\), claude-opus \(in \d+h\)/)
     const boostWrap = collect(highlighted[0]).find(n => n.attributes?.class === "boost-row")
     assert.match(boostWrap.attributes?.title ?? "", /ag\/claude-sonnet · expires .+ag\/claude-opus · expires/s)
     assert.doesNotMatch(textOf(card), /Ranking position does not include/)
@@ -419,30 +419,63 @@ test("reset soon highlights affected rows across all strategy cards and categori
   assert.match(textOf(inOrderRows[0]), /^@listed /)
   const boostedItems = collect(inOrderRows[0]).filter(n => n.attributes?.class === "chain-item reset-imminent-item")
   assert.equal(boostedItems.length, 3, "gamma/m, beta/m · high and beta/m are highlighted inside the chain")
-  assert.match(textOf(boostedItems[0]), /^gamma\/m reset soon · expires in \d+h$/)
-  assert.match(textOf(boostedItems[1]), /^beta\/m · high reset soon · expires in \d+h$/)
+  assert.match(textOf(boostedItems[0]), /^gamma\/m reset priority · expires in \d+h$/)
+  assert.match(textOf(boostedItems[1]), /^beta\/m · high reset priority · expires in \d+h$/)
   assert.match(boostedItems[0].attributes?.title ?? "", /^Expires /)
 
-  // Categories tab uses the same row highlight and "reset soon" badge wording.
+  // Categories tab uses the same row highlight and "reset priority" badge wording.
   const catRows = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent")
   assert.equal(catRows.length, 4)
   const badges = collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "badge amber")
   assert.equal(badges.length, 4)
-  assert.match(badges[0].textContent, /^reset soon · expires in \d+h$/)
+  assert.match(badges[0].textContent, /^reset priority · expires in \d+h$/)
   assert.match(badges[0].attributes?.title ?? "", /^Expires /)
-  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset priority/)
 
   // A single boosted model on a provider omits the redundant per-model expiry suffix.
   boost(h, [["ag", "claude-sonnet", 2]])
   h.run("paintRouting()")
   const singleRow = collect(h.nodes.get("#routing-strategies").children[0]).find(n => n.attributes?.class === "reset-imminent")
-  assert.match(textOf(singleRow), /^2 ag reset soon · expires in \d+h claude-sonnet 5h · 80% used /)
+  assert.match(textOf(singleRow), /^2 ag reset priority · expires in \d+h claude-sonnet 5h · 80% used /)
 
   boost(h, [["gamma", "m", -1], ["ag", "claude-sonnet", -1]])
   h.run("paintRouting()")
   assert.equal(collect(h.nodes.get("#routing-strategies")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
   assert.equal(collect(h.nodes.get("#routing-groups")).filter(n => n.attributes?.class === "reset-imminent").length, 0)
-  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset soon · expires|Ranking position does not include/, "a passed expiry clears all highlights and captions")
+  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups"), /reset priority · expires|Ranking position does not include/, "a passed expiry clears all highlights and captions")
+})
+
+test("a reset with no reported expiry gets priority after dated ones and is never shown as a time", async () => {
+  const h = await routingHarness()
+  h.run(`
+    saved={categories:{listed:['alpha/m','ag/undated','ag/dated','go/m'],careful:{models:['alpha/m','go/m'],pick:{by:'window-protection'}}}}
+    usageData=[fixtureSource('ag',[{label:'5h',percent:80,resetsAt:Date.now()+6*3600000}]),fixtureSource('go',[{label:'5h',percent:10,resetsAt:Date.now()+6*3600000}])]
+    boosts={seq:1,at:Date.now(),list:readBoosts({boostedModels:[
+      {providerID:'go',modelID:'m',expiresAt:null},{providerID:'ag',modelID:'undated',expiresAt:null},
+      {providerID:'ag',modelID:'dated',expiresAt:Date.now()+20*86400000},
+      {providerID:'alpha',modelID:'m'},{providerID:'alpha',modelID:'m',expiresAt:'soon'},
+    ]})}
+    paintRouting()
+  `)
+  assert.equal(h.run("currentBoosts().length"), 3, "null is kept; a missing or malformed expiry is not")
+  assert.deepEqual(ids(h, "listed"), ["ag/dated", "ag/undated", "go/m", "alpha/m"])
+  assert.deepEqual(ids(h, "careful"), ["go/m", "alpha/m"])
+
+  const cards = h.nodes.get("#routing-strategies").children
+  const marked = node => collect(node).filter(n => n.attributes?.class === "reset-imminent")
+  for (const card of cards.slice(0, 4)) {
+    const rows = marked(card).map(textOf)
+    assert.equal(rows.length, 2)
+    assert.match(rows.find(row => / ag /.test(row)), /reset priority · expires in \d+d.* dated \(in \d+d.*\), undated \(no expiry reported\)/)
+    assert.match(rows.find(row => / go /.test(row)), /reset priority · no expiry reported m /)
+  }
+  const items = collect(cards[4]).filter(n => n.attributes?.class === "chain-item reset-imminent-item")
+  assert.equal(items.length, 3)
+  assert.equal(textOf(items[2]), "go/m reset priority · no expiry reported")
+  assert.equal(items[2].attributes.title, "No expiry reported")
+  assert.equal(marked(h.nodes.get("#routing-groups")).length, 4)
+  assert.match(h.text("#routing-groups"), /go\/m reset priority · no expiry reported/)
+  const titles = collect(h.nodes.get("#routing-strategies")).map(n => n.attributes?.title ?? "").join(" ")
+  assert.doesNotMatch(h.text("#routing-strategies") + h.text("#routing-groups") + titles, /1970|null|NaN|Invalid/)
 })
 
 test("a boost marks weighted shares as overridden and leaves position weights on the declared order", async () => {

@@ -310,21 +310,26 @@ function strongest(weights: readonly (number | undefined)[]): number | undefined
   return best
 }
 
+/** Soonest banked-reset expiry first; a reset with no known expiry (`null`) sorts last. */
+export function compareResetExpiry(left: number | null, right: number | null): number {
+  return (left ?? Infinity) - (right ?? Infinity) || 0
+}
+
 /**
  * Promote already-eligible models that have an unambiguously applicable banked
- * reset expiring soon to the front of an already-ordered category.
+ * reset to the front of an already-ordered category.
  *
  * Callers must pass an `eligible` check so ineligible candidates are never
  * boosted and the banked-reset preference never feeds strategy group scores.
- * Promoted candidates sort by soonest expiry; ties and non-promoted candidates
+ * Promoted candidates sort by `compareResetExpiry`; ties and non-promoted candidates
  * preserve `models`'s order.
  */
 export function preferExpiringBankedResets(
   models: readonly ModelRef[],
-  expiringResetAt: (model: ModelRef) => number | undefined,
+  expiringResetAt: (model: ModelRef) => number | null | undefined,
   eligible: (model: ModelRef) => boolean,
 ): readonly ModelRef[] {
-  const boosted: Array<{ model: ModelRef; expiresAt: number; index: number }> = []
+  const boosted: Array<{ model: ModelRef; expiresAt: number | null; index: number }> = []
   const rest: ModelRef[] = []
   models.forEach((model, index) => {
     if (!eligible(model)) {
@@ -332,14 +337,14 @@ export function preferExpiringBankedResets(
       return
     }
     const expiresAt = expiringResetAt(model)
-    if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
-      boosted.push({ model, expiresAt, index })
+    if (expiresAt === null || Number.isFinite(expiresAt)) {
+      boosted.push({ model, expiresAt: expiresAt as number | null, index })
     } else {
       rest.push(model)
     }
   })
   if (boosted.length === 0) return models
-  boosted.sort((left, right) => left.expiresAt - right.expiresAt || left.index - right.index)
+  boosted.sort((left, right) => compareResetExpiry(left.expiresAt, right.expiresAt) || left.index - right.index)
   const next = [...boosted.map((entry) => entry.model), ...rest]
   return next.every((model, index) => model === models[index]) ? models : next
 }

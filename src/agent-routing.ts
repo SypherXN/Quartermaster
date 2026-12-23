@@ -8,10 +8,11 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import { expandPlan, expandPlans, type ModelRef, type PlanOrder, type QuartermasterConfig } from "./config.ts"
 import {
   orderCategory, orderCategoryByPace, orderCategoryByProtectedPace, orderCategoryByWeightedPace,
-  orderCategoryByWeightedPriority, preferExpiringBankedResets,
+  orderCategoryByWeightedPriority, compareResetExpiry, preferExpiringBankedResets,
 } from "./decision.ts"
 import {
-  bankedResetsBehind, buildQuotaEligibility, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  buildQuotaEligibility, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit, quotaPaces, quotaProtectedPaces,
+  rememberResetExpiries, type KnownResetExpiries,
 } from "./eligibility.ts"
 import { classifyAssistantQuotaText, classifyRetryFailure, FailureCooldowns, type FailureReport, type SuccessReport } from "./failures.ts"
 import { applyLocalHealth, LocalHealth } from "./local-health.ts"
@@ -230,23 +231,12 @@ export async function registerAgentRouting(
     // settings are part of what a cached measurement was computed from.
     { measurementKey: () => JSON.stringify([rawLedgerRevision(), config.usageSources, config.quotaExemptModels, config.tokenRates]) })
   const bankedResetHistory = new BankedResetLedger(ctx.storage)
-  // Which banked resets are behind pace, for the higher stop line. Only a new
-  // usage reading moves it, so status and diagnostics cannot.
-  // ponytail: per instance and in memory; after a restart a reset between the
-  // start and stop lines reads as on track. Persist it if that ever matters.
-  let behindResets: ReadonlySet<string> = new Set()
-  // Every adoption of saved settings ends here, so turning the preference off
-  // drops the latch even if it is back on before the next usage reading.
-  const settingsAdopted = () => {
-    if (!config.preferExpiringBankedResets && behindResets.size > 0) behindResets = new Set()
-  }
+  // In memory per instance, and only a new usage reading moves it.
+  const resetExpiries: KnownResetExpiries = new Map()
   const recordUsage = async (result: UsageReadResult | undefined) => {
     const now = Date.now()
-    // Before the first await: routing must not see this reading with the old set.
-    settingsAdopted()
-    if (config.preferExpiringBankedResets) {
-      behindResets = bankedResetsBehind(behindResets, config.usageSources, result, config.bankedResetExpiryHorizonMs, now)
-    }
+    // Before the first await: routing must not see this reading without its dates.
+    rememberResetExpiries(resetExpiries, config.usageSources, result, now)
     try {
       if (result && estimates.observe(result, now)) await estimates.save(ctx.storage)
     } catch {
@@ -322,13 +312,13 @@ export async function registerAgentRouting(
   ): PlanOrder => {
     const bucket = Math.floor(now / STICKY_IDLE_MS)
     const seed = [context.sessionID ?? "", context.agentID ?? "", context.planID ?? "", String(bucket)].join("|")
-    // Fail-closed: only apply the opt-in expiring-banked-reset preference when
+    // Fail-closed: only apply the opt-in banked-reset preference when
     // enabled and evaluated against the caller's exact eligibility snapshot.
     const registered = config.preferExpiringBankedResets && currentEligibility !== undefined
       ? new Set(registry.map(modelKey))
       : undefined
     const expiringResetAt = registered !== undefined
-      ? quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
+      ? quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, now, resetExpiries)
       : undefined
     const eligible = registered !== undefined && currentEligibility !== undefined
       ? (model: ModelRef) => isCandidateEligible(model, registered, currentEligibility, now, busy)
@@ -416,9 +406,8 @@ export async function registerAgentRouting(
   const boostedFingerprint = (map: ReadonlyMap<string, ModelEligibility>, now: number) => {
     if (!config.preferExpiringBankedResets) return ""
     const registered = new Set(registry.map(modelKey))
-    const expiringResetAt = quotaExpiringBankedReset(
-      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
-    const entries: Array<[string, number]> = []
+    const expiringResetAt = quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, now, resetExpiries)
+    const entries: Array<[string, number | null]> = []
     const seen = new Set<string>()
     for (const planID of Object.values(config.agents)) {
       const plan = Object.hasOwn(config.plans, planID) ? config.plans[planID] : undefined
@@ -435,7 +424,11 @@ export async function registerAgentRouting(
         }
       }
     }
-    return entries.length === 0 ? "" : JSON.stringify(entries.sort(([a], [b]) => a.localeCompare(b)))
+    // Which models are promoted and in what order, not the expiry values: a
+    // provider moving a date must not reload unless it reorders.
+    const ranks = [...new Set(entries.map(([, expiresAt]) => expiresAt))].sort(compareResetExpiry)
+    return entries.length === 0 ? "" : JSON.stringify(entries.sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, expiresAt]) => [key, ranks.indexOf(expiresAt)]))
   }
   let boostedState = boostedFingerprint(eligibility, Date.now())
 
@@ -730,7 +723,6 @@ export async function registerAgentRouting(
     const before = lastSettingsPath === undefined ? undefined : await settingsKey(lastSettingsPath)
     const entry: Adopted = { directory, at: Date.now(), pending: Promise.resolve() }
     entry.pending = adoptProjectQuartermasterOptions(config, directory, readConfiguration).then(async (loaded) => {
-      settingsAdopted()
       entry.path = lastSettingsPath = loaded.path
       entry.key = await settingsKey(loaded.path)
       if (before !== undefined && before !== entry.key) entry.at = -Infinity
@@ -1394,8 +1386,7 @@ export async function registerAgentRouting(
     const now = Date.now()
     const registered = new Set(registry.map(modelKey))
     const currentEligibility = failures.apply(baseSnapshot(now), registry, now)
-    const expiringResetAt = quotaExpiringBankedReset(
-      config.usageSources, config.quotaExemptModels, usage, config.bankedResetExpiryHorizonMs, now, behindResets)
+    const expiringResetAt = quotaExpiringBankedReset(config.usageSources, config.quotaExemptModels, usage, now, resetExpiries)
     // No session ID is empty, so every live exclusive hold counts as busy.
     const busy = (model: ModelRef) => leases.peekBlocks("", model)
     const members = new Map(Object.values(config.categories)
@@ -1406,11 +1397,11 @@ export async function registerAgentRouting(
           ? expiringResetAt(model) : undefined
         return expiresAt === undefined ? [] : [{ providerID: model.providerID, modelID: model.modelID, expiresAt }]
       })
-      .sort((left, right) => left.expiresAt - right.expiresAt)
+      .sort((left, right) => compareResetExpiry(left.expiresAt, right.expiresAt))
   }
   const status = async () => {
     await ensureProjectOptions()
-    // The dashboard marks banked resets as expiring against the same horizon routing uses.
+    // The horizon only drives the dashboard's expiry notices; routing priority ignores it.
     const boosted = boostedModels()
     const currentPlans = { ...plans(), bankedResetExpiryHorizonMs: config.bankedResetExpiryHorizonMs,
       ...(boosted.length > 0 ? { boostedModels: boosted } : {}) }
@@ -1517,8 +1508,6 @@ export async function registerAgentRouting(
       }
     },
     diagnoseSession,
-    /** For an adoption made outside routing, on the same `config`. */
-    settingsAdopted,
     /** Drop the shared adoption so the next read re-adopts the saved settings at once. */
     invalidateProjectOptions() {
       adoptedProject = undefined

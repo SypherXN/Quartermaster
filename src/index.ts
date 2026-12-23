@@ -264,10 +264,7 @@ export default Plugin.define({
       const projectID = ctx.location.project.id
       let routing: Awaited<ReturnType<typeof registerAgentRouting>> = undefined
       const modules = await ModuleCooldowns.load(config, ctx.storage, projectID, Date.now,
-        directory ? async () => {
-          await adoptProjectQuartermasterOptions(config, directory, readConfiguration)
-          routing?.settingsAdopted()
-        } : undefined,
+        directory ? async () => { await adoptProjectQuartermasterOptions(config, directory, readConfiguration) } : undefined,
         () => readUsageStatus(ctx))
       if (configurationError) modules.noteConfigurationFailure(configurationError)
       const budgetGate = config.budgets?.length

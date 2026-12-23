@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { ModelRef } from "../src/config.ts"
 import {
-  bankedResetsBehind, buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit,
+  rememberResetExpiries, type KnownResetExpiries,
+  buildQuotaEligibility, moduleUsageDecision, quotaClocks, quotaExpiringBankedReset, quotaFreshHeadroom, quotaGroupKey, quotaMonthlyDeficit,
   quotaPaces, quotaProtectedPaces,
 } from "../src/eligibility.ts"
 import { QuotaEstimates } from "../src/quota-estimates.ts"
@@ -968,7 +969,7 @@ test("Antigravity Gemini windows block just short of full and have no headroom t
   }
 })
 
-test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-horizon, fresh banked resets", () => {
+test("quotaExpiringBankedReset matches only unambiguous, positive-count, unexpired, fresh banked resets", () => {
   const at = 1_000 * MINUTE
   const horizon = 24 * 60 * MINUTE
   const sources = { "opencode-go": "go", openai: "codex" }
@@ -986,16 +987,14 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
         { kind: "weekly", count: 2, expiresAt: at + 5 * MINUTE },
         // Invalid/non-qualifying edge cases.
         { kind: "model", model: "paid-one", count: 0, expiresAt: at + 10 * MINUTE },
-        { kind: "model", model: "paid-one", count: 1, expiresAt: null },
         { kind: "model", model: "paid-one", count: 1, expiresAt: at },
         { kind: "model", model: "paid-one", count: 1, expiresAt: at - MINUTE },
-        { kind: "model", model: "paid-one", count: 1, expiresAt: at + horizon + 1 },
         { kind: "model", model: "   ", count: 1, expiresAt: at + 10 * MINUTE },
         { kind: "model", count: 1, expiresAt: at + 10 * MINUTE },
         // Valid model-scoped matches: both bare modelID and providerID/modelID, soonest wins.
         { kind: "model", model: "paid-one", count: 1, expiresAt: at + 120 * MINUTE },
         { kind: "model", model: "opencode-go/paid-one", count: 1, expiresAt: at + 30 * MINUTE },
-        // Exact horizon boundary qualifies.
+        // Distance to expiry does not limit priority.
         { kind: "model", model: "paid-two", count: 1, expiresAt: at + horizon },
       ],
     },
@@ -1005,32 +1004,29 @@ test("quotaExpiringBankedReset matches only unambiguous, positive-count, in-hori
     },
   })
 
-  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  const lookup = quotaExpiringBankedReset(sources, [], read, at)
   assert.equal(lookup(goOne), at + 30 * MINUTE, "picks soonest qualifying model-scoped expiry")
-  assert.equal(lookup(goTwo), at + horizon, "exact horizon boundary qualifies")
+  assert.equal(lookup(goTwo), at + horizon, "a distant expiry qualifies")
   assert.equal(lookup(codexModel), at + 45 * MINUTE, "source-wide general reset qualifies")
 
   // Quota-exempt model never receives a banked reset boost.
-  assert.equal(quotaExpiringBankedReset(sources, ["opencode-go/paid-one"], read, horizon, at)(goOne), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, ["opencode-go/paid-one"], read, at)(goOne), undefined)
 
   // Absent (unknown) and [] (none) yield undefined.
   const emptyRead = readingAt(at, {
     go: freshSourceAt(at, [baseWindow]),
     codex: { ...freshSourceAt(at, [baseWindow]), bankedResets: [] },
   })
-  const emptyLookup = quotaExpiringBankedReset(sources, [], emptyRead, horizon, at)
+  const emptyLookup = quotaExpiringBankedReset(sources, [], emptyRead, at)
   assert.equal(emptyLookup(goOne), undefined)
   assert.equal(emptyLookup(codexModel), undefined)
 
-  // Aged/stale source and non-positive horizon yield undefined.
-  assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(goOne), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], read, 0, at)(goOne), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], read, Number.NaN, at)(goOne), undefined)
+  // Aged/stale source yields undefined.
+  assert.equal(quotaExpiringBankedReset(sources, [], read, at + 6 * MINUTE)(goOne), undefined)
 })
 
 test("quotaExpiringBankedReset honors weekly resets only on codex and claude-agent and ignores session", () => {
   const at = 1_000 * MINUTE
-  const horizon = 24 * 60 * MINUTE
   const sources = { openai: "codex", "claude-agent": "claude-agent", "opencode-go": "go", "google-agy-acp": "antigravity" }
   const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
   const claudeModel: ModelRef = { providerID: "claude-agent", modelID: "claude-opus-5-5" }
@@ -1045,7 +1041,7 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
     go: { ...freshSourceAt(at, [win]), bankedResets: [...weekly(10), ...session(5)] },
     antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: [...weekly(10), ...session(5)] },
   })
-  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  const lookup = quotaExpiringBankedReset(sources, [], read, at)
   assert.equal(lookup(codexModel), at + 30 * MINUTE)
   assert.equal(lookup(claudeModel), at + 40 * MINUTE, "a sooner session reset is ignored on claude-agent")
   assert.equal(lookup(goModel), undefined, "weekly and session fail closed on other sources")
@@ -1057,22 +1053,21 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
     go: { ...freshSourceAt(at, [win]), bankedResets: session(5) },
     antigravity: { ...freshSourceAt(at, [{ name: "gemini_5h", usedPercent: 10, state: "ok", resetsAt: at + 60 * MINUTE }]), bankedResets: session(5) },
   })
-  const sessionLookup = quotaExpiringBankedReset(sources, [], sessionOnly, horizon, at)
+  const sessionLookup = quotaExpiringBankedReset(sources, [], sessionOnly, at)
   assert.equal(sessionLookup(codexModel), undefined, "session ignored on codex")
   assert.equal(sessionLookup(claudeModel), undefined, "session ignored on claude-agent")
   assert.equal(sessionLookup(goModel), undefined, "session ignored on go")
   assert.equal(sessionLookup(gemini), undefined, "session ignored on antigravity")
-  assert.equal(quotaExpiringBankedReset(sources, ["openai/gpt-5.4"], read, horizon, at)(codexModel), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], read, horizon, at + 6 * MINUTE)(codexModel), undefined, "stale source")
+  assert.equal(quotaExpiringBankedReset(sources, ["openai/gpt-5.4"], read, at)(codexModel), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], read, at + 6 * MINUTE)(codexModel), undefined, "stale source")
   const edge = readingAt(at, {
     codex: { ...freshSourceAt(at, [win]), bankedResets: [
       { kind: "weekly", count: 0, expiresAt: at + 10 * MINUTE },
-      { kind: "weekly", count: 1, expiresAt: null },
       { kind: "weekly", count: 1, expiresAt: at },
-      { kind: "weekly", count: 1, expiresAt: at + horizon + 1 },
+      { kind: "weekly", count: 1, expiresAt: at - MINUTE },
     ] },
   })
-  assert.equal(quotaExpiringBankedReset(sources, [], edge, horizon, at)(codexModel), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], edge, at)(codexModel), undefined)
 
   // A stray `model` field on a weekly entry does not narrow or redirect it: it stays source-scoped.
   const strayModel = readingAt(at, {
@@ -1080,7 +1075,7 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
     "claude-agent": { ...freshSourceAt(at, [win]), bankedResets: [{ kind: "weekly", model: "gpt-5.4", count: 1, expiresAt: at + 40 * MINUTE }] },
     go: { ...freshSourceAt(at, [win]), bankedResets: [{ kind: "weekly", model: "paid-one", count: 1, expiresAt: at + 10 * MINUTE }] },
   })
-  const strayLookup = quotaExpiringBankedReset(sources, [], strayModel, horizon, at)
+  const strayLookup = quotaExpiringBankedReset(sources, [], strayModel, at)
   assert.equal(strayLookup(codexModel), at + 30 * MINUTE)
   assert.equal(strayLookup(claudeModel), at + 40 * MINUTE, "stray model does not steer claude-agent weekly reset")
   assert.equal(strayLookup(goModel), undefined, "stray model does not make weekly apply on other sources")
@@ -1096,7 +1091,7 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
       { kind: "model", model: "claude-agent/claude-opus-5-5", count: 1, expiresAt: at + 35 * MINUTE },
     ] },
   })
-  const mixedLookup = quotaExpiringBankedReset(sources, [], mixed, horizon, at)
+  const mixedLookup = quotaExpiringBankedReset(sources, [], mixed, at)
   assert.equal(mixedLookup(codexModel), at + 20 * MINUTE, "sooner model entry beats weekly entry")
   assert.equal(mixedLookup(claudeModel), at + 20 * MINUTE, "sooner weekly entry beats model entry")
 
@@ -1110,12 +1105,11 @@ test("quotaExpiringBankedReset honors weekly resets only on codex and claude-age
       bankedResets: weekly(10),
     },
   })
-  assert.equal(quotaExpiringBankedReset(sources, [], multiFamily, horizon, at)(claudeModel), undefined)
+  assert.equal(quotaExpiringBankedReset(sources, [], multiFamily, at)(claudeModel), undefined)
 })
 
 test("quotaExpiringBankedReset scopes general resets to the provider's own family on multi-family sources", () => {
   const at = 1_000 * MINUTE
-  const horizon = 24 * 60 * MINUTE
   const sources = {
     "google-agy-acp": "antigravity",
     openai: "codex",
@@ -1164,7 +1158,7 @@ test("quotaExpiringBankedReset scopes general resets to the provider's own famil
     },
   })
 
-  const lookup = quotaExpiringBankedReset(sources, [], read, horizon, at)
+  const lookup = quotaExpiringBankedReset(sources, [], read, at)
   assert.equal(lookup(gemini), at + 20 * MINUTE, "antigravity general reset applies to own gemini family")
   assert.equal(lookup(claude), undefined, "antigravity general reset does not apply to claude models")
   assert.equal(lookup(agyGpt), undefined, "antigravity general reset does not apply to gpt models")
@@ -1184,7 +1178,7 @@ test("quotaExpiringBankedReset scopes general resets to the provider's own famil
       ],
     },
   })
-  const partialLookup = quotaExpiringBankedReset(sources, [], partialAndModel, horizon, at)
+  const partialLookup = quotaExpiringBankedReset(sources, [], partialAndModel, at)
   assert.equal(partialLookup(gemini), at + 20 * MINUTE)
   assert.equal(partialLookup(claude), at + 25 * MINUTE, "explicit model-scoped reset still matches claude on antigravity")
   assert.equal(partialLookup(agyGpt), undefined, "partial snapshot on antigravity still does not generalize to gpt")
@@ -1199,7 +1193,7 @@ test("quotaExpiringBankedReset scopes general resets to the provider's own famil
       bankedResets: [{ kind: "general", count: 1, expiresAt: at + 20 * MINUTE }],
     },
   })
-  const claudeOnlyLookup = quotaExpiringBankedReset(sources, [], claudeGptOnly, horizon, at)
+  const claudeOnlyLookup = quotaExpiringBankedReset(sources, [], claudeGptOnly, at)
   assert.equal(claudeOnlyLookup(gemini), at + 20 * MINUTE, "claude_gpt-only antigravity snapshot still scopes general reset to gemini")
   assert.equal(claudeOnlyLookup(claude), undefined, "claude_gpt-only antigravity snapshot never boosts claude via general reset")
   assert.equal(claudeOnlyLookup(agyGpt), undefined, "claude_gpt-only antigravity snapshot never boosts gpt via general reset")
@@ -1207,246 +1201,72 @@ test("quotaExpiringBankedReset scopes general resets to the provider's own famil
 
 const DAY = 24 * 60 * MINUTE
 
-test("quotaExpiringBankedReset prefers a reset only while its window is behind pace", () => {
+test("a held banked reset takes priority whatever the pace or the distance to expiry", () => {
   const at = 100 * DAY
-  const horizon = 3 * DAY
   const sources = { openai: "codex" }
   const model: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
-  // A weekly cycle that began 4 days ago.
-  const weekly = (usedPercent: number | null, over: Partial<UsageWindow> = {}): UsageWindow =>
-    ({ name: "secondary_7d", usedPercent, state: "ok", resetsAt: at + 3 * DAY, ...over })
-  const read = (window: UsageWindow, expiresIn: number) => readingAt(at, {
-    codex: { ...freshSourceAt(at, [window]), bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + expiresIn }] },
-  })
-  const boosted = (window: UsageWindow, expiresIn: number, latched = false) => {
-    const usage = read(window, expiresIn)
-    // Latch from a reading that is clearly behind, then judge the new one.
-    const behind = latched ? bankedResetsBehind(new Set(), sources, read(weekly(10), expiresIn), horizon, at) : new Set<string>()
-    return quotaExpiringBankedReset(sources, [], usage, horizon, at, behind)(model) !== undefined
-  }
-
-  // 30% after 4 days is 7.5 points a day: 45% by an expiry 2 days out.
-  assert.equal(boosted(weekly(30), 2 * DAY), true, "behind inside the horizon")
-  // 70% projects to 105%: no start, but a running preference holds until 110%.
-  assert.equal(boosted(weekly(70), 2 * DAY), false, "on track inside the horizon")
-  assert.equal(boosted(weekly(70), 2 * DAY, true), true, "between the start and stop lines")
-  assert.equal(boosted(weekly(80), 2 * DAY, true), false, "past the stop line")
-  assert.equal(boosted(weekly(100), 2 * DAY, true), false, "a full window")
-
-  assert.equal(boosted(weekly(30), 7 * DAY), true, "behind starts early, up to 7 days out")
-  assert.equal(boosted(weekly(0), 7 * DAY), true, "zero pace is behind")
-  assert.equal(boosted(weekly(0), 7 * DAY + 1), false, "but never earlier than 7 days")
-
-  // The window clears after 3 days, so only the fill reached by then counts.
-  assert.equal(boosted(weekly(50), 6 * DAY), true, "87.5% at the window reset, though 125% at expiry")
-  assert.equal(boosted(weekly(65), 6 * DAY), false, "113.75% at the window reset")
-
-  const unknown: Array<[string, UsageWindow]> = [
-    ["no percent", weekly(null)],
-    ["unreadable window", weekly(30, { state: "unknown" })],
-    ["no reset clock", weekly(30, { resetsAt: null })],
-    ["reset already passed", weekly(30, { resetsAt: at - MINUTE })],
-    ["guessed reset", weekly(30, { resetEstimated: true })],
-    ["cycle under a day old", weekly(1, { resetsAt: at + 6 * DAY + MINUTE })],
-    ["no weekly window", weekly(30, { name: "primary_5h" })],
-  ]
-  for (const [label, window] of unknown) {
-    assert.equal(boosted(window, horizon), true, `${label}: promoted inside the horizon`)
-    assert.equal(boosted(window, horizon + 1), false, `${label}: not before it`)
-  }
-})
-
-test("banked reset pace is judged on the longest windows the reset refreshes", () => {
-  const at = 100 * DAY
-  const sources = { "google-agy-acp": "antigravity", "claude-agent": "claude-agent" }
-  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-3-pro" }
-  const claude: ModelRef = { providerID: "claude-agent", modelID: "claude-opus-5-5" }
-  const window = (name: string, usedPercent: number): UsageWindow =>
-    ({ name, usedPercent, state: "ok", resetsAt: at + (name.endsWith("5h") ? 60 * MINUTE : 3 * DAY) })
-  const reset = (model: ModelRef, expiresIn = 2 * DAY) =>
-    [{ kind: "model" as const, model: model.modelID, count: 1, expiresAt: at + expiresIn }]
-  const lookup = (windows: UsageWindow[], overage: number) => quotaExpiringBankedReset(sources, [], readingAt(at, {
-    antigravity: { ...freshSourceAt(at, windows), bankedResets: reset(gemini) },
-    "claude-agent": { ...freshSourceAt(at, [window("7d_overage_included", overage)]), bankedResets: reset(claude) },
-  }), DAY, at)
-
-  const onTrack = lookup([window("gemini_5h", 1), window("gemini_weekly", 90)], 90)
-  assert.equal(onTrack(gemini), undefined, "a slow 5h window does not outweigh a weekly on track")
-  assert.equal(onTrack(claude), undefined)
-  const behind = lookup([window("gemini_5h", 100), window("gemini_weekly", 20)], 20)
-  assert.equal(behind(gemini), at + 2 * DAY)
-  assert.equal(behind(claude), at + 2 * DAY, "the Claude overage window has a known length")
-})
-
-test("bankedResetsBehind keeps its answer when a reading says nothing", () => {
-  const at = 100 * DAY
-  const sources = { openai: "codex" }
-  const read = (usedPercent: number, over: Partial<UsageSource> = {}) => readingAt(at, {
+  // A weekly cycle 4 days old: 70% is on course to fill, 95% nearly full.
+  const lookup = (usedPercent: number | null, expiresAt: number | null) => quotaExpiringBankedReset(sources, [], readingAt(at, {
     codex: {
       ...freshSourceAt(at, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt: at + 3 * DAY }]),
-      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 2 * DAY }], ...over,
+      bankedResets: [{ kind: "weekly", count: 1, expiresAt }],
     },
-  })
-  const behind = bankedResetsBehind(new Set(), sources, read(30), DAY, at)
-  assert.equal(behind.size, 1)
-  assert.deepEqual(bankedResetsBehind(behind, sources, undefined, DAY, at), behind)
-  assert.deepEqual(bankedResetsBehind(behind, sources, read(100, { stale: true }), DAY, at), behind)
-  assert.deepEqual(bankedResetsBehind(behind, sources, read(100, { bankedResets: undefined }), DAY, at), behind)
-  assert.equal(bankedResetsBehind(behind, sources, read(70), DAY, at).size, 1)
-  assert.equal(bankedResetsBehind(behind, sources, read(80), DAY, at).size, 0)
-  assert.equal(bankedResetsBehind(behind, sources, read(30, { bankedResets: [] }), DAY, at).size, 0)
+  }), at)(model)
 
-  // Unreadable readings keep a latched key so a later reading between cutoff and cutoff+10 stays on.
-  const withWindows = (windows: UsageWindow[]) => readingAt(at, {
-    codex: {
-      ...freshSourceAt(at, windows),
-      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 2 * DAY }],
-    },
-  })
-  const model: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
-  for (const [label, windows] of [
-    ["usedPercent null", [{ name: "secondary_7d", usedPercent: null, state: "ok" as const, resetsAt: at + 3 * DAY }]],
-    ["state unknown", [{ name: "secondary_7d", usedPercent: 30, state: "unknown" as const, resetsAt: at + 3 * DAY }]],
-    ["no windows", []],
-  ] as const) {
-    const kept = bankedResetsBehind(behind, sources, withWindows([...windows]), DAY, at)
-    assert.deepEqual(kept, behind, `${label}: keeps latched key`)
-    assert.equal(bankedResetsBehind(new Set(), sources, withWindows([...windows]), DAY, at).size, 0, `${label}: does not latch when not already behind`)
-    assert.equal(quotaExpiringBankedReset(sources, [], read(70), DAY, at, kept)(model), at + 2 * DAY, `${label}: stop line still holds at 105%`)
+  for (const usedPercent of [0, 70, 95, null]) {
+    assert.equal(lookup(usedPercent, at + 30 * DAY), at + 30 * DAY, `${usedPercent}% used, expiry 30 days out`)
+    assert.equal(lookup(usedPercent, null), null, `${usedPercent}% used, no stated expiry`)
   }
-
-  // A new cycle under 1/7 elapsed clears the previous cycle's latch.
-  const youngCycle = withWindows([{ name: "secondary_7d", usedPercent: 1, state: "ok", resetsAt: at + 6 * DAY + MINUTE }])
-  const cleared = bankedResetsBehind(behind, sources, youngCycle, DAY, at)
-  assert.equal(cleared.size, 0, "new cycle under 1/7 elapsed drops old latch")
-  assert.equal(quotaExpiringBankedReset(sources, [], read(70), DAY, at, cleared)(model), undefined, "after drop, 105% reads as on track")
+  assert.equal(lookup(70, at), undefined, "an expired reset is not usable")
+  assert.equal(lookup(70, Number.NaN), undefined)
 })
 
-test("bankedResetsBehind scopes the latch to its target quota cycle across rollovers", () => {
+test("a known expiry outranks an unknown one on the same model, in either order", () => {
   const at = 100 * DAY
-  const horizon = 10 * DAY
   const sources = { openai: "codex" }
   const model: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
-  const readAt = (now: number, usedPercent: number, resetsAt: number, over: Partial<UsageSource> = {}) => readingAt(now, {
-    codex: {
-      ...freshSourceAt(now, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt }]),
-      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + 9 * DAY }], ...over,
-    },
-  })
+  const lookup = (...expiries: Array<number | null>) => quotaExpiringBankedReset(sources, [], readingAt(at, {
+    codex: { ...freshSourceAt(at, []), bankedResets: expiries.map((expiresAt) => ({ kind: "weekly" as const, count: 1, expiresAt })) },
+  }), at)(model)
 
-  // Behind pace in cycle 1 (resets at at + 3d, 4d elapsed, 30% used -> 52.5% before reset).
-  const behind = bankedResetsBehind(new Set(), sources, readAt(at, 30, at + 3 * DAY), horizon, at)
-  assert.equal(behind.size, 1)
-
-  // Unreadable reading keeps the cycle-1 latch.
-  const unreadable = bankedResetsBehind(behind, sources, readAt(at, 30, at + 3 * DAY, {
-    windows: [{ name: "secondary_7d", usedPercent: 30, state: "unknown", resetsAt: at + 10 * DAY }],
-  }), horizon, at)
-  assert.deepEqual(unreadable, behind, "unreliable rollover keeps the old latch")
-
-  // Next cycle already past 1/7 elapsed with no earlier reading (at + 7d, resets at at + 10d, 4d elapsed,
-  // 2d left until expiry at at + 9d -> 70% * 6/4 = 105% projected).
-  const rolledRead = readAt(at + 7 * DAY, 70, at + 10 * DAY)
-  const rolled = bankedResetsBehind(behind, sources, rolledRead, horizon, at + 7 * DAY)
-  assert.equal(rolled.size, 0, "new cycle drops the old cycle's latch even without a reading in its first 1/7")
-  assert.equal(quotaExpiringBankedReset(sources, [], rolledRead, horizon, at + 7 * DAY, behind)(model), undefined,
-    "old cycle's latch cannot keep a 105% projection boosted in the new cycle")
+  assert.equal(lookup(null, at + 9 * DAY), at + 9 * DAY)
+  assert.equal(lookup(at + 9 * DAY, null), at + 9 * DAY)
+  assert.equal(lookup(at + 9 * DAY, null, at + 2 * DAY), at + 2 * DAY)
+  assert.equal(lookup(null, null), null)
 })
 
-test("banked reset pace handles multiple resets per source, same-length windows, long horizons, and antigravity 99.5/109.5", () => {
+test("a banked reset keeps its last reported expiry while it is still held", () => {
   const at = 100 * DAY
-  const codexModel: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
-  const gemini: ModelRef = { providerID: "google-agy-acp", modelID: "gemini-3-pro" }
-  const agyClaude: ModelRef = { providerID: "google-agy-acp", modelID: "claude-sonnet-4-5" }
-  const sources = { openai: "codex", "google-agy-acp": "antigravity" }
+  const sources = { openai: "codex" }
+  const model: ModelRef = { providerID: "openai", modelID: "gpt-5.4" }
+  const known: KnownResetExpiries = new Map()
+  const read = (bankedResets: UsageSource["bankedResets"], over: Partial<UsageSource> = {}, now = at) => {
+    const usage = readingAt(now, { codex: { ...freshSourceAt(now, []), bankedResets, ...over } })
+    rememberResetExpiries(known, sources, usage, now)
+    return quotaExpiringBankedReset(sources, [], usage, now, known)(model)
+  }
+  const weekly = (...expiries: Array<number | null>) =>
+    expiries.map((expiresAt) => ({ kind: "weekly" as const, count: 1, expiresAt }))
 
-  // Two resets on one source with different verdicts:
-  // (a) Same window (75% after 4d): +1d projects to 93.75% (behind), +2d projects to 112.5% (on track).
-  const codexTwoResets = readingAt(at, {
-    codex: {
-      ...freshSourceAt(at, [{ name: "secondary_7d", usedPercent: 75, state: "ok", resetsAt: at + 3 * DAY }]),
-      bankedResets: [
-        { kind: "weekly", count: 1, expiresAt: at + 1 * DAY },
-        { kind: "weekly", count: 1, expiresAt: at + 2 * DAY },
-      ],
-    },
-  })
-  const codexBehind = bankedResetsBehind(new Set(), sources, codexTwoResets, 3 * DAY, at)
-  assert.equal(codexBehind.size, 1, "only the behind reset latches")
-  assert.equal(quotaExpiringBankedReset(sources, [], codexTwoResets, 3 * DAY, at, codexBehind)(codexModel), at + 1 * DAY)
-
-  // (b) Two model resets on antigravity: sooner gemini is on track (90%), later claude is behind (20%).
-  const agyTwoResets = readingAt(at, {
-    antigravity: {
-      ...freshSourceAt(at, [
-        { name: "gemini_weekly", usedPercent: 90, state: "ok", resetsAt: at + 3 * DAY },
-        { name: "claude_gpt_weekly", usedPercent: 20, state: "ok", resetsAt: at + 3 * DAY },
-      ]),
-      bankedResets: [
-        { kind: "model", model: "gemini-3-pro", count: 1, expiresAt: at + 1 * DAY },
-        { kind: "model", model: "claude-sonnet-4-5", count: 1, expiresAt: at + 2 * DAY },
-      ],
-    },
-  })
-  const agyLookup = quotaExpiringBankedReset(sources, [], agyTwoResets, 3 * DAY, at)
-  assert.equal(agyLookup(gemini), undefined)
-  assert.equal(agyLookup(agyClaude), at + 2 * DAY)
-
-  // Several same-length longest windows on one reset.
-  const sameLen = (windows: UsageWindow[], expiresIn: number) => readingAt(at, {
-    codex: {
-      ...freshSourceAt(at, windows),
-      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + expiresIn }],
-    },
-  })
-  const w = (name: string, usedPercent: number | null, resetsAt = at + 3 * DAY): UsageWindow =>
-    ({ name, usedPercent, state: "ok", resetsAt })
-  // One on track (70% -> 105%) is enough even when sibling is behind (20% -> 30%).
-  assert.equal(quotaExpiringBankedReset(sources, [], sameLen([w("primary_7d", 70), w("secondary_7d", 20)], 2 * DAY), 3 * DAY, at)(codexModel), undefined)
-  // Both behind -> promotes early outside horizon.
-  assert.equal(quotaExpiringBankedReset(sources, [], sameLen([w("primary_7d", 20), w("secondary_7d", 30)], 5 * DAY), DAY, at)(codexModel), at + 5 * DAY)
-  // One behind + one unreadable -> unknown pace (horizon-only, keeps existing latch).
-  const oneNull = sameLen([w("primary_7d", 20), w("secondary_7d", null)], 2 * DAY)
-  assert.equal(quotaExpiringBankedReset(sources, [], oneNull, DAY, at)(codexModel), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], oneNull, 2 * DAY, at)(codexModel), at + 2 * DAY)
-  const latchedPair = bankedResetsBehind(new Set(), sources, sameLen([w("primary_7d", 20), w("secondary_7d", 30)], 2 * DAY), DAY, at)
-  assert.equal(bankedResetsBehind(latchedPair, sources, oneNull, DAY, at).size, 1, "unreadable sibling keeps latch")
-  // One behind + one young -> clears latch and stays horizon-only.
-  const oneYoung = sameLen([w("primary_7d", 20), w("secondary_7d", 1, at + 6 * DAY + MINUTE)], 2 * DAY)
-  assert.equal(quotaExpiringBankedReset(sources, [], oneYoung, DAY, at)(codexModel), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], oneYoung, 2 * DAY, at)(codexModel), at + 2 * DAY)
-  assert.equal(bankedResetsBehind(latchedPair, sources, oneYoung, DAY, at).size, 0, "young sibling clears latch")
-
-  // Horizon longer than 7 days wins over the 7-day early cap.
-  const longHorizon = 10 * DAY
-  const longRead = (usedPercent: number | null, expiresIn: number) => readingAt(at, {
-    codex: {
-      ...freshSourceAt(at, [{ name: "secondary_7d", usedPercent, state: "ok", resetsAt: at + 3 * DAY }]),
-      bankedResets: [{ kind: "weekly", count: 1, expiresAt: at + expiresIn }],
-    },
-  })
-  assert.equal(quotaExpiringBankedReset(sources, [], longRead(30, 9 * DAY), longHorizon, at)(codexModel), at + 9 * DAY, "behind within 10d horizon")
-  assert.equal(quotaExpiringBankedReset(sources, [], longRead(30, longHorizon + 1), longHorizon, at)(codexModel), undefined, "beyond 10d horizon")
-  assert.equal(quotaExpiringBankedReset(sources, [], longRead(null, 9 * DAY), longHorizon, at)(codexModel), at + 9 * DAY, "unknown within 10d horizon")
-  assert.equal(quotaExpiringBankedReset(sources, [], longRead(null, longHorizon + 1), longHorizon, at)(codexModel), undefined)
-  assert.equal(quotaExpiringBankedReset(sources, [], longRead(65, 9 * DAY), longHorizon, at)(codexModel), undefined, "on track stays off inside 10d horizon")
-
-  // Antigravity gemini_* uses 99.5% start line and 109.5% stop line.
-  // Half a week elapsed (3.5d) with 3.5d to reset and expiry: exact projection factor is 2.
-  const halfWeek = 3.5 * DAY
-  const agyRead = (usedPercent: number, resetsAt = at + halfWeek) => readingAt(at, {
-    antigravity: {
-      ...freshSourceAt(at, [{ name: "gemini_weekly", usedPercent, state: "ok", resetsAt }]),
-      bankedResets: [{ kind: "model", model: "gemini-3-pro", count: 1, expiresAt: at + halfWeek }],
-    },
-  })
-  const agyLatched = bankedResetsBehind(new Set(), sources, agyRead(49.7), DAY, at)
-  assert.equal(agyLatched.size, 1, "49.7% * 2 = 99.4% < 99.5% is behind")
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(49.7), DAY, at)(gemini), at + halfWeek)
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(49.75), DAY, at)(gemini), undefined, "49.75% * 2 = 99.5% is on track when unlatched")
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(49.75), DAY, at, agyLatched)(gemini), at + halfWeek, "99.5% stays on when latched")
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(54.7), DAY, at, agyLatched)(gemini), at + halfWeek, "54.7% * 2 = 109.4% < 109.5% stays on")
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(54.75), DAY, at, agyLatched)(gemini), undefined, "54.75% * 2 = 109.5% stops")
-  assert.equal(bankedResetsBehind(agyLatched, sources, agyRead(54.75), DAY, at).size, 0)
-  assert.equal(quotaExpiringBankedReset(sources, [], agyRead(99.5, at + 6 * DAY + MINUTE), 4 * DAY, at, agyLatched)(gemini), undefined, "99.5% directly hits cutoff even in young cycle")
+  assert.equal(read(weekly(null)), null, "never seen with a date")
+  assert.equal(read(weekly(at + 9 * DAY)), at + 9 * DAY)
+  assert.equal(read(weekly(null)), at + 9 * DAY)
+  // Neither a stale nor an unknown inventory forgets it.
+  read([], { stale: true })
+  read(undefined)
+  assert.equal(read(weekly(null)), at + 9 * DAY)
+  // A different kind of reset does not inherit the date, and replaces the old one.
+  assert.equal(read([{ kind: "general", count: 1, expiresAt: null }]), null)
+  assert.equal(read(weekly(null)), null)
+  // Gone from the list, then back without a date.
+  read(weekly(at + 9 * DAY))
+  assert.equal(read([]), undefined)
+  assert.equal(read(weekly(null)), null)
+  // Only one of two dates drops out.
+  read(weekly(at + 2 * DAY, at + 9 * DAY))
+  assert.equal(read(weekly(null, at + 9 * DAY)), at + 2 * DAY)
+  // A passed date is dropped, including between readings.
+  const later = readingAt(at + 3 * DAY, { codex: { ...freshSourceAt(at + 3 * DAY, []), bankedResets: weekly(null) } })
+  assert.equal(quotaExpiringBankedReset(sources, [], later, at + 3 * DAY, known)(model), null)
+  assert.equal(read(weekly(null), {}, at + 3 * DAY), null)
 })

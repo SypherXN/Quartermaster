@@ -459,9 +459,10 @@ function sanitizeBoostedModels(value) {
   if (!Array.isArray(value)) return []
   const id = (text) => typeof text === "string" && text.length > 0 && text.length <= 256
   return value.filter((item) => item && id(item.providerID) && id(item.modelID) &&
-    Number.isSafeInteger(item.expiresAt) && item.expiresAt > Date.now())
+    // null is a held reset whose provider states no expiry; it sorts last.
+    (item.expiresAt === null || (Number.isSafeInteger(item.expiresAt) && item.expiresAt > Date.now())))
     .map(({ providerID, modelID, expiresAt }) => ({ providerID, modelID, expiresAt }))
-    .sort((left, right) => left.expiresAt - right.expiresAt)
+    .sort((left, right) => (left.expiresAt ?? Infinity) - (right.expiresAt ?? Infinity) || 0)
 }
 
 const MAX_WINDOW_VALUES = 16

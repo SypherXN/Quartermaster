@@ -391,10 +391,9 @@ test("banked reset routing controls render from draft, edit draft, and round-tri
   assert.equal(horizonDefault.value, "86400000")
   assert.equal(horizonDefault.getAttribute("aria-describedby"), "banked-reset-routing-hint")
   assert.doesNotMatch(hint.textContent, /ahead of preferred providers \(providerPriority\)/)
-  assert.match(hint.textContent, /while a banked reset is due/)
-  assert.match(hint.textContent, /projected use of the refilled window falls short of its cutoff/)
-  assert.match(hint.textContent, /when pace can't be measured, the horizon alone decides/)
-  assert.match(hint.textContent, /7 days if longer/)
+  assert.match(hint.textContent, /usable banked reset go first, whatever its expiry/)
+  assert.match(hint.textContent, /notice time only sets when a reset is flagged as expiring soon/)
+  assert.doesNotMatch(hint.textContent, /pace|horizon|7 days/)
   assert.match(hint.textContent, /active one-hour sticky model stays first/)
   assert.match(hint.textContent, /Off by default/)
   assert.match(hint.textContent, /never spends/i)
@@ -452,16 +451,16 @@ test("editedOptions rejects invalid bankedResetExpiryHorizonMs values and accept
     runInContext("renderBoard()", harness.context)
     assert.equal(horizon().value, bad, `invalid input ${JSON.stringify(bad)} survives repaint`)
     assert.equal(Object.hasOwn(harness.draft(), "bankedResetExpiryHorizonMs"), false, `invalid input ${JSON.stringify(bad)} leaves the draft unchanged`)
-    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry notice \(ms\) must be a positive safe integer/)
     harness.click("#apply-options")
     assert.deepEqual(harness.requests(), [], `bad horizon ${JSON.stringify(bad)} blocks Apply`)
-    assert.match(harness.field("#options-status").textContent, /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+    assert.match(harness.field("#options-status").textContent, /Banked reset expiry notice \(ms\) must be a positive safe integer/)
   }
 
   runInContext("bankedHorizonDraftText=null", harness.context)
   for (const expr of ["0", "-1", "1.5", "Number.NaN", "Infinity", "Number.MAX_SAFE_INTEGER + 1"]) {
     runInContext(`draft.bankedResetExpiryHorizonMs = ${expr}`, harness.context)
-    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+    assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry notice \(ms\) must be a positive safe integer/)
   }
 
   horizon().value = "7200000"
@@ -482,11 +481,11 @@ test("clearing the horizon input fails editedOptions and Apply with the draft un
   horizon().handlers.input()
   runInContext("renderBoard()", harness.context)
   assert.equal(horizon().value, "", "the cleared input survives repaint")
-  assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+  assert.throws(() => runInContext("editedOptions()", harness.context), /Banked reset expiry notice \(ms\) must be a positive safe integer/)
   assert.deepEqual(harness.draft().bankedResetExpiryHorizonMs, 3600000, "the last valid draft value is unchanged")
   harness.click("#apply-options")
   assert.deepEqual(harness.requests(), [], "a cleared horizon blocks Apply before any request")
-  assert.match(harness.field("#options-status").textContent, /Banked reset expiry horizon \(ms\) must be a positive safe integer/)
+  assert.match(harness.field("#options-status").textContent, /Banked reset expiry notice \(ms\) must be a positive safe integer/)
 
   horizon().value = "1800000"
   horizon().handlers.input()

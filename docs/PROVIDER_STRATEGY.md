@@ -53,7 +53,7 @@ and among equals prefers the one that has already consumed more.
 otherwise leave unused. It also costs nothing: the clocks are read from the
 cached `opencode-usage` snapshot, so ordering never polls a provider.
 
-**Banked resets (opt-in expiry preference; display-only by default).**
+**Banked resets (opt-in preference; display-only by default).**
 `opencode-usage` may publish an optional `bankedResets` list per source
 (`kind`, optional `model`, `count`, `expiresAt`, optional `spendable`).
 Quartermaster parses it leniently (invalid entries are dropped, at most 20
@@ -65,9 +65,9 @@ By default (`preferExpiringBankedResets: false`), `bankedResets` is never used
 for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
 
 - Inside each category, already-eligible models that have an unambiguously
-  applicable banked reset that is due (see **When a reset is due** below) are
-  promoted ahead of the other candidates, ordered by soonest `expiresAt` with
-  ties preserving the underlying order.
+  applicable banked reset (see **When a reset takes priority** below) are
+  promoted ahead of the other candidates, ordered by soonest `expiresAt`, then
+  those with no known expiry, with ties preserving the underlying order.
 - Eligibility, cooldowns, blocking, exclusive reservations, manual pins, and
   plan slot order are unchanged. Ineligible models are never promoted, and the
   banked-reset preference never feeds group scores. With the flag on and no
@@ -90,10 +90,9 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   more window families with no known own family. `weekly` on any other source is
   skipped because its kind-to-window mapping is unverified. `kind: "session"`
   refers to the 5-hour window only and is ignored on every source; it still shows
-  on the dashboard and in history. Entries with `count <= 0`,
-  `expiresAt: null`, or past/non-finite `expiresAt`, as well as stale usage
-  sources, quota-exempt models, absent `bankedResets`, and `[]`, add no
-  preference.
+  on the dashboard and in history. Entries with `count <= 0` or a past
+  `expiresAt`, as well as stale usage sources, quota-exempt models, absent
+  `bankedResets`, and `[]`, add no preference.
 - Promoted models rank ahead of the category strategy's normal order on **all**
   strategies: on `weighted-pace`, `weighted-priority`, and `window-protection`
   (where `providerPriority` is only a tie-break) they rank ahead of the
@@ -103,47 +102,30 @@ for routing or eligibility. When `preferExpiringBankedResets: true` is opted in:
   model, which stays first when a promotion happens: `sticky > promoted
   (soonest expiry first) > rest in strategy/priority order`.
 
-### When a reset is due
+### When a reset takes priority
 
-Redeeming a reset empties a quota window, so it is worth as much as that window
-is full. The preference exists to fill the window before the reset expires, and
-runs only while your current pace would not.
+The aim is to spend a banked reset as early in the week as possible, so the
+provider holding one is used first. Its current window fills sooner, and the
+reset can then be redeemed. The preference applies as soon as the reset is held:
 
-- **Pace** is the average over the window's current cycle: `usedPercent` divided
-  by the time from the cycle's start (`resetsAt` minus the window length) to the
-  observation.
-- **Projected fill** is `usedPercent` carried at that pace to whichever comes
-  first, the reset's expiry or the window's own `resetsAt`. A later cycle starts
-  from zero, so at the same pace none can beat the whole of the current one.
-- **Behind**: the projection is below the block cutoff (100%, or 99.5% for
-  antigravity `gemini_*`). The model is preferred once expiry is within
-  `max(bankedResetExpiryHorizonMs, 7 days)`, including at 0% usage.
-- **On track**: no preference, even inside the horizon. A full or rate-limited
-  window is on track.
-- **Stop line**: a preference already running stops only once the projection
-  reaches the cutoff plus 10 points. It is updated when a new usage reading
-  arrives, so status and diagnostics never change it. Unreadable readings keep
-  it; a new cycle clears it. It is held in memory per routing instance: after a
-  restart, a reset between the two lines reads as on track.
-- **Pace unknown**: the model is preferred only within
-  `bankedResetExpiryHorizonMs` of expiry. This covers a missing `usedPercent` or
-  `resetsAt`, an estimated or past `resetsAt`, a cycle less than one seventh over
-  (a day of a weekly window), and a reset whose windows cannot be identified
-  (for example a `claude-agent` `general` reset).
+- Quota pace does not matter, including a window already on course to fill.
+- Distance to expiry does not matter. `bankedResetExpiryHorizonMs` no longer
+  limits priority; it only sets how close to expiry a reset is flagged in expiry
+  notices.
+- A reset with no known expiry counts, ranked after those with one.
+- A provider that drops an expiry date for a while does not reorder anything: the
+  last date it reported for that reset (same source, kind and model) is kept while
+  the reset is still listed and the date is ahead. This is held in memory per
+  plugin instance, so after a restart such a reset has no known expiry until the
+  provider reports one again.
+- It ends when the model is no longer eligible (a full or rate-limited window, a
+  cooldown, an exclusive hold), when the provider's reset list stops showing the
+  reset or its last date passes, or when the usage reading goes stale. The list
+  can be cached, so priority may continue for a while after a reset is used. A
+  reset still listed with no date after its date has passed counts again as
+  having no known expiry.
 
-The windows judged are those the reset refreshes, and only the longest-cycle
-ones among them: a 5-hour window refills by itself. If several share that
-length, one on track is enough to make the reset worth redeeming.
-
-Example: a weekly window that started 4 days ago is at 30%, and a reset expires
-in 2 days while the window resets in 3. The pace is 7.5 points a day, so the
-projection is 30 + 2 × 7.5 = 45%: behind. At 70% it would be 70 + 2 × 17.5 =
-105%: on track if the preference was off, and still preferred if it was already
-running (below 110%).
-
-After a redemption or a provider correction that empties a window without moving
-`resetsAt`, the cycle average understates the pace until the next cycle, so the
-preference errs towards staying on.
+`preferExpiringBankedResets: false` turns all of this off.
 
 ### `boostedModels` in status and `/api/dashboard`
 
@@ -157,14 +139,17 @@ currently applies to, as a top-level list sorted soonest expiry first:
 ] }
 ```
 
-- `expiresAt` is epoch milliseconds. An entry matches every variant of that
-  `providerID/modelID` in every category.
+- `expiresAt` is epoch milliseconds, or `null` when no expiry is known; the field
+  is always present, and `null` entries come last. The date can be one the
+  provider reported earlier and has since dropped. An entry matches every variant
+  of that `providerID/modelID` in every category.
 - The field is absent when the option is off or nothing qualifies, including
   stale or unknown quota data. The gateway also omits it when it serves cached
   availability.
 - To reproduce routing for one category, take the order after the pick strategy
   (and `providerPriority`), move the listed members to the front sorted by
-  `expiresAt`, keep their existing order on ties, and keep the rest as they were.
+  `expiresAt` with `null` last, keep their existing order on ties, and keep the
+  rest as they were.
   Plan slots are unaffected, and models written directly in a plan are never
   promoted. Position-based `weighted-priority` weights still come from the
   declared order, not the promoted one.

@@ -270,6 +270,8 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
     if (url.pathname.endsWith("/status")) return response.end(JSON.stringify({ output: {
       ...plans, updatedAt: 111, reason: "cached status", bankedResetExpiryHorizonMs: 259_200_000,
       boostedModels: [
+        { providerID: "demo", modelID: "no-expiry", expiresAt: null },
+        { providerID: "demo", modelID: "missing-expiry" },
         { providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000, token: secret },
         { providerID: "demo", modelID: "expired", expiresAt: 99 }, { providerID: "demo", expiresAt: 9_000_000_000_000 },
       ], failureCooldowns: [
@@ -314,7 +316,10 @@ test("dashboard gateway exposes allowlisted provider metadata and cached quota d
   assert.equal(dashboard.availability.updatedAt, 111)
   assert.equal(dashboard.availability.reason, "cached status")
   assert.equal(dashboard.bankedResetExpiryHorizonMs, 259_200_000)
-  assert.deepEqual(dashboard.boostedModels, [{ providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000 }])
+  assert.deepEqual(dashboard.boostedModels, [
+    { providerID: "demo", modelID: "m", expiresAt: 9_000_000_000_000 },
+    { providerID: "demo", modelID: "no-expiry", expiresAt: null },
+  ], "a null expiry is kept and sorts last; an absent one is malformed")
   assert.deepEqual(dashboard.cooldowns, [{ providerID: "demo", until: 999 }])
   assert.equal(dashboard.report, null)
   assert.equal(dashboard.availability.sources.demo.windows[0].name, "weekly")
