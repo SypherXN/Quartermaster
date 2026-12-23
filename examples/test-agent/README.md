@@ -81,7 +81,7 @@ node scripts/verify-admission-host-contract.mjs
 ```
 
 Build the checkout first. The script requires an installed OpenCode 2.0.25,
-2.0.26, or 2.0.27 binary and records the actual version. It starts and stops its
+2.0.26, 2.0.27, or 2.6.7 binary and records the actual version. It starts and stops its
 own loopback fake providers, testing first-prompt routing from an out-of-plan
 default, child sessions, later idle turns, agent changes, manual opt-out/resume
 and no-eligible rejection. It sends no external inference. This verifies the

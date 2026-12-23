@@ -63,12 +63,13 @@ const config = {
     initial: { name: "Initial fixture", package: "@opencode/ai/providers/openai-compatible", env: ["QM_LOCAL_API_KEY"], settings: { baseURL: `http://127.0.0.1:${fake.address().port}/v1` }, models: { composer: { name: "Initial", modelID: "composer" } } },
     qm: { name: "Quartermaster fixture", package: "@opencode/ai/providers/openai-compatible", env: ["QM_LOCAL_API_KEY"], settings: { baseURL: `http://127.0.0.1:${fake.address().port}/v1` }, models: { selected: { name: "Selected", modelID: "selected" } } },
   },
-  plugins: [{ package: process.argv[2] ? resolve(process.argv[2]) : resolve("."), options: {
-    plans: { admission: ["qm/selected"] }, agents: { "qm-test": "admission" },
-    localEndpoints: { qm: `http://127.0.0.1:${fake.address().port}/health` },
-  } }],
+  plugins: [{ package: process.argv[2] ? resolve(process.argv[2]) : resolve(".") }],
 }
 await writeFile(join(project, "opencode.json"), JSON.stringify(config, null, 2))
+await writeFile(join(project, "quartermaster.jsonc"), JSON.stringify({
+  plans: { admission: ["qm/selected"] }, agents: { "qm-test": "admission" },
+  localEndpoints: { qm: `http://127.0.0.1:${fake.address().port}/health` },
+}, null, 2))
 const env = Object.fromEntries(Object.entries({
   PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, ComSpec: process.env.ComSpec,
   TEMP: home, TMP: home, HOME: home, USERPROFILE: home, APPDATA: join(home, "AppData", "Roaming"),
@@ -79,7 +80,7 @@ const executable = process.argv[3] ?? join(homedir(), ".opencode", "bin", proces
 const version = spawnSync(executable, ["--version"], { encoding: "utf8", windowsHide: true })
 assert.equal(version.status, 0, version.stderr)
 const hostVersion = version.stdout.trim().replace(/^opencode v/, "")
-assert.match(hostVersion, /^2\.0\.(?:25|26|27)$/, `expected OpenCode 2.0.25, 2.0.26 or 2.0.27, got ${hostVersion}`)
+assert.match(hostVersion, /^(?:2\.0\.(?:25|26|27)|2\.6\.7)$/, `expected OpenCode 2.0.25, 2.0.26, 2.0.27 or 2.6.7, got ${hostVersion}`)
 let output = "", passed = false
 const child = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
   cwd: project, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],

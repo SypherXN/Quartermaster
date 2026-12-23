@@ -114,6 +114,12 @@ interface StoredState {
   sourceID: string
   /** checkedAt of the last observation that changed inventory or events. */
   checkedAt: number
+  /**
+   * checkedAt of the last observation that changed reset identities, counts or
+   * events; window readings older than it are discarded. Stored only when a
+   * later expiry-only correction moved `checkedAt` past it.
+   */
+  countsCheckedAt?: number
   /** checkedAt of the most recent accepted observation (newer or equal to checkedAt). */
   lastObservedAt: number
   inventory: InventoryEntry[]
@@ -151,6 +157,8 @@ const keyFor = (sourceID: string) => `${PREFIX}${encodeURIComponent(sourceID)}`
 // lose a Codex expiry between polls, and a correction must not read as a reset
 // being used and earned again.
 const entryKey = (entry: InventoryEntry) => JSON.stringify([entry.kind, entry.model ?? null])
+const countsKey = (inventory: readonly InventoryEntry[]) =>
+  JSON.stringify(inventory.map((entry) => [entryKey(entry), entry.count]))
 
 const compareEntries = (a: InventoryEntry, b: InventoryEntry) =>
   a.kind.localeCompare(b.kind) ||
@@ -405,6 +413,8 @@ function asState(value: unknown, sourceID: string): StoredState | undefined {
     : Math.max(value.checkedAt, lastWindows?.checkedAt ?? 0)
   return {
     version: 1, sourceID, checkedAt: value.checkedAt, lastObservedAt, inventory: damaged ? [] : inventory, events,
+    ...(whole(value.countsCheckedAt) && value.countsCheckedAt < value.checkedAt
+      ? { countsCheckedAt: value.countsCheckedAt } : {}),
     ...(damaged ? { damaged: true as const } : {}),
     ...(lastWindows === undefined ? {} : { lastWindows }),
     ...(pendingDrops === undefined ? {} : { pendingDrops }),
@@ -624,7 +634,7 @@ export class BankedResetLedger {
       const previous = asState(await this.storage.get(key), sourceID)
       // Same or older clock: a repeated or out-of-order snapshot changes nothing.
       if (previous && checkedAt <= previous.lastObservedAt) return
-      const minPriorAt = previous && !previous.damaged ? previous.checkedAt : 0
+      const minPriorAt = previous && !previous.damaged ? previous.countsCheckedAt ?? previous.checkedAt : 0
       const priorWindows = previous?.lastWindows !== undefined &&
         previous.lastWindows.checkedAt < checkedAt && previous.lastWindows.checkedAt >= minPriorAt
         ? previous.lastWindows
@@ -634,20 +644,23 @@ export class BankedResetLedger {
         ? diffInventory(sourceID, previous.inventory, inventory, checkedAt, priorWindows, currentWindows, activeDrops)
         : { events: [] as BankedResetEvent[], consumedDropNames: new Set<string>() }
       const hasRemoval = events.some((event) => event.type === "used" || event.type === "expired")
-      const inventoryUnchanged = previous !== undefined && !previous.damaged && events.length === 0 &&
-        JSON.stringify(previous.inventory) === JSON.stringify(inventory)
+      // Expiry is metadata: a correction alone must not interrupt drop tracking.
+      const countsUnchanged = previous !== undefined && !previous.damaged && events.length === 0 &&
+        countsKey(previous.inventory) === countsKey(inventory)
       let checkedAtOut = checkedAt
+      let countsCheckedAt = checkedAt
       let nextWindows: StoredWindowSnapshot | undefined
       let nextDrops: PendingWindowDrop[]
       let nextEvents: readonly BankedResetEvent[]
-      if (inventoryUnchanged && previous) {
-        // `checkedAt` stays the last inventory-change time; only the checkpoint advances.
+      if (countsUnchanged && previous) {
+        // `checkedAt` advances only when the stored inventory (expiry included) differs.
         nextDrops = inventory.length > 0
           ? updatePendingDrops(activeDrops, priorWindows, currentWindows, checkedAt)
           : []
         nextWindows = currentWindows ?? previous.lastWindows
         nextEvents = previous.events
-        checkedAtOut = previous.checkedAt
+        if (JSON.stringify(previous.inventory) === JSON.stringify(inventory)) checkedAtOut = previous.checkedAt
+        countsCheckedAt = minPriorAt
       } else {
         // After a removal event, never carry an older pre-removal window snapshot or
         // older pending drop forward (even if this removal arrived stale/windowless).
@@ -661,6 +674,7 @@ export class BankedResetLedger {
         version: 1,
         sourceID,
         checkedAt: checkedAtOut,
+        ...(countsCheckedAt < checkedAtOut ? { countsCheckedAt } : {}),
         lastObservedAt: checkedAt,
         inventory,
         events: this.pruneEvents(nextEvents, now),

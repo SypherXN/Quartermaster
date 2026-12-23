@@ -688,9 +688,10 @@ turn.
 
 The probe state is reported read-only as `rateLimitProbes` in the session
 diagnostics, with provider, model, outcome (`success`, `still-limited`,
-`inconclusive` or `error`), time, and for failures a `detail` holding the status
-or type and up to 160 characters of the error message. No prompt or response
-content is included.
+`inconclusive` or `error`), time, and for failures a `detail` holding the HTTP
+status (or a known host error type) and a fixed category, such as
+`429 temporary-rate-limit` or `429 free-tier-refusal`. No prompt, response or
+provider error text is included.
 
 Two limits are worth stating plainly. Whether the host itself retries a failed
 session-free generation internally is unverified on the tested host, so one

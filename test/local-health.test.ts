@@ -103,6 +103,19 @@ test("raw loopback probes stop at 8 KiB without a status", async (t) => {
   assert.match(lastLoopbackDetail, /exceeded 8192 bytes/)
 })
 
+test("offline detail carries an error code or a fixed message, never raw error text", async () => {
+  const cases: [Error, string][] = [
+    [new Error("request to http://user:SECRET@host failed"), "health probe failed"],
+    [Object.assign(new Error("connect ECONNREFUSED SECRET"), { code: "ECONNREFUSED" }), "ECONNREFUSED"],
+    [new TypeError("fetch failed SECRET", { cause: { code: "ENOTFOUND" } }), "ENOTFOUND"],
+  ]
+  for (const [error, expected] of cases) {
+    const health = new LocalHealth({ local: "http://127.0.0.1:1/health" }, 10, async () => { throw error })
+    assert.equal(await health.check("local"), "offline")
+    assert.equal(lastLoopbackDetail, expected)
+  }
+})
+
 test("toString is probed only when explicitly configured", async () => {
   const endpoint = "http://127.0.0.1:12345/health"
   const requests: Parameters<typeof fetch>[0][] = []

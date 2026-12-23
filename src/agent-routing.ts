@@ -42,6 +42,13 @@ const AVAILABILITY_REFRESH_MS = 60_000
 // configuration read off the per-request routing path.
 const PROVENANCE_READ_TTL_MS = 30_000
 const AGENT_RELOAD_DEBOUNCE_MS = 25
+// Error types safe to repeat in probe diagnostics; any other value is dropped.
+const PROBE_ERROR_TYPES = [
+  "provider.quota", "provider.auth", "permission.rejected", "provider.free-limit", "provider.rate-limit",
+  "provider.invalid-request", "provider.no-route", "provider.invalid-output", "provider.content-filter",
+  "provider.unsupported-operation", "provider.unknown", "provider.timeout", "provider.internal",
+  "provider.transport", "unknown",
+]
 const PLUGIN_VERSION: string = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version
 // ponytail: sqrt softens the split toward equal (70 vs 30 headroom -> 60/40). Raise
 // the exponent toward 1 if headroom should dominate again.
@@ -529,18 +536,22 @@ export async function registerAgentRouting(
       )
       const classification = failure.report?.classification
       const raw = error as { status?: unknown; type?: unknown; message?: unknown }
-      const detail = [raw.status ?? raw.type, typeof raw.message === "string" ? raw.message.slice(0, 160).replace(/\s+/g, " ") : undefined]
-        .filter((part): part is string | number => part !== undefined)
-        .join(" ")
+      // Diagnostics carry only the status (or a known host error type) and our own category:
+      // provider error text can name accounts or echo credentials.
+      const code = typeof raw.status === "number" && Number.isInteger(raw.status) && raw.status >= 100 && raw.status <= 599
+        ? raw.status
+        : PROBE_ERROR_TYPES.find((type) => type === raw.type)
+      const detail = (category: string) => [code, category].filter((part) => part !== undefined).join(" ")
       // A bare generation is not a chat turn: a free tier can answer it with a quota-shaped
       // 429 that says the caller is not an OpenCode session, while real turns keep working.
       // That is not evidence of an exhausted bucket, so it must not keep one cooled.
-      if (/free usage limit|free models work in opencode/i.test(detail)) {
-        return { outcome: "inconclusive", detail }
+      if (typeof raw.message === "string" && /free usage limit|free models work in opencode/i.test(raw.message.slice(0, 160).replace(/\s+/g, " "))) {
+        return { outcome: "inconclusive", detail: detail("free-tier-refusal") }
       }
-      return classification === "temporary-rate-limit" || classification === "quota-exhausted"
-        ? { outcome: "still-limited", ...(detail ? { detail } : {}) }
-        : { outcome: "error", ...(detail ? { detail } : {}) }
+      return {
+        outcome: classification === "temporary-rate-limit" || classification === "quota-exhausted" ? "still-limited" : "error",
+        detail: detail(classification ?? "unclassified"),
+      }
     } finally {
       probeInFlight = false
     }

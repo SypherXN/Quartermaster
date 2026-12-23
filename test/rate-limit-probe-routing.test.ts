@@ -132,6 +132,31 @@ test("a probe that is still limited does not extend the cooldown", async (t) => 
   await routing?.dispose()
 })
 
+test("probe diagnostics report status and category, never provider error text", async (t) => {
+  const cases = [
+    { error: { type: "provider.rate-limit", status: 429, message: "Rate limit for org-SECRET key sk-SECRET" },
+      outcome: "still-limited", detail: "429 temporary-rate-limit" },
+    { error: { type: "provider.auth", message: "bad token sk-SECRET" }, outcome: "error", detail: "provider.auth auth" },
+    { error: { status: 429, message: "Free usage limit reached for user SECRET" },
+      outcome: "inconclusive", detail: "429 free-tier-refusal" },
+    { error: { type: "SECRET-type", status: "SECRET", message: "SECRET" }, outcome: "error", detail: "unclassified" },
+  ]
+  for (const expected of cases) {
+    await t.test(expected.detail, async (t) => {
+      t.mock.timers.enable({ apis: ["setInterval", "Date"] })
+      const { routing } = await harness(async () => { throw expected.error })
+      await routing?.reportFailure({ providerID: "provider-a", modelID: "primary", classification: "temporary-rate-limit" })
+      t.mock.timers.tick(300_000)
+      await settle()
+      const report = await routing?.diagnoseSession("a")
+      assert.deepEqual(report?.rateLimitProbes?.map(({ outcome, detail }) => ({ outcome, detail })),
+        [{ outcome: expected.outcome, detail: expected.detail }])
+      assert.doesNotMatch(JSON.stringify(report), /SECRET/)
+      await routing?.dispose()
+    })
+  }
+})
+
 test("a probe is not sent while a primary request is running", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"] })
   const { hooks, probes, routing } = await harness(async () => ({ text: "OK" }))

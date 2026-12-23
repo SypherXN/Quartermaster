@@ -12,7 +12,9 @@ const metadata = JSON.parse(await readFile(join(root, "package.json"), "utf8"))
 assert.equal(metadata.name, "opencode-quartermaster")
 assert.equal(metadata.private, true, "publishing must remain blocked")
 assert.equal(metadata.license, "MIT")
-assert.equal(metadata.dependencies["@opencode/plugin"], "2.0.23")
+const pluginSDK = metadata.dependencies["@opencode/plugin"]
+assert.match(pluginSDK, /^\d+\.\d+\.\d+$/, "@opencode/plugin must stay pinned to an exact version")
+assert.equal(metadata.dependencies["@opencode/client"], pluginSDK, "OpenCode client and plugin SDK pins must match")
 const npmCLI = process.env.npm_execpath
 assert.ok(npmCLI, "Run this check with npm run verify-package")
 const option = (name) => process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3)
@@ -50,7 +52,7 @@ try {
     paths = packed.files.map((file) => file.path)
   }
   for (const path of paths) {
-    assert.match(path, /^(?:index\.js|dist\/(?:telemetry\/)?[a-z-]+\.(?:js|d\.ts|mjs|d\.mts)|web\/index\.html|docs\/[A-Z_]+\.md|README\.md|LICENSE|package\.json)$/,
+    assert.match(path, /^(?:index\.js|dist\/(?:telemetry\/)?[a-z-]+\.(?:js|d\.ts|mjs|d\.mts)|web\/(?:index\.html|README\.md)|docs\/[A-Z_]+\.md|README\.md|LICENSE|package\.json)$/,
       `Unexpected archive content: ${path}`)
   }
   for (const path of ["LICENSE", "package.json", "index.js", "dist/index.js", "dist/index.d.ts", "dist/rpc.js", "dist/rpc.d.ts", "dist/local-ui.mjs", "web/index.html"]) {
@@ -60,6 +62,11 @@ try {
   await writeFile(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }))
   run(process.execPath, [npmCLI, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", archive], project, 300_000)
   const installed = join(project, "node_modules", metadata.name)
+  for (const name of ["@opencode/client", "@opencode/plugin"]) {
+    const nested = join(installed, "node_modules", name, "package.json")
+    const manifest = await readFile(nested, "utf8").catch(() => readFile(join(project, "node_modules", name, "package.json"), "utf8"))
+    assert.equal(JSON.parse(manifest).version, pluginSDK, `Installed ${name} must match the pin`)
+  }
   const smoke = `
     import assert from 'node:assert/strict';
     import plugin from 'opencode-quartermaster';
@@ -117,7 +124,7 @@ try {
   assert.ok(hostVersion, "Host evidence must identify the tested version")
   const evidence = { package: metadata.name, version: metadata.version, archive, sha256, files: paths, node: process.version,
     platform: process.platform, arch: process.arch, transitions,
-    pluginSDK: "2.0.23", host: `OpenCode ${hostVersion} isolated loopback; not OpenChamber-managed proof`, installed, project }
+    pluginSDK, host: `OpenCode ${hostVersion} isolated loopback; not OpenChamber-managed proof`, installed, project }
   const evidencePath = join(temp, "package-verification.json")
   await writeFile(evidencePath, JSON.stringify(evidence, null, 2))
   console.log(JSON.stringify({ archive, sha256, files: paths.length, node: process.version, project, installed, evidencePath }, null, 2))

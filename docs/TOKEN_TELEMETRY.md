@@ -437,8 +437,9 @@ clean, non-stale observation that supplied them. Figures are only recorded when
 the window actually fell before its known future `resetsAt` — either directly
 on the removal observation (within 15 minutes of the prior reading), or from a
 persisted pre-drop reading captured when a window fell by at least 10 points to
-`<= 5%` before `resetsAt` while resets were banked and inventory was unchanged
-(kept up to 6.5 hours to cover `opencode-usage`'s 6-hour Claude inventory TTL,
+`<= 5%` before `resetsAt` while resets were banked and their identities and
+counts were unchanged (an expiry-only change does not interrupt tracking;
+kept up to 6.5 hours to cover `opencode-usage`'s 6-hour Claude inventory TTL,
 expired on rollover, and consumed once on removal; a second qualifying drop
 before removal marks that window ambiguous and omits its figure). Timing is the
 only link between the drop and the removal, so a figure can still be wrong

@@ -763,6 +763,34 @@ test("expiry corrections are metadata, not earned/used events; null resetsAt and
   }
 })
 
+test("a drop seen on an expiry-only change is still recorded for the later removal", async () => {
+  const start = 85_000_000
+  const expiresAt = start + DAY
+  const futureReset = start + 7 * DAY
+
+  for (const [before, after] of [[null, expiresAt], [expiresAt, null]]) {
+    let now = start
+    const ledger = new BankedResetLedger(new MemoryStorage(), () => now)
+    await ledger.record(snapshotWith("codex", now, [weekly(1, before)], [win("secondary_7d", 90, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(1, after)], [win("secondary_7d", 0, futureReset)]))
+    const changed = await ledger.history("codex")
+    assert.deepEqual(changed?.events, [])
+    assert.equal(changed?.lastCheckedAt, now, "an expiry correction is still an inventory change")
+    // Flicker back and forth while the removal is delayed.
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(1, before)], [win("secondary_7d", 0, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [weekly(1, after)], [win("secondary_7d", 1, futureReset)]))
+    now += 60_000
+    await ledger.record(snapshotWith("codex", now, [], [win("secondary_7d", 2, futureReset)]))
+    const events = (await ledger.history("codex"))?.events ?? []
+    assert.equal(events.length, 1)
+    assert.deepEqual(events[0].windowValues, [{ name: "secondary_7d", usedPercent: 90, dropped: true }])
+    assert.equal(events[0].windowValuesAt, start)
+  }
+})
+
 test("stored expiry-flicker earned/used pairs are dropped on read", async () => {
   const storage = new MemoryStorage()
   const observedAt = 2_000

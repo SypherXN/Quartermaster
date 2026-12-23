@@ -75,11 +75,19 @@ export class LocalHealth {
       lastLoopbackDetail = online ? "" : `HTTP ${status}`
       return online ? "online" : "offline"
     } catch (error) {
-      const message = error instanceof Error ? error.message : "health probe failed"
-      lastLoopbackDetail = message.replace(/\s+/g, " ").slice(0, 160)
+      lastLoopbackDetail = safeFailureDetail(error)
       return "offline"
     }
   }
+}
+
+// This detail reaches routing diagnostics: repeat only an error code or our own messages.
+function safeFailureDetail(error: unknown): string {
+  const failure = error as { code?: unknown; cause?: { code?: unknown }; message?: unknown } | null | undefined
+  const code = failure?.code ?? failure?.cause?.code
+  if (typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code
+  const message = typeof failure?.message === "string" ? failure.message : ""
+  return /^local health [a-z0-9 ]+$/.test(message) ? message : "health probe failed"
 }
 
 async function injectedStatus(fetcher: typeof fetch, endpoint: string, timeoutMs: number): Promise<number> {
